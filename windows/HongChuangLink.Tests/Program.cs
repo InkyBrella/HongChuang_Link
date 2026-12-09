@@ -113,8 +113,23 @@ Console.WriteLine("PASS: Resumable upload authentication, validation, chunks, id
 await RunPairingTestsAsync(token);
 Console.WriteLine("PASS: Session pairing, invitation expiry and replay rejection, authenticated upload, reverse offers, chunk downloads, and inbox contents.");
 
+RunStateProtectionTests();
+Console.WriteLine("PASS: State protection round trip leaves caller buffers intact.");
+
+RunStateFileRecoveryTests();
+Console.WriteLine("PASS: Unreadable device table and identity files are reported and kept, not overwritten.");
+
+RunPairRequestLimitTests();
+Console.WriteLine("PASS: Pairing requests are limited per source, replaced on retry, and forgotten after retention.");
+
 await RunPersistentTestsAsync(token);
 Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
+
+await RunPersistentHostRegressionTestsAsync(token);
+Console.WriteLine("PASS: Device table write frequency, self-only revocation, client instance id binding, and presence across reconnects.");
+
+await RunCertificateRenewalTestsAsync(token);
+Console.WriteLine("PASS: A running persistent host reissues its server certificate before expiry and keeps its public-key pin.");
 
 if (OperatingSystem.IsWindows())
 {
@@ -477,6 +492,160 @@ static async Task RunPairingTestsAsync(CancellationToken token)
     }
 }
 
+static void RunStateProtectionTests()
+{
+    // Callers wipe the protected and unprotected buffers independently, so neither call may alias its input.
+    var secret = RandomNumberGenerator.GetBytes(48);
+    var expected = (byte[])secret.Clone();
+    var protectedBytes = Dpapi.Protect(secret);
+    var stored = (byte[])protectedBytes.Clone();
+    CryptographicOperations.ZeroMemory(protectedBytes);
+    Require(secret.AsSpan().SequenceEqual(expected), "wiping protected output leaves the input intact");
+
+    var opened = Dpapi.Unprotect(stored);
+    Require(opened.AsSpan().SequenceEqual(expected), "protected state round trips");
+    var storedBefore = (byte[])stored.Clone();
+    CryptographicOperations.ZeroMemory(opened);
+    Require(stored.AsSpan().SequenceEqual(storedBefore), "wiping unprotected output leaves the stored bytes intact");
+}
+
+static void RunStateFileRecoveryTests()
+{
+    var root = Directory.CreateTempSubdirectory("hcl-state-").FullName;
+    try
+    {
+        var damaged = new byte[] { 0x7B, 0x22, 0x64 };
+
+        // ---- Device table ----
+        var stateDir = Path.Combine(root, "table");
+        var tablePath = Path.Combine(stateDir, "devices.json");
+        using (var store = new DeviceStore(stateDir))
+        {
+            Require(!store.StateWasUnreadable, "a missing device table is a clean first start");
+            Require(store.AddDevice("手机", "harmonyos", "192.168.1.20", "inst-state") is not null,
+                "device added before the table is damaged");
+        }
+
+        Require(!File.Exists(tablePath + ".tmp"), "no temporary file is left after a save");
+        File.WriteAllBytes(tablePath, damaged);
+        using (var peek = new DeviceStore(stateDir))
+        {
+            Require(peek.StateWasUnreadable && peek.GetDevices().Count == 0 && peek.UnreadableStatePath is null,
+                "an unreadable device table is reported and the store starts empty");
+        }
+
+        Require(File.ReadAllBytes(tablePath).AsSpan().SequenceEqual(damaged),
+            "opening the store does not touch an unreadable table");
+
+        using (var store = new DeviceStore(stateDir))
+        {
+            store.UpdatePreferences(false, "never");
+            var kept = store.UnreadableStatePath;
+            Require(kept is not null && kept != tablePath && File.ReadAllBytes(kept).AsSpan().SequenceEqual(damaged),
+                "the first save keeps the unreadable table under a new name");
+        }
+
+        using (var store = new DeviceStore(stateDir))
+        {
+            Require(!store.StateWasUnreadable && !store.AutoScanEnabled && store.AutoConnectMode == "never",
+                "the store is clean again once the replacement table is written");
+        }
+
+        // ---- Identity files ----
+        var identityDir = Path.Combine(root, "identity");
+        var caPath = Path.Combine(identityDir, "identity", "ca.pfx.enc");
+        var keyPath = Path.Combine(identityDir, "identity", "server-key.enc");
+        string firstCa;
+        string firstPin;
+        using (var first = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(first.ReplacedIdentityFiles.Count == 0, "a first start replaces no identity file");
+            firstCa = first.CaDerBase64;
+            firstPin = first.ServerPublicKeyPin;
+        }
+
+        File.WriteAllBytes(caPath, damaged);
+        string secondCa;
+        using (var second = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(second.ReplacedIdentityFiles.Count == 1 && second.ReplacedIdentityFiles[0] != caPath &&
+                File.ReadAllBytes(second.ReplacedIdentityFiles[0]).AsSpan().SequenceEqual(damaged),
+                "an unreadable authority file is reported and kept under a new name");
+            Require(second.CaDerBase64 != firstCa && second.ServerPublicKeyPin == firstPin,
+                "only the authority is replaced when only its file is unreadable");
+            secondCa = second.CaDerBase64;
+        }
+
+        using (var third = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(third.ReplacedIdentityFiles.Count == 0 && third.CaDerBase64 == secondCa,
+                "the replacement authority is loaded cleanly on the next start");
+        }
+
+        File.WriteAllBytes(keyPath, damaged);
+        using (var fourth = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(fourth.ReplacedIdentityFiles.Count == 1 && fourth.ReplacedIdentityFiles[0] != keyPath &&
+                File.ReadAllBytes(fourth.ReplacedIdentityFiles[0]).AsSpan().SequenceEqual(damaged),
+                "an unreadable server key file is reported and kept under a new name");
+            Require(fourth.CaDerBase64 == secondCa && fourth.ServerPublicKeyPin != firstPin,
+                "only the server key is replaced when only its file is unreadable");
+        }
+    }
+    finally
+    {
+        try
+        {
+            Directory.Delete(root, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}
+
+static void RunPairRequestLimitTests()
+{
+    static (string DeviceId, string Credential) NeverIssued() =>
+        throw new InvalidOperationException("Failed: a credential must not be issued in this test");
+
+    var clock = new PairingTestClock();
+    var store = new PairRequestStore(clock);
+    var first = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a")
+        ?? throw new InvalidOperationException("Failed: first pairing request accepted");
+    var retry = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a")
+        ?? throw new InvalidOperationException("Failed: repeated pairing request accepted");
+    Require(store.GetPending().Count == 1 && store.GetPending()[0].RequestId == retry.RequestId,
+        "a repeated request from the same phone replaces its earlier one");
+    Require(store.Poll(first.RequestId, NeverIssued, "server", "电脑")?.Status == PairRequestStore.StatusExpired,
+        "the replaced request reports expired");
+
+    Require(store.Create("手机乙", "harmonyos", "192.168.1.30", "inst-limit-b") is not null,
+        "a second phone behind the same address is accepted");
+    Require(store.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c") is null,
+        "a third pending request from one address is refused");
+    Require(store.Create("手机丁", "harmonyos", "192.168.1.31", "inst-limit-d") is not null,
+        "another address is not affected by the per-source limit");
+
+    for (var index = store.GetPending().Count; index < PairRequestStore.MaxPending; index++)
+    {
+        Require(store.Create($"手机{index}", "harmonyos", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
+            "requests from distinct addresses fill the remaining slots");
+    }
+
+    Require(store.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e") is null,
+        "the total number of pending requests stays capped");
+
+    Require(store.Reject(retry.RequestId), "pending request rejected");
+    clock.Advance(PairRequestStore.Lifetime + PairRequestStore.Retention - TimeSpan.FromSeconds(1));
+    Require(store.Poll(retry.RequestId, NeverIssued, "server", "电脑")?.Status == PairRequestStore.StatusRejected,
+        "a finished request stays answerable during the retention period");
+    clock.Advance(TimeSpan.FromSeconds(2));
+    Require(store.Poll(retry.RequestId, NeverIssued, "server", "电脑") is null &&
+        store.Poll(first.RequestId, NeverIssued, "server", "电脑") is null && store.GetPending().Count == 0,
+        "requests are forgotten after the retention period");
+}
+
 static async Task RunPersistentTestsAsync(CancellationToken token)
 {
     var root = Directory.CreateTempSubdirectory("hcl-persist-").FullName;
@@ -716,9 +885,14 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
                 invoker, token);
             await ReceiveJsonAsync(revokeSocket, token);
 
-            var deleteResult = await SendAsync(authClient, Authorized(HttpMethod.Delete,
+            var foreignDelete = await SendAsync(authClient, Authorized(HttpMethod.Delete,
                 new Uri(origin, $"/v1/devices/{qrDeviceId}"), survivorCredential), token);
-            Require(deleteResult.Status == HttpStatusCode.OK, "authenticated DELETE revokes device");
+            Require(foreignDelete.Status == HttpStatusCode.Forbidden,
+                "DELETE with another device's credential is forbidden");
+
+            var deleteResult = await SendAsync(authClient, Authorized(HttpMethod.Delete,
+                new Uri(origin, $"/v1/devices/{qrDeviceId}"), qrCredential), token);
+            Require(deleteResult.Status == HttpStatusCode.OK, "authenticated DELETE revokes the caller's own device");
 
             using var recvCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             recvCts.CancelAfter(TimeSpan.FromSeconds(8));
@@ -733,7 +907,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
 
         Require(devices.GetDevices().Count == 1, "revoked device removed from store");
 
-        // ---- Second device added then revoked via HTTP using the surviving device ----
+        // ---- Second device added, then it revokes itself via HTTP ----
         var victimRequest = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
             new Uri(origin, "/v1/pair/requests"))
         { Content = JsonBody(new { clientName = "待撤销手机", platform = "harmonyos", clientInstanceId = "inst-4" }) }, token);
@@ -750,7 +924,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             victimSelfBefore.Body.Contains(victimDeviceId), "GET /v1/devices/self returns current device");
 
         var victimDelete = await SendAsync(authClient, Authorized(HttpMethod.Delete,
-            new Uri(origin, $"/v1/devices/{victimDeviceId}"), survivorCredential), token);
+            new Uri(origin, $"/v1/devices/{victimDeviceId}"), Field(victimApproved.Body, "credential")!), token);
         Require(victimDelete.Status == HttpStatusCode.OK, "authenticated DELETE revokes victim device");
         Require(devices.GetDevices().Count == 1, "victim device removed after HTTP revoke");
         var victimCredentialRejected = await SendAsync(authClient,
@@ -864,6 +1038,312 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
     static bool pairingSessionApprove(PairRequestStore store, string requestId) => store.Approve(requestId);
 
     static bool SetDefaultViaStore(DeviceStore store, string deviceId) => store.SetDefault(deviceId);
+}
+
+static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
+{
+    var root = Directory.CreateTempSubdirectory("hcl-regress-").FullName;
+    var stateDir = Path.Combine(root, "state");
+    try
+    {
+        var devices = new DeviceStore(stateDir);
+        var pairRequests = new PairRequestStore();
+        var control = new ControlChannelHub();
+        var shares = new ShareStore();
+        using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir);
+        using var client = new HttpClient(CreateHandler(identity.Authority));
+        using var invoker = new HttpMessageInvoker(CreateHandler(identity.Authority));
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "回归电脑",
+            Devices = devices,
+            PairRequests = pairRequests,
+            Control = control,
+            Shares = shares,
+            StorageRoot = root,
+            Pairing = null
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+        var controlUri = new UriBuilder(origin) { Scheme = "wss", Path = "/v1/control" }.Uri;
+
+        async Task<(string DeviceId, string Credential)> PairAsync(string name, string instanceId)
+        {
+            var created = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post,
+                new Uri(origin, "/v1/pair/requests"))
+            { Content = JsonBody(new { clientName = name, platform = "harmonyos", clientInstanceId = instanceId }) }, token);
+            Require(created.Status == HttpStatusCode.Created, $"pair request for {name}");
+            var requestId = Field(created.Body, "requestId")!;
+            Require(pairRequests.Approve(requestId), $"approve {name}");
+            var polled = await SendAsync(client, new HttpRequestMessage(HttpMethod.Get,
+                new Uri(origin, $"/v1/pair/requests/{requestId}")), token);
+            return (Field(polled.Body, "deviceId")!, Field(polled.Body, "credential")!);
+        }
+
+        async Task<ClientWebSocket> OpenControlAsync(string credential)
+        {
+            var socket = new ClientWebSocket();
+            socket.Options.SetRequestHeader("Authorization", $"Bearer {credential}");
+            await socket.ConnectAsync(controlUri, invoker, token);
+            var hello = await ReceiveJsonAsync(socket, token);
+            Require(hello.GetProperty("type").GetString() == "hello", "control hello before regression steps");
+            return socket;
+        }
+
+        // ---- Authorized requests keep activity in memory instead of rewriting the device table ----
+        var phone = await PairAsync("手机甲", "inst-regress-a");
+        var tablePath = Path.Combine(stateDir, "devices.json");
+        var tableBefore = File.ReadAllBytes(tablePath);
+        var writtenBefore = File.GetLastWriteTimeUtc(tablePath);
+        var activityFloor = DateTimeOffset.UtcNow;
+        await Task.Delay(30, token);
+        for (var index = 0; index < 10; index++)
+        {
+            var offers = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"),
+                phone.Credential), token);
+            Require(offers.Status == HttpStatusCode.OK, "authorized request during write-frequency check");
+        }
+
+        Require(File.GetLastWriteTimeUtc(tablePath) == writtenBefore &&
+            File.ReadAllBytes(tablePath).AsSpan().SequenceEqual(tableBefore),
+            "authorized requests leave the device table file untouched");
+        Require(devices.GetDevice(phone.DeviceId)!.LastSeenUtc >= activityFloor,
+            "activity time is tracked in memory");
+
+        using (var session = await OpenControlAsync(phone.Credential))
+        {
+            await WaitUntilAsync(() => devices.GetDevice(phone.DeviceId)!.IsOnline, token, "device online after control open");
+            await session.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+
+        await WaitUntilAsync(() => !devices.GetDevice(phone.DeviceId)!.IsOnline, token, "device offline after control close");
+        using (var reloaded = new DeviceStore(stateDir))
+        {
+            var saved = reloaded.GetDevice(phone.DeviceId)!;
+            Require(saved.LastSeenUtc >= activityFloor && !saved.IsOnline,
+                "activity time is saved once when the control session ends");
+        }
+
+        // ---- A credential can revoke only its own device ----
+        var other = await PairAsync("手机乙", "inst-regress-b");
+        var foreignRevoke = await SendAsync(client, Authorized(HttpMethod.Delete,
+            new Uri(origin, $"/v1/devices/{phone.DeviceId}"), other.Credential), token);
+        Require(foreignRevoke.Status == HttpStatusCode.Forbidden && Code(foreignRevoke.Body) == "forbidden",
+            "a device cannot revoke another device");
+        var phoneStillPaired = await SendAsync(client, Authorized(HttpMethod.Get,
+            new Uri(origin, "/v1/devices/self"), phone.Credential), token);
+        Require(phoneStillPaired.Status == HttpStatusCode.OK && devices.GetDevices().Count == 2,
+            "the device named in a forbidden DELETE stays paired");
+
+        // ---- hello cannot take a client instance id that another device holds ----
+        Require(devices.SetDefault(phone.DeviceId), "first phone is the default device");
+        var ping = Encoding.UTF8.GetBytes("{\"type\":\"ping\",\"ts\":7}");
+        using (var claimant = await OpenControlAsync(other.Credential))
+        {
+            await claimant.SendAsync(Encoding.UTF8.GetBytes(
+                    "{\"type\":\"hello\",\"deviceName\":\"手机乙\",\"clientInstanceId\":\"inst-regress-a\"}"),
+                WebSocketMessageType.Text, true, token);
+            // Frames are handled in order, so the pong proves the hello above has been processed.
+            await claimant.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            Require((await ReceiveJsonAsync(claimant, token)).GetProperty("type").GetString() == "pong",
+                "pong after hello with a foreign client instance id");
+            var afterClaim = await SendAsync(client, Authorized(HttpMethod.Get,
+                new Uri(origin, "/v1/devices/self"), phone.Credential), token);
+            Require(afterClaim.Status == HttpStatusCode.OK && devices.GetDevices().Count == 2 &&
+                devices.GetDevices().Single(device => device.IsDefault).DeviceId == phone.DeviceId,
+                "hello with another device's client instance id removes nothing and keeps the default device");
+            await claimant.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+
+        // ---- hello records a missing client instance id once ----
+        var legacy = devices.AddDevice("旧版手机", "harmonyos", null)
+            ?? throw new InvalidOperationException("Failed: legacy device added without a client instance id");
+        using (var legacySocket = await OpenControlAsync(legacy.Credential))
+        {
+            await legacySocket.SendAsync(Encoding.UTF8.GetBytes(
+                    "{\"type\":\"hello\",\"deviceName\":\"旧版手机\",\"clientInstanceId\":\"inst-regress-legacy\"}"),
+                WebSocketMessageType.Text, true, token);
+            await legacySocket.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            await ReceiveJsonAsync(legacySocket, token);
+            Require(devices.GetPairedIdentifiers().Contains("inst-regress-legacy"),
+                "hello records the client instance id of a device that had none");
+
+            await legacySocket.SendAsync(Encoding.UTF8.GetBytes(
+                    "{\"type\":\"hello\",\"deviceName\":\"旧版手机\",\"clientInstanceId\":\"inst-regress-changed\"}"),
+                WebSocketMessageType.Text, true, token);
+            await legacySocket.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            await ReceiveJsonAsync(legacySocket, token);
+            Require(devices.GetPairedIdentifiers().Contains("inst-regress-legacy") &&
+                !devices.GetPairedIdentifiers().Contains("inst-regress-changed"),
+                "hello does not replace a recorded client instance id");
+            await legacySocket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+
+        // ---- A reconnect that overlaps the previous connection leaves the device online ----
+        using (var firstSession = await OpenControlAsync(phone.Credential))
+        using (var secondSession = await OpenControlAsync(phone.Credential))
+        {
+            await RequireSocketEndsAsync(firstSession, token, "the host ends a superseded control connection");
+            firstSession.Abort();
+            await Task.Delay(300, token);
+            await secondSession.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            Require((await ReceiveJsonAsync(secondSession, token)).GetProperty("type").GetString() == "pong",
+                "the newer control connection keeps working");
+            Require(control.IsOnline(phone.DeviceId) && devices.GetDevice(phone.DeviceId)!.IsOnline,
+                "the device stays online after its superseded connection ends");
+
+            await secondSession.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+            await WaitUntilAsync(() => !control.IsOnline(phone.DeviceId) && !devices.GetDevice(phone.DeviceId)!.IsOnline,
+                token, "the device goes offline when its last control connection closes");
+        }
+
+        await app.StopAsync(token);
+        shares.Dispose();
+        devices.Dispose();
+    }
+    finally
+    {
+        try
+        {
+            Directory.Delete(root, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}
+
+static async Task RunCertificateRenewalTestsAsync(CancellationToken token)
+{
+    var root = Directory.CreateTempSubdirectory("hcl-renew-").FullName;
+    var stateDir = Path.Combine(root, "state");
+    try
+    {
+        var clock = new ShiftedClock();
+        using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, clock);
+        var pin = identity.ServerPublicKeyPin;
+        var issued = identity.GetCurrentServerCertificate();
+        var issuedSerial = issued.SerialNumber;
+        var issuedExpiry = issued.NotAfter;
+
+        var devices = new DeviceStore(stateDir);
+        var shares = new ShareStore();
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "续签电脑",
+            Devices = devices,
+            PairRequests = new PairRequestStore(),
+            Control = new ControlChannelHub(),
+            Shares = shares,
+            StorageRoot = root,
+            Pairing = null
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+
+        // With the real time, a client that validates the chain, the IP SAN and validity accepts the host.
+        using (var strict = new HttpClient(CreateHandler(identity.Authority)))
+        {
+            using var health = await strict.GetAsync(new Uri(origin, "/v1/health"), token);
+            Require(health.StatusCode == HttpStatusCode.OK, "persistent host serves TLS through the per-connection certificate");
+        }
+
+        clock.Advance(ProbeIdentity.ServerCertificateLifetime - ProbeIdentity.ServerCertificateRenewalMargin -
+            TimeSpan.FromMinutes(1));
+        Require(await PresentedSerialAsync(origin, token) == issuedSerial &&
+            ReferenceEquals(identity.GetCurrentServerCertificate(), issued),
+            "the certificate is kept while more than the renewal margin remains");
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        var renewedSerial = await PresentedSerialAsync(origin, token);
+        var renewed = identity.ServerCertificate;
+        Require(renewedSerial != issuedSerial && renewedSerial == renewed.SerialNumber,
+            "a new connection inside the renewal margin gets a reissued certificate");
+        Require(renewed.NotAfter > issuedExpiry && identity.ServerPublicKeyPin == pin,
+            "reissuing extends validity and keeps the public-key pin");
+
+        using (var chain = new X509Chain())
+        {
+            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            chain.ChainPolicy.CustomTrustStore.Add(identity.Authority);
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.VerificationTime = renewed.NotBefore.AddMinutes(10);
+            Require(chain.Build(renewed), "the reissued certificate chains to the persistent authority");
+        }
+
+        clock.Advance(ProbeIdentity.ServerCertificateLifetime + ProbeIdentity.ServerCertificateLifetime);
+        var laterSerial = await PresentedSerialAsync(origin, token);
+        Require(laterSerial != renewedSerial && laterSerial != issuedSerial && identity.ServerPublicKeyPin == pin,
+            "reissuing repeats for a host that stays up");
+
+        await app.StopAsync(token);
+        shares.Dispose();
+        devices.Dispose();
+    }
+    finally
+    {
+        try
+        {
+            Directory.Delete(root, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}
+
+static async Task<string> PresentedSerialAsync(Uri origin, CancellationToken token)
+{
+    string? serial = null;
+    using var handler = new SocketsHttpHandler { UseProxy = false };
+
+    // The shifted clock puts later certificates outside the system clock's idea of "now", so this client
+    // does not judge validity. It only records which certificate a fresh connection is given.
+    handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+    {
+        serial = certificate?.GetSerialNumberString();
+        return true;
+    };
+    using var client = new HttpClient(handler);
+    using var response = await client.GetAsync(new Uri(origin, "/v1/health"), token);
+    Require(response.StatusCode == HttpStatusCode.OK && serial is not null, "health over a fresh TLS connection");
+    return serial!;
+}
+
+static async Task RequireSocketEndsAsync(ClientWebSocket socket, CancellationToken token, string test)
+{
+    using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+    limit.CancelAfter(TimeSpan.FromSeconds(5));
+    try
+    {
+        var result = await socket.ReceiveAsync(new ArraySegment<byte>(new byte[256]), limit.Token);
+        Require(result.MessageType == WebSocketMessageType.Close, test);
+    }
+    catch (WebSocketException)
+    {
+        // The host dropped the connection without a close handshake, which also counts as ended.
+    }
+    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+    {
+        throw new InvalidOperationException($"Failed: {test}");
+    }
+}
+
+static async Task WaitUntilAsync(Func<bool> condition, CancellationToken token, string test)
+{
+    for (var attempt = 0; attempt < 100; attempt++)
+    {
+        if (condition())
+        {
+            return;
+        }
+
+        await Task.Delay(50, token);
+    }
+
+    throw new InvalidOperationException($"Failed: {test}");
 }
 
 static string IssueInvitation(PairingSession pairing, Uri origin, ProbeIdentity identity)
@@ -1197,6 +1677,13 @@ static string? Field(string json, string name)
 }
 
 static string? Code(string json) => Field(json, "code");
+
+sealed class ShiftedClock : TimeProvider
+{
+    private TimeSpan _shift = TimeSpan.Zero;
+    public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow + _shift;
+    public void Advance(TimeSpan elapsed) => _shift += elapsed;
+}
 
 sealed class PairingTestClock : TimeProvider
 {

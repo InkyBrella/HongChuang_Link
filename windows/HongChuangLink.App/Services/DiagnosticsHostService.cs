@@ -32,6 +32,13 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public PairingSession? Pairing { get; private set; }
 
     /// <summary>
+    /// Not empty when the last start found an identity file or the paired-device table unreadable. Existing
+    /// pairings are lost in that case, so the text tells the user to pair again. It is also appended to
+    /// <see cref="StatusMessage"/>.
+    /// </summary>
+    public string StateWarning { get; private set; } = string.Empty;
+
+    /// <summary>
     /// True when the persistent pairing host is running and at least one authorized device (durable or this
     /// session) can act on shared offers and control connections.
     /// </summary>
@@ -190,6 +197,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     HasAuthorizedPairedDevice
                         ? $"文件接收会话：{EndpointText}（已恢复已配对设备）"
                         : $"文件接收会话：{EndpointText}（等待配对）";
+                StateWarning = DescribeStateWarning(identity, deviceStore);
+                if (StateWarning.Length > 0)
+                {
+                    StatusMessage = $"{StatusMessage} {StateWarning}";
+                }
+
                 RaiseDevicesStateChanged();
                 return true;
             }
@@ -521,6 +534,24 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         }
     }
 
+    private static string DescribeStateWarning(ProbeIdentity identity, DeviceStore? deviceStore)
+    {
+        var parts = new List<string>();
+        if (identity.ReplacedIdentityFiles.Count > 0)
+        {
+            parts.Add("电脑身份文件无法读取，已重新生成，原文件已另存保留");
+        }
+
+        if (deviceStore is { StateWasUnreadable: true })
+        {
+            parts.Add("已配对设备表无法读取，已从空表开始，原文件会另存保留");
+        }
+
+        return parts.Count == 0
+            ? string.Empty
+            : $"注意：{string.Join("；", parts)}。之前配对的手机需要重新配对。";
+    }
+
     private void RaiseDevicesStateChanged()
     {
         try
@@ -571,6 +602,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         _boundAddress = null;
         _boundPort = 0;
         EndpointText = "未启动";
+        StateWarning = string.Empty;
         CaDerBase64 = string.Empty;
         ServerPublicKeyPin = string.Empty;
 

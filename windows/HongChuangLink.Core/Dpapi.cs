@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
 
 namespace HongChuangLink.Core;
 
@@ -17,7 +18,8 @@ public static class Dpapi
         if (!OperatingSystem.IsWindows())
         {
             // Portable fallback so tooling on non-Windows hosts can still round-trip state files.
-            return data;
+            // Return a copy: callers zero the result on their own schedule, and that must not wipe the input.
+            return (byte[])data.Clone();
         }
 
         return TransformWindows(data, protect);
@@ -38,7 +40,10 @@ public static class Dpapi
                     CryptProtectUiForbidden, out output);
             if (!success)
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                // Report as a cryptographic failure: callers treat that as "this state file is unusable",
+                // which is what a damaged or foreign blob means here.
+                var failure = new Win32Exception(Marshal.GetLastWin32Error());
+                throw new CryptographicException(failure.Message, failure);
             }
 
             try

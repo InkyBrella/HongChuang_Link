@@ -10,7 +10,9 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 - 稳定 `serverId`。
 - 服务端长期密钥（DPAPI 加密）。
 
-每次在具体 IPv4 启动宿主时，使用持久 CA 与持久服务端密钥动态签发含当前 IP SAN 的短期服务端证书。因此已配对设备在宿主重启、端口更换或 IP 变化（手机更新地址后）后仍信任同一 CA，无需重新扫码。`ProbeIdentity.Create` 与 `CreateForPairing` 保留用于旧测试与一次性探针。
+每次在具体 IPv4 启动宿主时，使用持久 CA 与持久服务端密钥动态签发含当前 IP SAN 的短期服务端证书。证书有效期 12 小时。宿主持续运行时，证书剩余不足 1 小时后到来的新连接，会拿到用同一把服务端密钥重新签发的证书；公钥 PIN 不变，手机不需要做任何事，已建立的连接不受影响。因此已配对设备在宿主重启、端口更换或 IP 变化（手机更新地址后）后仍信任同一 CA，无需重新扫码。`ProbeIdentity.Create` 与 `CreateForPairing` 保留用于旧测试与一次性探针。
+
+身份文件与设备表（`devices.json`）都按“写临时文件、刷盘、改名”的顺序保存。启动时如果其中某个文件存在但无法读取，宿主不会覆盖它：原文件改名为 `<文件名>.unreadable-<UTC 时间>` 保留，再生成新的身份或从空设备表开始，并在状态信息里提示。此时原有配对全部失效，手机需要重新配对。
 
 ## UDP 局域网发现（端口 45876）
 
@@ -57,7 +59,8 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 { "clientName": "我的手机", "platform": "harmonyos", "clientInstanceId": "..." }
 ```
 
-- 最大挂起请求数 8，超出返回 `429 { "code": "too_many_requests" }`。
+- 最大挂起请求数 8，同一来源地址最多 2 个，超出返回 `429 { "code": "too_many_requests" }`。
+- 同一来源地址、同一 `clientInstanceId` 再次请求时，它之前的挂起请求作废，之后轮询为 `expired`。
 - 成功返回 201：
 
 ```json
@@ -93,7 +96,7 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 | `approved` | 电脑端允许，首次轮询 | 一次性明文 `deviceId` + `credential` |
 | `redeemed` | 已兑付，后续轮询 | 无（不重放明文凭证） |
 
-电脑端调用 `ApprovePairRequestAsync(requestId)` 允许后，宿主生成持久设备凭证写入设备表。**首次**轮询返回 `approved` 及一次性明文 `deviceId` + `credential`，随后立即擦除内存中的明文凭证；再次轮询返回 `redeemed` 且不含 `credential`，防止重放窃取。未知 `requestId` 返回 404。
+电脑端调用 `ApprovePairRequestAsync(requestId)` 允许后，宿主生成持久设备凭证写入设备表。**首次**轮询返回 `approved` 及一次性明文 `deviceId` + `credential`，随后立即擦除内存中的明文凭证；再次轮询返回 `redeemed` 且不含 `credential`，防止重放窃取。请求在过期时间之后再保留 10 分钟，随后删除。未知或已删除的 `requestId` 返回 404。
 
 ## GET /v1/devices/self
 
@@ -107,13 +110,13 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 
 ## DELETE /v1/devices/{deviceId}
 
-需 `Authorization: Bearer <credential>` 认证。成功返回 200 `{ "removed": "<deviceId>" }`。宿主立即：
+需 `Authorization: Bearer <credential>` 认证，且路径中的 `deviceId` 必须是该凭证所属的设备：设备只能撤销自己。成功返回 200 `{ "removed": "<deviceId>" }`。宿主立即：
 
 - 从持久设备表移除该设备。
 - 向其活跃 `/v1/control` WebSocket 发送 `{ "type": "revoked", "deviceId": "..." }` 后关闭连接。
 - 后续使用该 credential 访问 `/v1/uploads`、`/v1/offers`、`/v1/control` 均立即返回 401。
 
-未认证返回 401，未知设备返回 404。电脑端本地撤销通过 `RevokePairedDeviceAsync(deviceId)` 执行同样动作。
+未认证返回 401；`deviceId` 不是凭证所属的设备返回 `403 { "code": "forbidden" }`；设备已不存在返回 404。撤销其他设备只能在电脑端进行，电脑端通过 `RevokePairedDeviceAsync(deviceId)` 执行同样动作。
 
 ## WSS /v1/control
 
@@ -139,11 +142,11 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 | --- | --- | --- |
 | 客户端 → 服务端 | `{ "type": "ping", "ts": 123 }` | 保活 |
 | 服务端 → 客户端 | `{ "type": "pong", "ts": 123 }` | 回显时间戳 |
-| 客户端 → 服务端 | `{ "type": "hello", "deviceName": "..." }` | 更新设备显示名称 |
+| 客户端 → 服务端 | `{ "type": "hello", "deviceName": "...", "clientInstanceId": "..." }` | 更新设备显示名称。`clientInstanceId` 只在该设备还没有记录时补记；设备已有记录，或该值已被其他设备占用时忽略 |
 | 服务端 → 客户端 | `{ "type": "offer_changed", "active": true, "offerId": "...", "fileName": "...", "size": 123 }` | 分享发布或取消时推送 |
 | 服务端 → 客户端 | `{ "type": "revoked", "deviceId": "..." }` | 设备被撤销后推送并关闭 |
 
-连接断开时服务端标记该设备 `IsOnline = false` 并触发状态变更回调。
+同一设备再次建立控制连接时，宿主结束它之前的那条连接，以新连接为准。设备的最后一条控制连接断开时，服务端标记该设备 `IsOnline = false` 并触发状态变更回调；被新连接取代的旧连接结束时不改变在线状态。
 
 ## 持久设备表与连接设置
 
@@ -152,6 +155,8 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 - `DeviceId`、`DeviceName`、`Platform`（`harmonyos` | `windows`）
 - `CredentialHash`（SHA-256；不存明文凭证）
 - `LastKnownIp`、`IsDefault`、`PairedAtUtc`、`LastSeenUtc`
+
+设备表只在配对、撤销、改名、切换默认设备、修改连接设置或设备地址变化时写盘。`LastSeenUtc` 在内存中随每个已认证请求更新，在控制连接结束或宿主停止时随表一起保存；在线状态只存在于内存。
 
 连接设置：
 

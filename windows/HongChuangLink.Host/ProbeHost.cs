@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -10,6 +11,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -105,7 +107,10 @@ public static class ProbeHost
     /// </summary>
     public static WebApplication BuildForPersistent(IPAddress address, int port, HostContext context)
     {
-        var app = BuildDiagnostics(address, port, context.Identity.ServerCertificate, null);
+        // The persistent host can outlive one certificate, so each connection asks the identity for the
+        // current one instead of binding the listener to the certificate issued at startup.
+        var app = BuildDiagnostics(address, port, context.Identity.ServerCertificate, null,
+            context.Identity.GetCurrentServerCertificate);
         var devices = context.Devices;
         var pairs = context.PairRequests;
         var control = context.Control;
@@ -125,6 +130,18 @@ public static class ProbeHost
             // The durable device store is the sole authority for request authentication; a redeemed QR
             // credential is recorded there, so removing the device revokes it immediately.
             return false;
+        }
+
+        string? AuthenticatedDeviceId(string? authorization)
+        {
+            if (authorization is null || authorization.Length <= 7 ||
+                !authorization.AsSpan(0, 7).Equals("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var credential = authorization[7..];
+            return Authorize(credential) ? devices.FindDeviceIdByCredential(credential) : null;
         }
 
         EnableUploads(app, new UploadStore(context.StorageRoot), Authorize);
@@ -284,12 +301,19 @@ public static class ProbeHost
         app.MapDelete("/v1/devices/{deviceId}", async (HttpContext http) =>
         {
             http.Response.Headers.CacheControl = "no-store";
-            if (!IsAuthorized(http.Request.Headers.Authorization, Authorize))
+            var callerId = AuthenticatedDeviceId(http.Request.Headers.Authorization);
+            if (callerId is null)
             {
                 return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
             }
 
+            // A credential speaks for its own device only. Other devices are removed by the operator on the PC.
             var deviceId = http.Request.RouteValues["deviceId"] as string;
+            if (!string.Equals(callerId, deviceId, StringComparison.Ordinal))
+            {
+                return Results.Json(new { code = "forbidden" }, UploadJson, statusCode: 403);
+            }
+
             if (!devices.Revoke(deviceId))
             {
                 return Results.Json(new { code = "device_not_found" }, UploadJson, statusCode: 404);
@@ -359,9 +383,9 @@ public static class ProbeHost
 
         using var socket = await http.WebSockets.AcceptWebSocketAsync();
         var ip = http.Connection.RemoteIpAddress?.ToString();
-        context.Devices.SetOnline(deviceId, true);
         context.Devices.MarkSeen(deviceId, ip);
-        var closeToken = context.Control.Register(deviceId, socket, http.RequestAborted);
+        var closeToken = context.Control.Register(deviceId, socket, http.RequestAborted,
+            () => context.Devices.SetOnline(deviceId, true));
         context.Control.NotifyDevicesChanged();
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, closeToken);
@@ -436,13 +460,13 @@ public static class ProbeHost
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
         }
-        catch (WebSocketException)
+        catch (Exception error) when (error is WebSocketException or ObjectDisposedException)
         {
+            // Includes a socket disposed by the hub because a newer connection replaced this one.
         }
         finally
         {
-            context.Control.Unregister(deviceId, socket);
-            context.Devices.SetOnline(deviceId, false);
+            context.Control.Unregister(deviceId, socket, () => context.Devices.SetOnline(deviceId, false));
             context.Control.NotifyDevicesChanged();
         }
     }
@@ -471,14 +495,10 @@ public static class ProbeHost
                 await context.Control.SendToAsync(deviceId, new { type = "pong", ts = frame.Ts }, cancellationToken);
                 break;
             case "hello":
-                if (!string.IsNullOrWhiteSpace(frame.ClientInstanceId))
+                // The device may rename itself and report its client instance id when none is recorded yet.
+                // It cannot take an id that another device holds; see DeviceStore.BindClientInstance.
+                if (context.Devices.BindClientInstance(deviceId, frame.ClientInstanceId, frame.DeviceName))
                 {
-                    context.Devices.BindClientInstance(deviceId, frame.ClientInstanceId, frame.DeviceName);
-                    context.Control.NotifyDevicesChanged();
-                }
-                else if (!string.IsNullOrWhiteSpace(frame.DeviceName))
-                {
-                    context.Devices.RenameDevice(deviceId, frame.DeviceName);
                     context.Control.NotifyDevicesChanged();
                 }
                 break;
@@ -486,7 +506,7 @@ public static class ProbeHost
     }
 
     private static WebApplication BuildDiagnostics(IPAddress address, int port, X509Certificate2 serverCertificate,
-        Action? onControlProbeReceived)
+        Action? onControlProbeReceived, Func<X509Certificate2>? currentCertificate = null)
     {
         if (address.AddressFamily != AddressFamily.InterNetwork ||
             address.GetAddressBytes()[0] is 0 or >= 224)
@@ -500,7 +520,20 @@ public static class ProbeHost
             server.Listen(address, port, listener =>
             {
                 listener.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
-                listener.UseHttps(serverCertificate);
+                if (currentCertificate is null)
+                {
+                    listener.UseHttps(serverCertificate);
+                    return;
+                }
+
+                var certificates = new ServerCertificateSource(currentCertificate);
+                listener.UseHttps(new TlsHandshakeCallbackOptions
+                {
+                    OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificateContext = certificates.Current()
+                    })
+                });
             }));
         var app = builder.Build();
         app.UseWebSockets();
@@ -509,6 +542,32 @@ public static class ProbeHost
             EchoAsync(context, app.Lifetime.ApplicationStopping, onControlProbeReceived, app.Logger));
 
         return app;
+    }
+
+    /// <summary>
+    /// Supplies the TLS certificate context for new connections. The context is built once per certificate,
+    /// as Kestrel does for a fixed certificate, and rebuilt only when the identity hands out a new one.
+    /// </summary>
+    private sealed class ServerCertificateSource(Func<X509Certificate2> currentCertificate)
+    {
+        private readonly object _gate = new();
+        private X509Certificate2? _certificate;
+        private SslStreamCertificateContext? _context;
+
+        public SslStreamCertificateContext Current()
+        {
+            var certificate = currentCertificate();
+            lock (_gate)
+            {
+                if (_context is null || !ReferenceEquals(certificate, _certificate))
+                {
+                    _context = SslStreamCertificateContext.Create(certificate, additionalCertificates: null);
+                    _certificate = certificate;
+                }
+
+                return _context;
+            }
+        }
     }
 
     private static void EnableUploads(WebApplication app, UploadStore store, Func<string, bool> authorize)

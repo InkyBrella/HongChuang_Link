@@ -9,11 +9,25 @@ public sealed record PairRequestResponse(string RequestId, string Status, string
 /// <summary>
 /// In-memory registry of verification-code pairing requests. Each request is one-shot: the plaintext credential
 /// is handed out exactly once on the first poll after approval, then scrubbed and reported as redeemed.
+/// Requests arrive unauthenticated, so the store bounds what one sender can hold and forgets finished requests.
 /// </summary>
 public sealed class PairRequestStore
 {
     public const int MaxPending = 8;
+
+    /// <summary>
+    /// Pending requests allowed per source address, so one sender cannot use up every slot and fill the
+    /// operator's screen with prompts.
+    /// </summary>
+    public const int MaxPendingPerSource = 2;
+
     public static TimeSpan Lifetime { get; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// How long a request stays answerable after its expiry time, so a slow poller still learns the outcome.
+    /// After that it is forgotten and polling it reports "not found".
+    /// </summary>
+    public static TimeSpan Retention { get; } = TimeSpan.FromMinutes(10);
 
     private readonly object _gate = new();
     private readonly TimeProvider _clock;
@@ -30,7 +44,38 @@ public sealed class PairRequestStore
         lock (_gate)
         {
             PruneLocked();
-            if (_byId.Values.Count(entry => entry.Status == StatusPending) >= MaxPending)
+            var instanceId = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
+            if (instanceId is not null)
+            {
+                // A phone that asks again replaces its own earlier request instead of stacking up prompts.
+                foreach (var entry in _byId.Values)
+                {
+                    if (entry.Status == StatusPending &&
+                        string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal) &&
+                        string.Equals(entry.ClientInstanceId, instanceId, StringComparison.Ordinal))
+                    {
+                        entry.Status = StatusExpired;
+                    }
+                }
+            }
+
+            var pendingTotal = 0;
+            var pendingFromSource = 0;
+            foreach (var entry in _byId.Values)
+            {
+                if (entry.Status != StatusPending)
+                {
+                    continue;
+                }
+
+                pendingTotal++;
+                if (string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal))
+                {
+                    pendingFromSource++;
+                }
+            }
+
+            if (pendingTotal >= MaxPending || pendingFromSource >= MaxPendingPerSource)
             {
                 return null;
             }
@@ -42,7 +87,7 @@ public sealed class PairRequestStore
                 RequestId = requestId,
                 ClientName = CleanName(clientName, platform),
                 Platform = NormalizePlatform(platform),
-                ClientInstanceId = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim(),
+                ClientInstanceId = instanceId,
                 RemoteIp = remoteIp,
                 VerificationCode = code,
                 ExpiresAtUtc = _clock.GetUtcNow() + Lifetime,
@@ -155,11 +200,25 @@ public sealed class PairRequestStore
     private void PruneLocked()
     {
         var now = _clock.GetUtcNow();
+        List<string>? forgotten = null;
         foreach (var entry in _byId.Values)
         {
             if (entry.Status == StatusPending && now >= entry.ExpiresAtUtc)
             {
                 entry.Status = StatusExpired;
+            }
+
+            if (now >= entry.ExpiresAtUtc + Retention)
+            {
+                (forgotten ??= []).Add(entry.RequestId);
+            }
+        }
+
+        if (forgotten is not null)
+        {
+            foreach (var requestId in forgotten)
+            {
+                _byId.Remove(requestId);
             }
         }
     }
