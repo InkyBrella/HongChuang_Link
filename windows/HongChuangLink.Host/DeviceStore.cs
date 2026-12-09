@@ -26,6 +26,18 @@ public sealed class DeviceStore : IDisposable
     private bool _disposed;
 
     /// <summary>
+    /// True when devices.json existed at startup but could not be read. The table then starts empty, so
+    /// every previously paired device has to pair again.
+    /// </summary>
+    public bool StateWasUnreadable { get; private set; }
+
+    /// <summary>
+    /// Where the unreadable devices.json was kept. Set by the first save after such a start; until then the
+    /// file is left where it was, so opening the store just to read it never touches the file.
+    /// </summary>
+    public string? UnreadableStatePath { get; private set; }
+
+    /// <summary>
     /// Raised after any persisted mutation (pairing, rename, revocation, preferences) and after online-state
     /// changes, which are kept in memory only.
     /// </summary>
@@ -554,36 +566,34 @@ public sealed class DeviceStore : IDisposable
             try
             {
                 var parsed = JsonSerializer.Deserialize<DeviceState>(plain, JsonOptions);
-                if (parsed is null)
+                if (parsed is not null)
                 {
-                    return NewState();
-                }
-
-                var state = new DeviceState
-                {
-                    AutoScanEnabled = parsed.AutoScanEnabled,
-                    AutoConnectMode = NormalizeMode(parsed.AutoConnectMode)
-                };
-                foreach (var device in parsed.Devices ?? [])
-                {
-                    if (string.IsNullOrEmpty(device.DeviceId) || string.IsNullOrEmpty(device.CredentialHash) ||
-                        device.CredentialHash.Length != 64)
+                    var state = new DeviceState
                     {
-                        continue;
+                        AutoScanEnabled = parsed.AutoScanEnabled,
+                        AutoConnectMode = NormalizeMode(parsed.AutoConnectMode)
+                    };
+                    foreach (var device in parsed.Devices ?? [])
+                    {
+                        if (string.IsNullOrEmpty(device.DeviceId) || string.IsNullOrEmpty(device.CredentialHash) ||
+                            device.CredentialHash.Length != 64)
+                        {
+                            continue;
+                        }
+
+                        device.Platform = NormalizePlatform(device.Platform);
+                        device.DeviceName = CleanName(device.DeviceName, device.Platform);
+                        device.ClientInstanceId = string.IsNullOrWhiteSpace(device.ClientInstanceId)
+                            ? null
+                            : device.ClientInstanceId.Trim();
+                        device.LastKnownIp = NormalizeIp(device.LastKnownIp);
+                        device.IsOnline = false;
+                        state.Devices.Add(device);
                     }
 
-                    device.Platform = NormalizePlatform(device.Platform);
-                    device.DeviceName = CleanName(device.DeviceName, device.Platform);
-                    device.ClientInstanceId = string.IsNullOrWhiteSpace(device.ClientInstanceId)
-                        ? null
-                        : device.ClientInstanceId.Trim();
-                    device.LastKnownIp = NormalizeIp(device.LastKnownIp);
-                    device.IsOnline = false;
-                    state.Devices.Add(device);
+                    NormalizeDefaults(state);
+                    return state;
                 }
-
-                NormalizeDefaults(state);
-                return state;
             }
             finally
             {
@@ -593,8 +603,11 @@ public sealed class DeviceStore : IDisposable
         catch (Exception error) when (error is IOException or JsonException or CryptographicException or
             UnauthorizedAccessException or FormatException or ArgumentException)
         {
-            return NewState();
         }
+
+        // The file is there but unusable. Start empty and say so; the file itself is kept, see PersistLocked.
+        StateWasUnreadable = true;
+        return NewState();
     }
 
     private static DeviceState NewState() => new()
@@ -647,13 +660,17 @@ public sealed class DeviceStore : IDisposable
 
     private void PersistLocked()
     {
+        if (StateWasUnreadable && UnreadableStatePath is null)
+        {
+            // First save after starting from an unreadable table: keep that file instead of replacing it.
+            UnreadableStatePath = StateFile.SetAside(_file, _clock) ?? _file;
+        }
+
         var plain = JsonSerializer.SerializeToUtf8Bytes(_state, JsonOptions);
         try
         {
             var encrypted = Dpapi.Protect(plain);
-            var temporary = _file + ".tmp";
-            File.WriteAllBytes(temporary, encrypted);
-            File.Move(temporary, _file, true);
+            StateFile.WriteAtomically(_file, encrypted);
             CryptographicOperations.ZeroMemory(encrypted);
         }
         finally

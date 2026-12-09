@@ -7,16 +7,26 @@ namespace HongChuangLink.Core;
 
 public sealed class ProbeIdentity : IDisposable
 {
-    private ProbeIdentity(X509Certificate2 authority, X509Certificate2 serverCertificate, string serverId)
+    private ProbeIdentity(X509Certificate2 authority, X509Certificate2 serverCertificate, string serverId,
+        IReadOnlyList<string>? replacedIdentityFiles = null)
     {
         Authority = authority;
         ServerCertificate = serverCertificate;
         ServerId = serverId;
+        ReplacedIdentityFiles = replacedIdentityFiles ?? [];
     }
 
     public X509Certificate2 Authority { get; }
     public X509Certificate2 ServerCertificate { get; }
     public string ServerId { get; }
+
+    /// <summary>
+    /// Identity files that existed but could not be read, and were therefore replaced by new keys. Each entry
+    /// is where the unreadable file was kept. When this is not empty, devices paired with the previous
+    /// identity can no longer verify this host and have to pair again.
+    /// </summary>
+    public IReadOnlyList<string> ReplacedIdentityFiles { get; }
+
     public string CaDerBase64 => Convert.ToBase64String(Authority.RawData);
 
     public string ServerPublicKeyPin =>
@@ -45,11 +55,12 @@ public sealed class ProbeIdentity : IDisposable
         var identityRoot = Path.Combine(root, "identity");
         Directory.CreateDirectory(identityRoot);
 
-        var authority = LoadOrCreateAuthority(Path.Combine(identityRoot, "ca.pfx.enc"));
+        var replaced = new List<string>();
+        var authority = LoadOrCreateAuthority(Path.Combine(identityRoot, "ca.pfx.enc"), replaced);
         try
         {
             var serverId = LoadOrCreateServerId(Path.Combine(identityRoot, "server-id.txt"));
-            var serverKey = LoadOrCreateServerKey(Path.Combine(identityRoot, "server-key.enc"));
+            var serverKey = LoadOrCreateServerKey(Path.Combine(identityRoot, "server-key.enc"), replaced);
             X509Certificate2 server;
             try
             {
@@ -62,7 +73,7 @@ public sealed class ProbeIdentity : IDisposable
 
             try
             {
-                return new ProbeIdentity(authority, server, serverId);
+                return new ProbeIdentity(authority, server, serverId, replaced);
             }
             catch
             {
@@ -77,7 +88,7 @@ public sealed class ProbeIdentity : IDisposable
         }
     }
 
-    private static ECDsa LoadOrCreateServerKey(string path)
+    private static ECDsa LoadOrCreateServerKey(string path, List<string> replaced)
     {
         if (File.Exists(path))
         {
@@ -98,7 +109,9 @@ public sealed class ProbeIdentity : IDisposable
             }
             catch (Exception error) when (error is IOException or CryptographicException or UnauthorizedAccessException)
             {
-                // Regenerate a fresh server key if the persisted one is unusable.
+                // The persisted key is unusable. Keep the file for inspection and continue with a new key;
+                // the public-key pin changes, which the caller reports through ReplacedIdentityFiles.
+                replaced.Add(StateFile.SetAside(path) ?? path);
             }
         }
 
@@ -109,9 +122,7 @@ public sealed class ProbeIdentity : IDisposable
             try
             {
                 var encrypted = Dpapi.Protect(pkcs8);
-                var temporary = path + ".tmp";
-                File.WriteAllBytes(temporary, encrypted);
-                File.Move(temporary, path, true);
+                StateFile.WriteAtomically(path, encrypted);
                 CryptographicOperations.ZeroMemory(encrypted);
             }
             finally
@@ -128,7 +139,7 @@ public sealed class ProbeIdentity : IDisposable
         }
     }
 
-    private static X509Certificate2 LoadOrCreateAuthority(string path)
+    private static X509Certificate2 LoadOrCreateAuthority(string path, List<string> replaced)
     {
         if (File.Exists(path))
         {
@@ -147,7 +158,10 @@ public sealed class ProbeIdentity : IDisposable
             }
             catch (Exception error) when (error is IOException or CryptographicException or UnauthorizedAccessException)
             {
-                // Fall through to regenerate a fresh authority if the persisted key is unusable.
+                // The persisted authority is unusable. Keep the file for inspection and continue with a new
+                // authority; paired devices stop trusting this host, which the caller reports through
+                // ReplacedIdentityFiles.
+                replaced.Add(StateFile.SetAside(path) ?? path);
             }
         }
 
@@ -165,9 +179,7 @@ public sealed class ProbeIdentity : IDisposable
         try
         {
             var encrypted = Dpapi.Protect(plainPfx);
-            var temporary = path + ".tmp";
-            File.WriteAllBytes(temporary, encrypted);
-            File.Move(temporary, path, true);
+            StateFile.WriteAtomically(path, encrypted);
             CryptographicOperations.ZeroMemory(encrypted);
             return X509CertificateLoader.LoadPkcs12(plainPfx, string.Empty, X509KeyStorageFlags.Exportable);
         }
@@ -190,7 +202,7 @@ public sealed class ProbeIdentity : IDisposable
 
         var serverId = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16))
             .TrimEnd('=').Replace('+', '-').Replace('/', '_');
-        File.WriteAllText(path, serverId, Encoding.UTF8);
+        StateFile.WriteAtomically(path, Encoding.UTF8.GetBytes(serverId));
         return serverId;
     }
 

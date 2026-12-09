@@ -116,6 +116,9 @@ Console.WriteLine("PASS: Session pairing, invitation expiry and replay rejection
 RunStateProtectionTests();
 Console.WriteLine("PASS: State protection round trip leaves caller buffers intact.");
 
+RunStateFileRecoveryTests();
+Console.WriteLine("PASS: Unreadable device table and identity files are reported and kept, not overwritten.");
+
 await RunPersistentTestsAsync(token);
 Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
 
@@ -498,6 +501,101 @@ static void RunStateProtectionTests()
     var storedBefore = (byte[])stored.Clone();
     CryptographicOperations.ZeroMemory(opened);
     Require(stored.AsSpan().SequenceEqual(storedBefore), "wiping unprotected output leaves the stored bytes intact");
+}
+
+static void RunStateFileRecoveryTests()
+{
+    var root = Directory.CreateTempSubdirectory("hcl-state-").FullName;
+    try
+    {
+        var damaged = new byte[] { 0x7B, 0x22, 0x64 };
+
+        // ---- Device table ----
+        var stateDir = Path.Combine(root, "table");
+        var tablePath = Path.Combine(stateDir, "devices.json");
+        using (var store = new DeviceStore(stateDir))
+        {
+            Require(!store.StateWasUnreadable, "a missing device table is a clean first start");
+            Require(store.AddDevice("手机", "harmonyos", "192.168.1.20", "inst-state") is not null,
+                "device added before the table is damaged");
+        }
+
+        Require(!File.Exists(tablePath + ".tmp"), "no temporary file is left after a save");
+        File.WriteAllBytes(tablePath, damaged);
+        using (var peek = new DeviceStore(stateDir))
+        {
+            Require(peek.StateWasUnreadable && peek.GetDevices().Count == 0 && peek.UnreadableStatePath is null,
+                "an unreadable device table is reported and the store starts empty");
+        }
+
+        Require(File.ReadAllBytes(tablePath).AsSpan().SequenceEqual(damaged),
+            "opening the store does not touch an unreadable table");
+
+        using (var store = new DeviceStore(stateDir))
+        {
+            store.UpdatePreferences(false, "never");
+            var kept = store.UnreadableStatePath;
+            Require(kept is not null && kept != tablePath && File.ReadAllBytes(kept).AsSpan().SequenceEqual(damaged),
+                "the first save keeps the unreadable table under a new name");
+        }
+
+        using (var store = new DeviceStore(stateDir))
+        {
+            Require(!store.StateWasUnreadable && !store.AutoScanEnabled && store.AutoConnectMode == "never",
+                "the store is clean again once the replacement table is written");
+        }
+
+        // ---- Identity files ----
+        var identityDir = Path.Combine(root, "identity");
+        var caPath = Path.Combine(identityDir, "identity", "ca.pfx.enc");
+        var keyPath = Path.Combine(identityDir, "identity", "server-key.enc");
+        string firstCa;
+        string firstPin;
+        using (var first = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(first.ReplacedIdentityFiles.Count == 0, "a first start replaces no identity file");
+            firstCa = first.CaDerBase64;
+            firstPin = first.ServerPublicKeyPin;
+        }
+
+        File.WriteAllBytes(caPath, damaged);
+        string secondCa;
+        using (var second = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(second.ReplacedIdentityFiles.Count == 1 && second.ReplacedIdentityFiles[0] != caPath &&
+                File.ReadAllBytes(second.ReplacedIdentityFiles[0]).AsSpan().SequenceEqual(damaged),
+                "an unreadable authority file is reported and kept under a new name");
+            Require(second.CaDerBase64 != firstCa && second.ServerPublicKeyPin == firstPin,
+                "only the authority is replaced when only its file is unreadable");
+            secondCa = second.CaDerBase64;
+        }
+
+        using (var third = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(third.ReplacedIdentityFiles.Count == 0 && third.CaDerBase64 == secondCa,
+                "the replacement authority is loaded cleanly on the next start");
+        }
+
+        File.WriteAllBytes(keyPath, damaged);
+        using (var fourth = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, identityDir))
+        {
+            Require(fourth.ReplacedIdentityFiles.Count == 1 && fourth.ReplacedIdentityFiles[0] != keyPath &&
+                File.ReadAllBytes(fourth.ReplacedIdentityFiles[0]).AsSpan().SequenceEqual(damaged),
+                "an unreadable server key file is reported and kept under a new name");
+            Require(fourth.CaDerBase64 == secondCa && fourth.ServerPublicKeyPin != firstPin,
+                "only the server key is replaced when only its file is unreadable");
+        }
+    }
+    finally
+    {
+        try
+        {
+            Directory.Delete(root, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 }
 
 static async Task RunPersistentTestsAsync(CancellationToken token)
