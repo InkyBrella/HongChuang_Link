@@ -1,3 +1,10 @@
+/**
+ * 局域网 UDP 发现管理器。
+ * 职责：监听 UDP 45876 被动信标，按需发送 hcl_probe 脉冲获取电脑在线提示。
+ * 身份：使用每次启动随机生成的临时发现 ID，不做周期性手机广播，降低可追踪性。
+ * 生命周期：信标缓存 30 秒过期，并受 32 条总量与每 IP 2 条上限约束。
+ * 安全边界：发现阶段只暴露地址与端口，证书与 /v1/discover/info 仅在用户选中目标后才拉取。
+ */
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { connection, socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';

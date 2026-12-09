@@ -1,3 +1,10 @@
+/**
+ * 发现与控制 UI 门面。
+ * 职责：为 ArkUI 视图统筹 DeviceSettingsStore、LanDiscoveryManager、PairRequestClient 与 ControlChannelManager。
+ * 并发：缓存已配对服务端 ID 与端点集合，订阅控制事件后统一通知视图刷新。
+ * 生命周期：连接/吊销/分享事件经监听器分发横幅提示，视图订阅与退订成对管理。
+ * 安全边界：仅暴露经过校验的操作结果，端点变更与删除均走底层认证流程。
+ */
 import { common } from '@kit.AbilityKit';
 import { http } from '@kit.NetworkKit';
 import {

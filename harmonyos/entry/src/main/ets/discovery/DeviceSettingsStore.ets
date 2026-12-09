@@ -1,3 +1,11 @@
+/**
+ * 设备设置持久化仓库。
+ * 职责：保存已配对电脑元数据（地址/端口/证书/PIN/默认标记）与发现、自动连接偏好。
+ * 并发：所有记录读改写经 runExclusive 串行队列，避免并发覆盖丢失。
+ * 生命周期：写操作即时 flush；lastSeenMs 由控制通道心跳刷新。
+ * 一致性：upsert/remove 保留 needsRepairing 语义，401/吊销后由上层置位为需重新配对。
+ * 安全边界：仅在 /v1/devices/self 通过 CA+PIN 校验后才更新端点，不信任明文广播来源。
+ */
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import {

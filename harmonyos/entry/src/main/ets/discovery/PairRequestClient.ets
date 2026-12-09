@@ -1,3 +1,10 @@
+/**
+ * 配对请求客户端。
+ * 职责：完成 Commit-Reveal 六位 SAS 核验与 ECDSA P-256 设备密钥生成。
+ * 生命周期：私钥仅在内存 pendingPrivateKeys 暂存，双端确认且 /ack 成功后才落盘信任锚与凭据。
+ * 并发：pendingPrivateKeys 限制 16 条，淘汰最旧条目防止内存增长。
+ * 安全边界：所有请求均校验证书与 SPKI 钉扎；/ack 通知电脑擦除一次性凭据；私钥不外出。
+ */
 import { common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';

@@ -1,3 +1,10 @@
+/**
+ * 控制通道生命周期管理器。
+ * 职责：维护经认证的 /v1/control?ticket=<wsTicket> WSS 连接与在线状态。
+ * 安全边界：收到 hello.serverProof 并通过 SPKI 钉扎校验后才标记在线，失败即断开。
+ * 并发：单例管理多设备连接，重连采用指数退避并结合网络/信标唤醒，20s ping、45s 入站超时。
+ * 生命周期：回到后台且无进行中传输时挂起连接，前台恢复后按自动连接策略重建。
+ */
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection as netConnection, http, webSocket } from '@kit.NetworkKit';

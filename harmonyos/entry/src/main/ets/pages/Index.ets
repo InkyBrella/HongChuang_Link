@@ -1,11 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
-import {
-  createDefaultNotifications,
-  NotificationSourceItem,
-  ScreenShareStatus,
-  SendDraft
-} from '../model/FrontendModels';
+import { ScreenShareStatus, SendDraft } from '../model/FrontendModels';
 import { ScreenShareView } from '../components/PairingAndShareViews';
 import { SendConfirmView, SettingsPrivacyView } from '../components/SendAndSettingsViews';
 import { DeviceDetailView, DevicesTabView, ReceiveShareView, TransfersTabView } from '../components/TabsAndDetailViews';
@@ -39,7 +34,6 @@ struct Index {
   };
   @State private shareStatus: ScreenShareStatus = 'idle';
   @State private shareReason: string = '';
-  @State private notifications: NotificationSourceItem[] = [];
   @State private savedPairing: SavedPairingSummary | undefined = undefined;
   @State private loadingPairing: boolean = false;
   @State private noticeVisible: boolean = false;
@@ -48,7 +42,6 @@ struct Index {
   private noticeHideTimer: number = -1;
 
   aboutToAppear(): void {
-    this.notifications = createDefaultNotifications();
     this.controlEventHandler = () => { this.refreshSavedPairing(); };
     this.connectionNoticeHandler = (kind: ConnectionNoticeKind, message: string) => {
       this.showConnectionNotice(kind, message);
@@ -319,7 +312,6 @@ struct Index {
               hasPairing: this.savedPairing !== undefined,
               pairedEndpoint: this.pairedEndpoint(),
               pairedDeviceId: this.pairedDeviceId(),
-              notifications: $notifications,
               onOpenPair: () => { this.openRoute('PairAndUpload'); },
               onOpenDiagnostics: () => { this.openRoute('Diagnostics'); }
             })

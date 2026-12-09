@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { AutoConnectOption, createAutoConnectOptions, NotificationSourceItem, SendDraft } from '../model/FrontendModels';
+import { AutoConnectOption, createAutoConnectOptions, SendDraft } from '../model/FrontendModels';
 import {
   AutoConnectMode,
   loadDiscoveryPreferences,
@@ -69,7 +69,6 @@ export struct SettingsPrivacyView {
   @Prop hasPairing: boolean = false;
   @Prop pairedEndpoint: string = '';
   @Prop pairedDeviceId: string = '';
-  @Link notifications: NotificationSourceItem[];
   onOpenPair: () => void = () => {};
   onOpenDiagnostics: () => void = () => {};
 
@@ -230,26 +229,6 @@ export struct SettingsPrivacyView {
       .backgroundColor('#F7F8FA')
       .alignItems(HorizontalAlign.Start)
 
-      Text('通知偏好').fontSize(14).fontColor('#666666').width('100%')
-      ForEach(this.notifications, (item: NotificationSourceItem) => {
-        Row() {
-          Column({ space: 2 }) {
-            Text(item.title).fontSize(14).fontColor('#333333')
-            Text(item.subtitle).fontSize(11).fontColor('#999999')
-          }
-          .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
-          Text(item.stateLabel).fontSize(11).fontColor('#999999').margin({ right: 8 })
-          Toggle({ type: ToggleType.Switch, isOn: item.enabled })
-            .enabled(item.canToggle)
-            .onChange((isOn: boolean) => {
-              item.enabled = isOn;
-              item.stateLabel = isOn ? '已开启' : '已关闭';
-            })
-        }
-        .width('100%')
-        .padding({ top: 6, bottom: 6 })
-      }, (item: NotificationSourceItem) => item.id)
       Text('隐私说明').fontSize(14).fontColor('#666666').width('100%')
       Text('本应用仅在局域网内传输数据，剪贴板读取需你主动点击粘贴按钮触发；不收集、不上传任何内容。')
         .fontSize(12)
