@@ -1,10 +1,13 @@
+using System.Buffers;
 using System.Globalization;
 using System.Security;
 using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
 
 namespace HongChuangLink.Host;
 
-public sealed record ShareOffer(string OfferId, string FileName, long Size, string Sha256, int ChunkSize);
+public sealed record ShareOffer(string OfferId, string FileName, long Size, string Sha256, int ChunkSize,
+    IReadOnlyList<string>? ChunkSha256 = null);
 
 public sealed record ShareStatus(string State, string? OfferId = null, string? FileName = null,
     long? Size = null, string? Sha256 = null, int? ChunkSize = null)
@@ -19,6 +22,32 @@ public sealed class ShareException(int statusCode, string code, string message) 
 {
     public int StatusCode { get; } = statusCode;
     public string Code { get; } = code;
+}
+
+/// <summary>
+/// A rented buffer plus its valid length. Disposing returns the buffer to the shared pool so callers can
+/// stream chunks without copying while reusing allocations across requests.
+/// </summary>
+public readonly struct PooledChunk : IDisposable
+{
+    public PooledChunk(byte[] buffer, int length)
+    {
+        Buffer = buffer;
+        Length = length;
+    }
+
+    public byte[] Buffer { get; }
+    public int Length { get; }
+
+    public ReadOnlyMemory<byte> Memory => Buffer.AsMemory(0, Length);
+
+    public void Dispose()
+    {
+        if (Buffer is { Length: > 0 })
+        {
+            ArrayPool<byte>.Shared.Return(Buffer);
+        }
+    }
 }
 
 public sealed class ShareStore : IDisposable
@@ -71,6 +100,7 @@ public sealed class ShareStore : IDisposable
                 return [];
             }
 
+            // The list summary stays compact: the full per-chunk manifest is only returned for a single offer.
             return [_active.Offer];
         }
     }
@@ -80,7 +110,7 @@ public sealed class ShareStore : IDisposable
         lock (_stateGate)
         {
             var active = GetActiveLocked(offerId);
-            return active.Offer;
+            return active.DetailedOffer;
         }
     }
 
@@ -153,15 +183,29 @@ public sealed class ShareStore : IDisposable
     public async Task<byte[]> ReadChunkAsync(string? offerId, string offsetText,
         CancellationToken cancellationToken = default)
     {
-        await _operations.WaitAsync(cancellationToken);
+        using var pooled = await ReadChunkPooledAsync(offerId, offsetText, cancellationToken);
+        return pooled.Memory.ToArray();
+    }
+
+    public async Task<PooledChunk> ReadChunkPooledAsync(string? offerId, string offsetText,
+        CancellationToken cancellationToken = default)
+    {
+        // Chunk reads are lock-free: each reader holds a lease on the entry so the shared file handle stays
+        // valid until every in-flight reader is done, even if the offer is retired midway.
+        ShareEntry entry;
+        lock (_stateGate)
+        {
+            entry = GetActiveLocked(offerId);
+            if (!entry.TryAcquireReader())
+            {
+                throw OfferGone();
+            }
+        }
+
+        byte[]? rented = null;
+        var handedOff = false;
         try
         {
-            ShareEntry entry;
-            lock (_stateGate)
-            {
-                entry = GetActiveLocked(offerId);
-            }
-
             if (!long.TryParse(offsetText, NumberStyles.None, CultureInfo.InvariantCulture, out var offset))
             {
                 throw new ShareException(400, "invalid_offset", "The chunk offset is invalid.");
@@ -172,47 +216,67 @@ public sealed class ShareStore : IDisposable
                 throw new ShareException(416, "invalid_offset", "The chunk offset is outside the file.");
             }
 
-            try
-            {
-                if (!SourceMatches(entry))
-                {
-                    Retire(entry);
-                    throw OfferGone();
-                }
-
-                var length = checked((int)Math.Min(entry.Offer.ChunkSize, entry.Offer.Size - offset));
-                var bytes = new byte[length];
-                await using (var stream = new FileStream(entry.SourcePath, FileMode.Open, FileAccess.Read,
-                    FileShare.Read, ChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                {
-                    stream.Position = offset;
-                    await stream.ReadExactlyAsync(bytes, cancellationToken);
-                }
-
-                var digestIndex = checked((int)(offset / entry.Offer.ChunkSize));
-                if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), entry.ChunkDigests[digestIndex]) ||
-                    !SourceMatches(entry) || !IsActive(entry))
-                {
-                    Retire(entry);
-                    throw OfferGone();
-                }
-
-                return bytes;
-            }
-            catch (ShareException)
-            {
-                throw;
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                ArgumentException or NotSupportedException or SecurityException)
+            if (!SourceMatches(entry))
             {
                 Retire(entry);
                 throw OfferGone();
             }
+
+            var length = checked((int)Math.Min(entry.Offer.ChunkSize, entry.Offer.Size - offset));
+            if (length == 0)
+            {
+                handedOff = true;
+                return new PooledChunk(Array.Empty<byte>(), 0);
+            }
+
+            var buffer = ArrayPool<byte>.Shared.Rent(length);
+            rented = buffer;
+
+            var totalRead = 0;
+            var handle = entry.Handle;
+            while (totalRead < length)
+            {
+                var read = await RandomAccess.ReadAsync(handle, buffer.AsMemory(totalRead, length - totalRead),
+                    offset + totalRead, cancellationToken);
+                if (read == 0)
+                {
+                    Retire(entry);
+                    throw OfferGone();
+                }
+
+                totalRead += read;
+            }
+
+            var digestIndex = checked((int)(offset / entry.Offer.ChunkSize));
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(buffer.AsSpan(0, length)),
+                    entry.ChunkDigests[digestIndex]) ||
+                !SourceMatches(entry) || !IsActive(entry))
+            {
+                Retire(entry);
+                throw OfferGone();
+            }
+
+            handedOff = true;
+            return new PooledChunk(buffer, length);
+        }
+        catch (ShareException)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+            ArgumentException or NotSupportedException or SecurityException)
+        {
+            Retire(entry);
+            throw OfferGone();
         }
         finally
         {
-            _operations.Release();
+            if (!handedOff && rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+
+            entry.ReleaseReader();
         }
     }
 
@@ -270,8 +334,9 @@ public sealed class ShareStore : IDisposable
             }
 
             var lastWriteTimeUtc = info.LastWriteTimeUtc;
-            await using var stream = new FileStream(selectedFilePath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                ChunkSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using var stream = new FileStream(selectedFilePath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, ChunkSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (stream.Length != size)
             {
                 throw InvalidFile();
@@ -279,6 +344,7 @@ public sealed class ShareStore : IDisposable
 
             using var wholeFileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             var digests = new List<byte[]>();
+            var digestHex = new List<string>();
             var buffer = new byte[ChunkSize];
             long offset = 0;
             while (offset < size)
@@ -288,7 +354,9 @@ public sealed class ShareStore : IDisposable
                 var block = buffer.AsMemory(0, length);
                 await stream.ReadExactlyAsync(block, cancellationToken);
                 wholeFileHash.AppendData(buffer, 0, length);
-                digests.Add(SHA256.HashData(block.Span));
+                var digest = SHA256.HashData(block.Span);
+                digests.Add(digest);
+                digestHex.Add(Convert.ToHexStringLower(digest));
                 offset += length;
             }
 
@@ -305,7 +373,20 @@ public sealed class ShareStore : IDisposable
 
             var offer = new ShareOffer(NewOfferId(), fileName, size,
                 Convert.ToHexStringLower(wholeFileHash.GetHashAndReset()), ChunkSize);
-            return new ShareEntry(offer, Path.GetFullPath(selectedFilePath), lastWriteTimeUtc, digests.ToArray());
+            var detailed = offer with { ChunkSha256 = digestHex.ToArray() };
+            var fullPath = Path.GetFullPath(selectedFilePath);
+            var handle = File.OpenHandle(fullPath, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete, FileOptions.Asynchronous | FileOptions.RandomAccess);
+            try
+            {
+                return new ShareEntry(offer, detailed, fullPath, lastWriteTimeUtc, digests.ToArray(),
+                    digestHex.ToArray(), handle);
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
         }
         catch (ShareException)
         {
@@ -382,6 +463,9 @@ public sealed class ShareStore : IDisposable
         {
             _active = null;
         }
+
+        // The handle is released only once it is retired and no reader lease remains.
+        entry.RetireHandle();
     }
 
     private void ThrowIfDisposed()
@@ -404,6 +488,94 @@ public sealed class ShareStore : IDisposable
     private static ShareException OfferGone() =>
         new(410, "offer_gone", "The offer is no longer available.");
 
-    private sealed record ShareEntry(ShareOffer Offer, string SourcePath, DateTime LastWriteTimeUtc,
-        byte[][] ChunkDigests);
+    private sealed class ShareEntry : IDisposable
+    {
+        private readonly object _handleGate = new();
+        private SafeFileHandle? _handle;
+        private int _readers;
+        private bool _retired;
+
+        public ShareEntry(ShareOffer offer, ShareOffer detailedOffer, string sourcePath,
+            DateTime lastWriteTimeUtc, byte[][] chunkDigests, string[] chunkDigestHex, SafeFileHandle handle)
+        {
+            Offer = offer;
+            DetailedOffer = detailedOffer;
+            SourcePath = sourcePath;
+            LastWriteTimeUtc = lastWriteTimeUtc;
+            ChunkDigests = chunkDigests;
+            ChunkDigestHex = chunkDigestHex;
+            _handle = handle;
+        }
+
+        public ShareOffer Offer { get; }
+        public ShareOffer DetailedOffer { get; }
+        public string SourcePath { get; }
+        public DateTime LastWriteTimeUtc { get; }
+        public byte[][] ChunkDigests { get; }
+        public string[] ChunkDigestHex { get; }
+
+        public SafeFileHandle Handle
+        {
+            get
+            {
+                lock (_handleGate)
+                {
+                    return _handle ?? throw OfferGone();
+                }
+            }
+        }
+
+        public bool TryAcquireReader()
+        {
+            lock (_handleGate)
+            {
+                if (_retired)
+                {
+                    return false;
+                }
+
+                _readers++;
+                return true;
+            }
+        }
+
+        public void ReleaseReader()
+        {
+            SafeFileHandle? dispose = null;
+            lock (_handleGate)
+            {
+                _readers--;
+                if (_retired && _readers == 0)
+                {
+                    dispose = _handle;
+                    _handle = null;
+                }
+            }
+
+            dispose?.Dispose();
+        }
+
+        public void RetireHandle()
+        {
+            SafeFileHandle? dispose = null;
+            lock (_handleGate)
+            {
+                if (_retired)
+                {
+                    return;
+                }
+
+                _retired = true;
+                if (_readers == 0)
+                {
+                    dispose = _handle;
+                    _handle = null;
+                }
+            }
+
+            dispose?.Dispose();
+        }
+
+        public void Dispose() => RetireHandle();
+    }
 }

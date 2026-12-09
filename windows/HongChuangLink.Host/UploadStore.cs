@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -40,12 +42,16 @@ public sealed class UploadStore : IDisposable
     private readonly string _root;
     private readonly string _uploads;
     private readonly string _inbox;
+    private readonly int _commitIntervalChunks;
+    private readonly Action<string>? _faultHook;
+    private readonly Func<long, IOException?>? _writeFaultInjector;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, UploadRecord> _byId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _byRequestId = new(StringComparer.Ordinal);
     private bool _disposed;
 
-    public UploadStore(string root, string? inbox = null)
+    public UploadStore(string root, string? inbox = null, int commitIntervalChunks = 1,
+        Action<string>? faultHook = null, Func<long, IOException?>? writeFaultInjector = null)
     {
         if (string.IsNullOrWhiteSpace(root))
         {
@@ -55,6 +61,9 @@ public sealed class UploadStore : IDisposable
         _root = Path.GetFullPath(root);
         _uploads = Path.Combine(_root, "uploads");
         _inbox = inbox is null ? Path.Combine(_root, "inbox") : Path.GetFullPath(inbox);
+        _commitIntervalChunks = Math.Clamp(commitIntervalChunks, 1, 64);
+        _faultHook = faultHook;
+        _writeFaultInjector = writeFaultInjector;
         Directory.CreateDirectory(_uploads);
         Directory.CreateDirectory(_inbox);
         Recover();
@@ -123,6 +132,8 @@ public sealed class UploadStore : IDisposable
                 data.Flush(true);
             }
 
+            record.RunningHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+
             Persist(record);
             _byId[uploadId] = record;
             _byRequestId[record.RequestId] = uploadId;
@@ -150,6 +161,8 @@ public sealed class UploadStore : IDisposable
     public async Task<UploadStatus> PutChunkAsync(string? uploadId, long offset, long? contentLength,
         Stream body, CancellationToken cancellationToken)
     {
+        long expected;
+
         await _gate.WaitAsync(cancellationToken);
         try
         {
@@ -159,7 +172,7 @@ public sealed class UploadStore : IDisposable
                 throw new UploadException(409, "upload_state_conflict");
             }
 
-            var expected = Math.Min((long)record.ChunkSize, record.Size - record.CommittedOffset);
+            expected = Math.Min((long)record.ChunkSize, record.Size - record.CommittedOffset);
             if (offset < 0 || offset > record.Size || offset != record.CommittedOffset)
             {
                 throw new UploadException(409, "offset_conflict");
@@ -174,12 +187,20 @@ public sealed class UploadStore : IDisposable
             {
                 throw new UploadException(409, "offset_conflict");
             }
+        }
+        finally
+        {
+            _gate.Release();
+        }
 
-            var buffer = new byte[(int)expected];
+        var expectedLen = (int)expected;
+        var rented = ArrayPool<byte>.Shared.Rent(expectedLen);
+        try
+        {
             var total = 0;
-            while (total < buffer.Length)
+            while (total < expectedLen)
             {
-                var read = await body.ReadAsync(buffer.AsMemory(total), cancellationToken);
+                var read = await body.ReadAsync(rented.AsMemory(total, expectedLen - total), cancellationToken);
                 if (read == 0)
                 {
                     break;
@@ -188,49 +209,117 @@ public sealed class UploadStore : IDisposable
                 total += read;
             }
 
-            var extra = new byte[1];
-            if (total != buffer.Length || await body.ReadAsync(extra, cancellationToken) != 0)
+            var extraRead = 1;
+            if (total == expectedLen)
+            {
+                var extra = new byte[1];
+                extraRead = await body.ReadAsync(extra.AsMemory(0, 1), cancellationToken);
+            }
+
+            if (total != expectedLen || extraRead != 0)
             {
                 throw new UploadException(409, "offset_conflict");
             }
 
-            var dataPath = Path.Combine(UploadDirectory(record.UploadId), DataFile);
+            await _gate.WaitAsync(cancellationToken);
             try
             {
-                await using var stream = new FileStream(dataPath, FileMode.Open, FileAccess.Write, FileShare.None,
-                    64 * 1024, FileOptions.Asynchronous | FileOptions.WriteThrough);
-                stream.Seek(offset, SeekOrigin.Begin);
-                await stream.WriteAsync(buffer, cancellationToken);
-                await stream.FlushAsync(cancellationToken);
-                stream.Flush(true);
-            }
-            catch (IOException)
-            {
-                throw new UploadException(507, "insufficient_storage");
-            }
+                var record = Find(uploadId);
+                if (record.State != Receiving)
+                {
+                    throw new UploadException(409, "upload_state_conflict");
+                }
 
-            var previousOffset = record.CommittedOffset;
-            record.CommittedOffset = offset + expected;
-            try
-            {
-                Persist(record);
-            }
-            catch (IOException)
-            {
-                record.CommittedOffset = previousOffset;
-                throw new UploadException(507, "insufficient_storage");
-            }
-            catch
-            {
-                record.CommittedOffset = previousOffset;
-                throw;
-            }
+                if (record.CommittedOffset != offset)
+                {
+                    throw new UploadException(409, "offset_conflict");
+                }
 
-            return ToStatus(record);
+                var dataPath = Path.Combine(UploadDirectory(record.UploadId), DataFile);
+                try
+                {
+                    if (record.RunningHash is null)
+                    {
+                        record.ActiveStream?.Dispose();
+                        record.ActiveStream = null;
+                        await PrimeHashAsync(record, dataPath, offset, cancellationToken);
+                    }
+
+                    record.ActiveStream ??= new FileStream(dataPath, FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                        FileShare.None, 64 * 1024, FileOptions.Asynchronous);
+
+                    if (_writeFaultInjector?.Invoke(offset) is { } injectedIo)
+                    {
+                        throw injectedIo;
+                    }
+
+                    record.ActiveStream!.Seek(offset, SeekOrigin.Begin);
+                    await record.ActiveStream!.WriteAsync(rented.AsMemory(0, expectedLen), cancellationToken);
+                }
+                catch (Exception persistError)
+                {
+                    CloseRuntimeResources(record);
+                    if (persistError is IOException ioError)
+                    {
+                        throw MapIoException(ioError);
+                    }
+
+                    if (persistError is UnauthorizedAccessException)
+                    {
+                        throw new UploadException(500, "storage_write_failed");
+                    }
+
+                    throw;
+                }
+
+                record.RunningHash!.AppendData(rented, 0, expectedLen);
+
+                var nextOffset = offset + expectedLen;
+                var previousUnflushed = record.UnflushedChunks;
+                record.CommittedOffset = nextOffset;
+                record.UnflushedChunks++;
+
+                var shouldFlush = nextOffset == record.Size || record.UnflushedChunks >= _commitIntervalChunks;
+                if (shouldFlush)
+                {
+                    try
+                    {
+                        await record.ActiveStream!.FlushAsync(cancellationToken);
+                        record.ActiveStream!.Flush(true);
+                        _faultHook?.Invoke("after_data_flush_before_meta");
+                        Persist(record);
+                        record.DurableOffset = nextOffset;
+                        record.UnflushedChunks = 0;
+                    }
+                    catch (Exception persistError)
+                    {
+                        record.CommittedOffset = offset;
+                        record.UnflushedChunks = previousUnflushed;
+                        CloseRuntimeResources(record);
+                        if (persistError is IOException ioError)
+                        {
+                            throw MapIoException(ioError);
+                        }
+
+                        if (persistError is UnauthorizedAccessException)
+                        {
+                            throw new UploadException(500, "storage_write_failed");
+                        }
+
+                        throw;
+                    }
+                }
+
+                return ToStatus(record);
+            }
+            finally
+            {
+                _gate.Release();
+            }
         }
         finally
         {
-            _gate.Release();
+            ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -260,26 +349,66 @@ public sealed class UploadStore : IDisposable
                 throw new UploadException(409, "upload_incomplete");
             }
 
+            if (record.ActiveStream is not null && record.UnflushedChunks > 0)
+            {
+                try
+                {
+                    record.ActiveStream.Flush(true);
+                    Persist(record);
+                    record.DurableOffset = record.CommittedOffset;
+                    record.UnflushedChunks = 0;
+                }
+                catch (Exception persistError)
+                {
+                    CloseRuntimeResources(record);
+                    if (persistError is IOException ioError)
+                    {
+                        throw MapIoException(ioError);
+                    }
+
+                    if (persistError is UnauthorizedAccessException)
+                    {
+                        throw new UploadException(500, "storage_write_failed");
+                    }
+
+                    throw;
+                }
+            }
+
+            record.ActiveStream?.Dispose();
+            record.ActiveStream = null;
+
             var dataPath = Path.Combine(UploadDirectory(record.UploadId), DataFile);
             if (!File.Exists(dataPath))
             {
-                if (record.FinalName is not null && DestinationExists(record))
+                if (record.FinalName is not null && DestinationMatchesHash(record))
                 {
                     record.State = Completed;
                     Persist(record);
+                    CloseRuntimeResources(record);
                     return ToStatus(record);
                 }
 
                 record.State = Failed;
                 Persist(record);
+                CloseRuntimeResources(record);
                 throw new UploadException(422, "integrity_check_failed");
             }
 
             string actual;
-            await using (var stream = new FileStream(dataPath, FileMode.Open, FileAccess.Read, FileShare.Read,
-                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            if (record.RunningHash is not null)
             {
-                actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
+                actual = Convert.ToHexString(record.RunningHash.GetHashAndReset()).ToLowerInvariant();
+                record.RunningHash.Dispose();
+                record.RunningHash = null;
+            }
+            else
+            {
+                await using (var stream = new FileStream(dataPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                {
+                    actual = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken)).ToLowerInvariant();
+                }
             }
 
             if (!string.Equals(actual, record.Sha256, StringComparison.Ordinal))
@@ -287,6 +416,7 @@ public sealed class UploadStore : IDisposable
                 TryDelete(dataPath);
                 record.State = Failed;
                 Persist(record);
+                CloseRuntimeResources(record);
                 throw new UploadException(422, "integrity_check_failed");
             }
 
@@ -295,6 +425,7 @@ public sealed class UploadStore : IDisposable
             {
                 record.FinalName ??= UniqueName(record.FileName);
                 Persist(record);
+                _faultHook?.Invoke("after_final_name_persist_before_move");
                 var destination = Path.Combine(_inbox, record.FinalName);
                 if (File.Exists(destination))
                 {
@@ -307,6 +438,7 @@ public sealed class UploadStore : IDisposable
                     File.Move(dataPath, destination);
                     moved = true;
                     TryWriteMarkOfTheWeb(destination);
+                    _faultHook?.Invoke("after_inbox_move_before_complete_persist");
                 }
                 catch (IOException) when (File.Exists(destination))
                 {
@@ -321,6 +453,7 @@ public sealed class UploadStore : IDisposable
 
             record.State = Completed;
             Persist(record);
+            CloseRuntimeResources(record);
             return ToStatus(record);
         }
         finally
@@ -357,6 +490,7 @@ public sealed class UploadStore : IDisposable
                 throw;
             }
 
+            CloseRuntimeResources(record);
             TryDelete(Path.Combine(UploadDirectory(record.UploadId), DataFile));
             return ToStatus(record);
         }
@@ -374,6 +508,11 @@ public sealed class UploadStore : IDisposable
         }
 
         _disposed = true;
+        foreach (var record in _byId.Values)
+        {
+            CloseRuntimeResources(record);
+        }
+
         _gate.Dispose();
     }
 
@@ -382,8 +521,10 @@ public sealed class UploadStore : IDisposable
         foreach (var directory in Directory.EnumerateDirectories(_uploads))
         {
             var id = Path.GetFileName(directory);
+            TryDelete(Path.Combine(directory, MetaFile + ".tmp"));
             if (!IsIdentifier(id))
             {
+                TryDeleteDirectory(directory);
                 continue;
             }
 
@@ -401,6 +542,7 @@ public sealed class UploadStore : IDisposable
             }
             catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
             {
+                TryDeleteDirectory(directory);
                 continue;
             }
 
@@ -411,6 +553,7 @@ public sealed class UploadStore : IDisposable
                 record.ChunkSize is not (ChunkUnit or 2 * ChunkUnit or 4 * ChunkUnit) ||
                 record.State is not (Receiving or Completed or Cancelled or Failed))
             {
+                TryDeleteDirectory(directory);
                 continue;
             }
 
@@ -426,7 +569,8 @@ public sealed class UploadStore : IDisposable
             {
                 if (!File.Exists(dataPath))
                 {
-                    if (record.CommittedOffset == record.Size && record.FinalName is not null && DestinationExists(record))
+                    if (record.CommittedOffset == record.Size && record.FinalName is not null &&
+                        DestinationMatchesHash(record))
                     {
                         record.State = Completed;
                     }
@@ -460,11 +604,13 @@ public sealed class UploadStore : IDisposable
                 TryDelete(dataPath);
                 if (record.State != Failed && record.State != Cancelled)
                 {
-                    record.State = record.FinalName is not null && DestinationExists(record) ? Completed : Failed;
+                    record.State = record.FinalName is not null && DestinationMatchesHash(record) ? Completed : Failed;
                     Persist(record);
                 }
             }
 
+            record.DurableOffset = record.CommittedOffset;
+            record.UnflushedChunks = 0;
             _byId[record.UploadId] = record;
             _byRequestId[record.RequestId] = record.UploadId;
         }
@@ -494,10 +640,92 @@ public sealed class UploadStore : IDisposable
 
     private string UploadDirectory(string uploadId) => Path.Combine(_uploads, uploadId);
 
-    private bool DestinationExists(UploadRecord record) =>
-        record.FinalName is not null && IsSafeFileName(record.FinalName) &&
-        File.Exists(Path.Combine(_inbox, record.FinalName)) &&
-        new FileInfo(Path.Combine(_inbox, record.FinalName)).Length == record.Size;
+    private bool DestinationMatchesHash(UploadRecord record)
+    {
+        if (record.FinalName is null || !IsSafeFileName(record.FinalName))
+        {
+            return false;
+        }
+
+        var path = Path.Combine(_inbox, record.FinalName);
+        try
+        {
+            if (!File.Exists(path) || new FileInfo(path).Length != record.Size)
+            {
+                return false;
+            }
+
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var actual = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+            return string.Equals(actual, record.Sha256, StringComparison.Ordinal);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static void CloseRuntimeResources(UploadRecord record)
+    {
+        try
+        {
+            record.ActiveStream?.Dispose();
+        }
+        catch (IOException)
+        {
+        }
+
+        record.ActiveStream = null;
+        record.RunningHash?.Dispose();
+        record.RunningHash = null;
+    }
+
+    private static async Task PrimeHashAsync(UploadRecord record, string dataPath, long offset,
+        CancellationToken cancellationToken)
+    {
+        var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
+        {
+            if (offset > 0)
+            {
+                await using var stream = new FileStream(dataPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                var remaining = offset;
+                while (remaining > 0)
+                {
+                    var read = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)),
+                        cancellationToken);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    hash.AppendData(buffer, 0, read);
+                    remaining -= read;
+                }
+            }
+
+            record.RunningHash = hash;
+        }
+        catch
+        {
+            hash.Dispose();
+            throw;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    public static UploadException MapIoException(IOException error)
+    {
+        var diskFull = error.HResult == 28 || (error.HResult & 0xFFFF) is 0x70 or 0x27;
+        return diskFull
+            ? new UploadException(507, "insufficient_storage")
+            : new UploadException(500, "storage_write_failed");
+    }
 
     private string UniqueName(string fileName)
     {
@@ -538,6 +766,7 @@ public sealed class UploadStore : IDisposable
             stream.Flush(true);
         }
 
+        _faultHook?.Invoke("after_meta_tmp_before_move");
         File.Move(temporary, final, true);
     }
 
@@ -669,5 +898,17 @@ public sealed class UploadStore : IDisposable
         public int ChunkSize { get; set; }
         public string State { get; set; } = string.Empty;
         public long CommittedOffset { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public FileStream? ActiveStream { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public IncrementalHash? RunningHash { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public long DurableOffset { get; set; }
+
+        [System.Text.Json.Serialization.JsonIgnore]
+        public int UnflushedChunks { get; set; }
     }
 }

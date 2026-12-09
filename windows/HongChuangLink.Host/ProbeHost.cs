@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -850,7 +851,9 @@ public static class ProbeHost
                     })
                 });
             }));
+        builder.Services.AddSingleton<HostDisposables>();
         var app = builder.Build();
+        _ = app.Services.GetRequiredService<HostDisposables>();
         app.UseWebSockets();
         app.MapGet("/v1/health", () => Results.Json(new { status = "ok", protocolVersion = 1 }));
         app.MapGet("/m0/control-probe", context =>
@@ -885,8 +888,38 @@ public static class ProbeHost
         }
     }
 
+    private sealed class HostDisposables : IDisposable
+    {
+        private readonly object _gate = new();
+        private readonly List<IDisposable> _items = [];
+
+        public void Register(IDisposable item)
+        {
+            lock (_gate)
+            {
+                _items.Add(item);
+            }
+        }
+
+        public void Dispose()
+        {
+            List<IDisposable> snapshot;
+            lock (_gate)
+            {
+                snapshot = [.. _items];
+                _items.Clear();
+            }
+
+            foreach (var item in snapshot)
+            {
+                item.Dispose();
+            }
+        }
+    }
+
     private static void EnableUploads(WebApplication app, UploadStore store, Func<string, bool> authorize)
     {
+        app.Services.GetRequiredService<HostDisposables>().Register(store);
         app.Lifetime.ApplicationStopped.Register(store.Dispose);
         app.MapPost("/v1/uploads", context =>
             HandleAsync(context, authorize, async () =>
@@ -975,14 +1008,14 @@ public static class ProbeHost
         app.MapGet("/v1/offers/{offerId}/chunks/{offset}", async context =>
             await HandleOfferAsync(context, authorize, async () =>
             {
-                var bytes = await store.ReadChunkAsync(
+                using var chunk = await store.ReadChunkPooledAsync(
                     context.Request.RouteValues["offerId"] as string,
                     context.Request.RouteValues["offset"] as string ?? string.Empty,
                     context.RequestAborted);
                 context.Response.StatusCode = StatusCodes.Status200OK;
                 context.Response.ContentType = "application/octet-stream";
-                context.Response.ContentLength = bytes.Length;
-                await context.Response.Body.WriteAsync(bytes, context.RequestAborted);
+                context.Response.ContentLength = chunk.Length;
+                await context.Response.Body.WriteAsync(chunk.Memory, context.RequestAborted);
             }));
     }
 

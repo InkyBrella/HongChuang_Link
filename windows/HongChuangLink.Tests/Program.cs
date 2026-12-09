@@ -137,6 +137,9 @@ Console.WriteLine("PASS: Asymmetric P-256 device authentication, challenge repla
 await RunBatch5SecurityBoundaryTestsAsync(token);
 Console.WriteLine("PASS: TLS 1.3 enforcement, zero leaked key containers, MOTW Zone.Identifier, QR operator confirmation, and discovery bounds.");
 
+await RunBatch6TransferIoAndRecoveryTestsAsync(token);
+Console.WriteLine("PASS: Lock-free slow upload body reads, power-loss recovery fault points, orphan dir purge, inbox SHA-256 verification, 507/500 mapping, commit batching, and concurrent chunk shares.");
+
 if (OperatingSystem.IsWindows())
 {
     H264DecoderTests.Run();
@@ -2228,6 +2231,364 @@ static async Task RunBatch5SecurityBoundaryTestsAsync(CancellationToken token)
     }
 }
 
+static async Task RunBatch6TransferIoAndRecoveryTestsAsync(CancellationToken token)
+{
+    // 1. B-S7: Slow upload body read runs outside UploadStore._gate so status/cancel return immediately.
+    var s7Root = Path.Combine(Path.GetTempPath(), $"hcl-b6-s7-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(s7Root);
+    try
+    {
+        using var store = new UploadStore(s7Root);
+        var chunk = RandomNumberGenerator.GetBytes(16 * 1024);
+        var (created, _) = await store.CreateAsync(RequestId(), "slow.bin", chunk.Length, Sha256(chunk), token);
+        using var slowStream = new BlockingChunkStream(chunk);
+        var putTask = store.PutChunkAsync(created.UploadId, 0, chunk.Length, slowStream, token);
+        await slowStream.EnteredRead.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var midStatus = await store.GetAsync(created.UploadId, token);
+        var cancelStatus = await store.CancelAsync(created.UploadId, token);
+        sw.Stop();
+        Require(midStatus.State == "receiving" && cancelStatus.State == "cancelled", "B-S7: Get and Cancel succeed while slow chunk is mid-read");
+        Require(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"B-S7: metadata operations must not block on slow body read ({sw.ElapsedMilliseconds}ms)");
+
+        slowStream.ReleaseRead();
+        UploadException? conflict = null;
+        try
+        {
+            await putTask;
+        }
+        catch (UploadException ex)
+        {
+            conflict = ex;
+        }
+
+        Require(conflict is { StatusCode: 409, Code: "upload_state_conflict" }, "B-S7: cancelled upload rejects in-flight PutChunkAsync after body read");
+    }
+    finally
+    {
+        Directory.Delete(s7Root, recursive: true);
+    }
+
+    // 2. B-C8: MapIoException returns 507 ONLY for actual disk-full HResults, and 500 for other IOExceptions.
+    var c8Root = Path.Combine(Path.GetTempPath(), $"hcl-b6-c8-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(c8Root);
+    try
+    {
+        IOException? nextFault = null;
+        using var store = new UploadStore(c8Root, writeFaultInjector: _ => nextFault);
+        var payload = RandomNumberGenerator.GetBytes(4096);
+        var (created, _) = await store.CreateAsync(RequestId(), "io.bin", payload.Length, Sha256(payload), token);
+
+        nextFault = new IOException("Disk full", unchecked((int)0x80070070));
+        UploadException? diskFullErr = null;
+        try
+        {
+            await store.PutChunkAsync(created.UploadId, 0, payload.Length, new MemoryStream(payload), token);
+        }
+        catch (UploadException ex)
+        {
+            diskFullErr = ex;
+        }
+        Require(diskFullErr is { StatusCode: 507, Code: "insufficient_storage" }, "B-C8: disk-full HResult 0x70 maps to 507");
+
+        nextFault = new IOException("Sharing violation", unchecked((int)0x80070020));
+        UploadException? genericIoErr = null;
+        try
+        {
+            await store.PutChunkAsync(created.UploadId, 0, payload.Length, new MemoryStream(payload), token);
+        }
+        catch (UploadException ex)
+        {
+            genericIoErr = ex;
+        }
+        Require(genericIoErr is { StatusCode: 500, Code: "storage_write_failed" }, "B-C8: non-disk-full IOException maps to 500");
+    }
+    finally
+    {
+        Directory.Delete(c8Root, recursive: true);
+    }
+
+    // 3. B-C1: Deterministic crash/power-loss fault injection across data flush, meta.tmp rename, and inbox move.
+    var c1Root = Path.Combine(Path.GetTempPath(), $"hcl-b6-c1-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(c1Root);
+    try
+    {
+        var twoChunks = RandomNumberGenerator.GetBytes(2 * UploadStore.ChunkUnit);
+        var sha = Sha256(twoChunks);
+        var reqId = RequestId();
+        string uploadId;
+
+        // Fault point A: crash right after chunk 2 data flush, before meta.json update.
+        var crashOnChunk2DataFlush = false;
+        using (var store1 = new UploadStore(c1Root, faultHook: point =>
+        {
+            if (crashOnChunk2DataFlush && point == "after_data_flush_before_meta")
+            {
+                throw new InvalidOperationException("simulated_power_cut_after_data_flush");
+            }
+        }))
+        {
+            var (created, _) = await store1.CreateAsync(reqId, "powercut.bin", twoChunks.Length, sha, token);
+            uploadId = created.UploadId;
+            await store1.PutChunkAsync(uploadId, 0, UploadStore.ChunkUnit,
+                new MemoryStream(twoChunks, 0, UploadStore.ChunkUnit, writable: false), token);
+
+            crashOnChunk2DataFlush = true;
+            var crashed = false;
+            try
+            {
+                await store1.PutChunkAsync(uploadId, UploadStore.ChunkUnit, UploadStore.ChunkUnit,
+                    new MemoryStream(twoChunks, UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false), token);
+            }
+            catch (InvalidOperationException)
+            {
+                crashed = true;
+            }
+            Require(crashed, "B-C1: fault point after_data_flush_before_meta triggered");
+        }
+
+        // Fault point B: restart recovers offset = 1 MiB (truncating uncommitted tail), then crash after writing meta.json.tmp.
+        var crashOnMetaTmp = false;
+        using (var store2 = new UploadStore(c1Root, faultHook: point =>
+        {
+            if (crashOnMetaTmp && point == "after_meta_tmp_before_move")
+            {
+                throw new InvalidOperationException("simulated_power_cut_after_meta_tmp");
+            }
+        }))
+        {
+            var statusAfterA = await store2.GetAsync(uploadId, token);
+            Require(statusAfterA.State == "receiving" && statusAfterA.CommittedOffset == UploadStore.ChunkUnit,
+                "B-C1: uncommitted tail truncated back to chunk 1 offset");
+
+            crashOnMetaTmp = true;
+            var crashed = false;
+            try
+            {
+                await store2.PutChunkAsync(uploadId, UploadStore.ChunkUnit, UploadStore.ChunkUnit,
+                    new MemoryStream(twoChunks, UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false), token);
+            }
+            catch (InvalidOperationException)
+            {
+                crashed = true;
+            }
+            Require(crashed, "B-C1: fault point after_meta_tmp_before_move triggered");
+            Require(File.Exists(Path.Combine(c1Root, "uploads", uploadId, "meta.json.tmp")),
+                "B-C1: leftover meta.json.tmp exists before recovery");
+        }
+
+        // Fault point C: restart cleans meta.json.tmp, re-uploads chunk 2, then crashes in CompleteAsync after moving to inbox/.
+        using (var store3 = new UploadStore(c1Root, faultHook: point =>
+        {
+            if (point == "after_inbox_move_before_complete_persist")
+            {
+                throw new InvalidOperationException("simulated_power_cut_after_inbox_move");
+            }
+        }))
+        {
+            Require(!File.Exists(Path.Combine(c1Root, "uploads", uploadId, "meta.json.tmp")),
+                "B-C1: startup recovery removes leftover meta.json.tmp");
+            var statusAfterB = await store3.GetAsync(uploadId, token);
+            Require(statusAfterB.CommittedOffset == UploadStore.ChunkUnit, "B-C1: previous meta.json remained intact");
+
+            await store3.PutChunkAsync(uploadId, UploadStore.ChunkUnit, UploadStore.ChunkUnit,
+                new MemoryStream(twoChunks, UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false), token);
+
+            var crashed = false;
+            try
+            {
+                await store3.CompleteAsync(uploadId, token);
+            }
+            catch (InvalidOperationException)
+            {
+                crashed = true;
+            }
+            Require(crashed, "B-C1: fault point after_inbox_move_before_complete_persist triggered");
+        }
+
+        // Final restart verifies inbox/powercut.bin SHA-256 and marks upload completed.
+        using (var store4 = new UploadStore(c1Root))
+        {
+            var finalStatus = await store4.GetAsync(uploadId, token);
+            Require(finalStatus.State == "completed" && finalStatus.FileName == "powercut.bin",
+                "B-C1: recovery after inbox move marks upload completed once SHA-256 matches");
+            Require(File.ReadAllBytes(Path.Combine(c1Root, "inbox", "powercut.bin")).AsSpan().SequenceEqual(twoChunks),
+                "B-C1: inbox file bytes match");
+        }
+    }
+    finally
+    {
+        Directory.Delete(c1Root, recursive: true);
+    }
+
+    // 4. B-C4 + B-C5: Corrupted/orphan upload directories are purged; mismatched inbox SHA-256 is NEVER marked completed.
+    var c4Root = Path.Combine(Path.GetTempPath(), $"hcl-b6-c4c5-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(c4Root);
+    try
+    {
+        var uploadsDir = Path.Combine(c4Root, "uploads");
+        var inboxDir = Path.Combine(c4Root, "inbox");
+        Directory.CreateDirectory(uploadsDir);
+        Directory.CreateDirectory(inboxDir);
+
+        var corruptId = RequestId();
+        var corruptDir = Path.Combine(uploadsDir, corruptId);
+        Directory.CreateDirectory(corruptDir);
+        await File.WriteAllTextAsync(Path.Combine(corruptDir, "meta.json"), "{corrupted-json", token);
+        await File.WriteAllBytesAsync(Path.Combine(corruptDir, "data.part"), new byte[8192], token);
+
+        var badNameDir = Path.Combine(uploadsDir, "not-a-valid-id");
+        Directory.CreateDirectory(badNameDir);
+        await File.WriteAllBytesAsync(Path.Combine(badNameDir, "orphan.bin"), new byte[4096], token);
+
+        var mismatchId = RequestId();
+        var mismatchDir = Path.Combine(uploadsDir, mismatchId);
+        Directory.CreateDirectory(mismatchDir);
+        var expectedBytes = "expected-original-content"u8.ToArray();
+        var wrongSameLenBytes = "tampered-different-conten"u8.ToArray();
+        Require(expectedBytes.Length == wrongSameLenBytes.Length, "B-C5: test fixture same length");
+        await File.WriteAllBytesAsync(Path.Combine(inboxDir, "collision.bin"), wrongSameLenBytes, token);
+        var fakeMeta = JsonSerializer.Serialize(new
+        {
+            uploadId = mismatchId,
+            requestId = RequestId(),
+            fileName = "collision.bin",
+            finalName = "collision.bin",
+            size = expectedBytes.Length,
+            sha256 = Sha256(expectedBytes),
+            chunkSize = UploadStore.ChunkUnit,
+            state = "receiving",
+            committedOffset = expectedBytes.Length
+        });
+        await File.WriteAllTextAsync(Path.Combine(mismatchDir, "meta.json"), fakeMeta, token);
+
+        using var store = new UploadStore(c4Root);
+        Require(!Directory.Exists(corruptDir) && !Directory.Exists(badNameDir),
+            "B-C4: corrupted meta.json and invalid-ID orphan directories are purged on startup");
+        var mismatchStatus = await store.GetAsync(mismatchId, token);
+        Require(mismatchStatus.State == "failed",
+            "B-C5: inbox file with same name and length but wrong SHA-256 must NOT recover as completed");
+    }
+    finally
+    {
+        Directory.Delete(c4Root, recursive: true);
+    }
+
+    // 5. B-P6 + B-P2: Batched commit interval (commitIntervalChunks = 4) with streaming IncrementalHash verification.
+    var p6Root = Path.Combine(Path.GetTempPath(), $"hcl-b6-p6-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(p6Root);
+    try
+    {
+        var fiveChunks = RandomNumberGenerator.GetBytes(5 * UploadStore.ChunkUnit);
+        using var store = new UploadStore(p6Root, commitIntervalChunks: 4);
+        var (created, _) = await store.CreateAsync(RequestId(), "batched.bin", fiveChunks.Length, Sha256(fiveChunks), token);
+        var metaPath = Path.Combine(p6Root, "uploads", created.UploadId, "meta.json");
+
+        for (var i = 0; i < 3; i++)
+        {
+            var off = i * UploadStore.ChunkUnit;
+            await store.PutChunkAsync(created.UploadId, off, UploadStore.ChunkUnit,
+                new MemoryStream(fiveChunks, off, UploadStore.ChunkUnit, writable: false), token);
+        }
+        var persistedBefore4 = Field(await File.ReadAllTextAsync(metaPath, token), "committedOffset");
+        Require(persistedBefore4 == "0", "B-P6: meta.json is not flushed on chunks 1..3 when commitIntervalChunks=4");
+
+        await store.PutChunkAsync(created.UploadId, 3 * UploadStore.ChunkUnit, UploadStore.ChunkUnit,
+            new MemoryStream(fiveChunks, 3 * UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false), token);
+        var persistedAt4 = Field(await File.ReadAllTextAsync(metaPath, token), "committedOffset");
+        Require(persistedAt4 == (4 * UploadStore.ChunkUnit).ToString(), "B-P6: meta.json flushes at 4th chunk");
+
+        await store.PutChunkAsync(created.UploadId, 4 * UploadStore.ChunkUnit, UploadStore.ChunkUnit,
+            new MemoryStream(fiveChunks, 4 * UploadStore.ChunkUnit, UploadStore.ChunkUnit, writable: false), token);
+        var completed = await store.CompleteAsync(created.UploadId, token);
+        Require(completed.State == "completed" && completed.FileName == "batched.bin",
+            "B-P6/B-P2: batched upload completes via streaming hash");
+    }
+    finally
+    {
+        Directory.Delete(p6Root, recursive: true);
+    }
+
+    // 6. B-P7: GET /v1/offers/{id} includes chunkSha256 manifest, and 8 concurrent chunk reads succeed lock-free.
+    var p7Root = Path.Combine(Path.GetTempPath(), $"hcl-b6-p7-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(p7Root);
+    try
+    {
+        var shareSource = Path.Combine(p7Root, "shared-4m.bin");
+        var fourChunks = RandomNumberGenerator.GetBytes(4 * ShareStore.ChunkSize);
+        await File.WriteAllBytesAsync(shareSource, fourChunks, token);
+
+        var p7State = Path.Combine(p7Root, "state");
+        var p7Clock = new ShiftedClock();
+        using var p7Identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, p7State, p7Clock);
+        var p7Devices = new DeviceStore(p7State, p7Clock);
+        var p7DeviceId = RequestId();
+        var p7Credential = RequestId() + RequestId();
+        Require(p7Devices.RecordDevice(p7DeviceId, p7Credential, "P7-Phone", "harmonyos", "127.0.0.1", "inst-p7"),
+            "B-P7: record test device");
+        using var shares = new ShareStore();
+        await shares.PublishAsync(shareSource, token);
+        var pairRequests = new PairRequestStore(p7Clock);
+        var control = new ControlChannelHub();
+        var pairing = new PairingSession(p7Clock);
+        var sessions = new DeviceSessionAuth(p7Clock);
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = p7Identity,
+            DeviceName = "PC",
+            Devices = p7Devices,
+            PairRequests = pairRequests,
+            Control = control,
+            Shares = shares,
+            StorageRoot = p7Root,
+            Pairing = pairing,
+            Sessions = sessions
+        });
+        await app.StartAsync(token);
+        var p7Origin = new Uri(app.Urls.Single());
+        using var client = new HttpClient(CreateHandler(p7Identity.Authority));
+
+        var listResp = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(p7Origin, "/v1/offers"), p7Credential), token);
+        Require(listResp.Status == HttpStatusCode.OK, "B-P7: list offers succeeds");
+        using var listDoc = JsonDocument.Parse(listResp.Body);
+        var offerId = listDoc.RootElement.GetProperty("offers")[0].GetProperty("offerId").GetString()!;
+
+        var detailResp = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(p7Origin, $"/v1/offers/{offerId}"), p7Credential), token);
+        Require(detailResp.Status == HttpStatusCode.OK, "B-P7: get single offer succeeds");
+        using var detailDoc = JsonDocument.Parse(detailResp.Body);
+        var chunkManifest = detailDoc.RootElement.GetProperty("chunkSha256");
+        Require(chunkManifest.ValueKind == JsonValueKind.Array && chunkManifest.GetArrayLength() == 4,
+            "B-P7: single offer exposes 4-chunk chunkSha256 manifest");
+        for (var i = 0; i < 4; i++)
+        {
+            var expectedChunkHash = Convert.ToHexStringLower(SHA256.HashData(
+                fourChunks.AsSpan(i * ShareStore.ChunkSize, ShareStore.ChunkSize)));
+            Require(chunkManifest[i].GetString() == expectedChunkHash, $"B-P7: chunk {i} manifest digest matches");
+        }
+
+        var downloadTasks = Enumerable.Range(0, 8).Select(async worker =>
+        {
+            var chunkIdx = worker % 4;
+            var offset = chunkIdx * ShareStore.ChunkSize;
+            using var req = Authorized(HttpMethod.Get, new Uri(p7Origin, $"/v1/offers/{offerId}/chunks/{offset}"), p7Credential);
+            using var resp = await client.SendAsync(req, token);
+            Require(resp.StatusCode == HttpStatusCode.OK, $"B-P7: concurrent reader {worker} returned 200");
+            var bytes = await resp.Content.ReadAsByteArrayAsync(token);
+            Require(bytes.AsSpan().SequenceEqual(fourChunks.AsSpan(offset, ShareStore.ChunkSize)),
+                $"B-P7: concurrent reader {worker} payload matches");
+        });
+        await Task.WhenAll(downloadTasks);
+
+        await app.StopAsync(token);
+        p7Devices.Dispose();
+    }
+    finally
+    {
+        Directory.Delete(p7Root, recursive: true);
+    }
+}
+
 static Task<(HttpStatusCode Status, string Body)> PutChunkAsync(HttpClient client, Uri origin, string bearer,
     string uploadId, long offset, byte[] data, int start, int length, CancellationToken token)
 {
@@ -2292,4 +2653,38 @@ sealed class PairingTestClock : TimeProvider
     public override long GetTimestamp() => _timestamp;
     public override DateTimeOffset GetUtcNow() => Origin + TimeSpan.FromTicks(_timestamp);
     public void Advance(TimeSpan elapsed) => _timestamp += elapsed.Ticks;
+}
+
+sealed class BlockingChunkStream(byte[] payload) : Stream
+{
+    private int _position;
+    private readonly TaskCompletionSource _releaseRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource EnteredRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public void ReleaseRead() => _releaseRead.TrySetResult();
+
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        EnteredRead.TrySetResult();
+        await _releaseRead.Task.WaitAsync(cancellationToken);
+        if (_position >= payload.Length)
+        {
+            return 0;
+        }
+
+        var count = Math.Min(buffer.Length, payload.Length - _position);
+        payload.AsMemory(_position, count).CopyTo(buffer);
+        _position += count;
+        return count;
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => payload.Length;
+    public override long Position { get => _position; set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
 }
