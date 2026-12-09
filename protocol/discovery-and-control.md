@@ -153,6 +153,8 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 - `CredentialHash`（SHA-256；不存明文凭证）
 - `LastKnownIp`、`IsDefault`、`PairedAtUtc`、`LastSeenUtc`
 
+设备表只在配对、撤销、改名、切换默认设备、修改连接设置或设备地址变化时写盘。`LastSeenUtc` 在内存中随每个已认证请求更新，在控制连接结束或宿主停止时随表一起保存；在线状态只存在于内存。
+
 连接设置：
 
 - `AutoScanEnabled`（bool，默认 `true`）

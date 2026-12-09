@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HongChuangLink.Core;
 
 namespace HongChuangLink.Host;
@@ -21,10 +22,12 @@ public sealed class DeviceStore : IDisposable
     private readonly string _file;
     private readonly string _directory;
     private DeviceState _state;
+    private bool _activityPending;
     private bool _disposed;
 
     /// <summary>
-    /// Raised after any persisted mutation (pairing, rename, online state, revocation, preferences).
+    /// Raised after any persisted mutation (pairing, rename, revocation, preferences) and after online-state
+    /// changes, which are kept in memory only.
     /// </summary>
     public event Action? StateChanged;
 
@@ -313,6 +316,11 @@ public sealed class DeviceStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Records activity for a device. Every authorized request lands here, so the timestamp stays in memory
+    /// and reaches disk with the next save; only a changed address is written at once, because discovery
+    /// probes that address after a restart.
+    /// </summary>
     public void MarkSeen(string? deviceId, string? ipAddress)
     {
         lock (_gate)
@@ -325,15 +333,21 @@ public sealed class DeviceStore : IDisposable
 
             device.LastSeenUtc = _clock.GetUtcNow();
             var normalized = NormalizeIp(ipAddress);
-            if (normalized is not null)
+            if (normalized is null || string.Equals(device.LastKnownIp, normalized, StringComparison.Ordinal))
             {
-                device.LastKnownIp = normalized;
+                _activityPending = true;
+                return;
             }
 
-            SaveLocked();
+            device.LastKnownIp = normalized;
+            SaveActivityLocked();
         }
     }
 
+    /// <summary>
+    /// Updates the in-memory online flag. Going offline also saves the activity recorded during the session,
+    /// so the last-seen time survives a restart without a write per request.
+    /// </summary>
     public bool SetOnline(string? deviceId, bool online)
     {
         lock (_gate)
@@ -348,9 +362,18 @@ public sealed class DeviceStore : IDisposable
             if (online)
             {
                 device.LastSeenUtc = _clock.GetUtcNow();
+                _activityPending = true;
+                NotifyChanged();
+            }
+            else if (_activityPending)
+            {
+                SaveActivityLocked();
+            }
+            else
+            {
+                NotifyChanged();
             }
 
-            SaveLocked();
             return true;
         }
     }
@@ -604,6 +627,26 @@ public sealed class DeviceStore : IDisposable
 
     private void SaveLocked()
     {
+        PersistLocked();
+        NotifyChanged();
+    }
+
+    /// <summary>
+    /// Saves activity-only changes. A disposed store belongs to a host that has stopped; a successor may
+    /// already own the file, so late callbacks from old connections must not write over it.
+    /// </summary>
+    private void SaveActivityLocked()
+    {
+        if (!_disposed)
+        {
+            PersistLocked();
+        }
+
+        NotifyChanged();
+    }
+
+    private void PersistLocked()
+    {
         var plain = JsonSerializer.SerializeToUtf8Bytes(_state, JsonOptions);
         try
         {
@@ -618,6 +661,11 @@ public sealed class DeviceStore : IDisposable
             CryptographicOperations.ZeroMemory(plain);
         }
 
+        _activityPending = false;
+    }
+
+    private void NotifyChanged()
+    {
         try
         {
             StateChanged?.Invoke();
@@ -638,6 +686,23 @@ public sealed class DeviceStore : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (_activityPending)
+            {
+                try
+                {
+                    PersistLocked();
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    // Losing the last-seen times of this run is acceptable; shutdown must not fail over it.
+                }
+            }
+
             _disposed = true;
         }
     }
@@ -660,6 +725,9 @@ public sealed class DeviceStore : IDisposable
         public bool IsDefault { get; set; }
         public DateTimeOffset PairedAtUtc { get; set; }
         public DateTimeOffset LastSeenUtc { get; set; }
+
+        // Runtime state: a device is online only while this process holds its control connection.
+        [JsonIgnore]
         public bool IsOnline { get; set; }
     }
 }

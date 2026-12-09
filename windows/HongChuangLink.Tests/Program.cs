@@ -119,6 +119,9 @@ Console.WriteLine("PASS: State protection round trip leaves caller buffers intac
 await RunPersistentTestsAsync(token);
 Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
 
+await RunPersistentHostRegressionTestsAsync(token);
+Console.WriteLine("PASS: Device table write frequency.");
+
 if (OperatingSystem.IsWindows())
 {
     H264DecoderTests.Run();
@@ -884,6 +887,122 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
     static bool pairingSessionApprove(PairRequestStore store, string requestId) => store.Approve(requestId);
 
     static bool SetDefaultViaStore(DeviceStore store, string deviceId) => store.SetDefault(deviceId);
+}
+
+static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
+{
+    var root = Directory.CreateTempSubdirectory("hcl-regress-").FullName;
+    var stateDir = Path.Combine(root, "state");
+    try
+    {
+        var devices = new DeviceStore(stateDir);
+        var pairRequests = new PairRequestStore();
+        var control = new ControlChannelHub();
+        var shares = new ShareStore();
+        using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir);
+        using var client = new HttpClient(CreateHandler(identity.Authority));
+        using var invoker = new HttpMessageInvoker(CreateHandler(identity.Authority));
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "回归电脑",
+            Devices = devices,
+            PairRequests = pairRequests,
+            Control = control,
+            Shares = shares,
+            StorageRoot = root,
+            Pairing = null
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+        var controlUri = new UriBuilder(origin) { Scheme = "wss", Path = "/v1/control" }.Uri;
+
+        async Task<(string DeviceId, string Credential)> PairAsync(string name, string instanceId)
+        {
+            var created = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post,
+                new Uri(origin, "/v1/pair/requests"))
+            { Content = JsonBody(new { clientName = name, platform = "harmonyos", clientInstanceId = instanceId }) }, token);
+            Require(created.Status == HttpStatusCode.Created, $"pair request for {name}");
+            var requestId = Field(created.Body, "requestId")!;
+            Require(pairRequests.Approve(requestId), $"approve {name}");
+            var polled = await SendAsync(client, new HttpRequestMessage(HttpMethod.Get,
+                new Uri(origin, $"/v1/pair/requests/{requestId}")), token);
+            return (Field(polled.Body, "deviceId")!, Field(polled.Body, "credential")!);
+        }
+
+        async Task<ClientWebSocket> OpenControlAsync(string credential)
+        {
+            var socket = new ClientWebSocket();
+            socket.Options.SetRequestHeader("Authorization", $"Bearer {credential}");
+            await socket.ConnectAsync(controlUri, invoker, token);
+            var hello = await ReceiveJsonAsync(socket, token);
+            Require(hello.GetProperty("type").GetString() == "hello", "control hello before regression steps");
+            return socket;
+        }
+
+        // ---- Authorized requests keep activity in memory instead of rewriting the device table ----
+        var phone = await PairAsync("手机甲", "inst-regress-a");
+        var tablePath = Path.Combine(stateDir, "devices.json");
+        var tableBefore = File.ReadAllBytes(tablePath);
+        var writtenBefore = File.GetLastWriteTimeUtc(tablePath);
+        var activityFloor = DateTimeOffset.UtcNow;
+        await Task.Delay(30, token);
+        for (var index = 0; index < 10; index++)
+        {
+            var offers = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"),
+                phone.Credential), token);
+            Require(offers.Status == HttpStatusCode.OK, "authorized request during write-frequency check");
+        }
+
+        Require(File.GetLastWriteTimeUtc(tablePath) == writtenBefore &&
+            File.ReadAllBytes(tablePath).AsSpan().SequenceEqual(tableBefore),
+            "authorized requests leave the device table file untouched");
+        Require(devices.GetDevice(phone.DeviceId)!.LastSeenUtc >= activityFloor,
+            "activity time is tracked in memory");
+
+        using (var session = await OpenControlAsync(phone.Credential))
+        {
+            await WaitUntilAsync(() => devices.GetDevice(phone.DeviceId)!.IsOnline, token, "device online after control open");
+            await session.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+
+        await WaitUntilAsync(() => !devices.GetDevice(phone.DeviceId)!.IsOnline, token, "device offline after control close");
+        using (var reloaded = new DeviceStore(stateDir))
+        {
+            var saved = reloaded.GetDevice(phone.DeviceId)!;
+            Require(saved.LastSeenUtc >= activityFloor && !saved.IsOnline,
+                "activity time is saved once when the control session ends");
+        }
+
+        await app.StopAsync(token);
+        shares.Dispose();
+        devices.Dispose();
+    }
+    finally
+    {
+        try
+        {
+            Directory.Delete(root, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}
+
+static async Task WaitUntilAsync(Func<bool> condition, CancellationToken token, string test)
+{
+    for (var attempt = 0; attempt < 100; attempt++)
+    {
+        if (condition())
+        {
+            return;
+        }
+
+        await Task.Delay(50, token);
+    }
+
+    throw new InvalidOperationException($"Failed: {test}");
 }
 
 static string IssueInvitation(PairingSession pairing, Uri origin, ProbeIdentity identity)
