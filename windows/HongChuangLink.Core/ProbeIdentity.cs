@@ -7,17 +7,54 @@ namespace HongChuangLink.Core;
 
 public sealed class ProbeIdentity : IDisposable
 {
+    private readonly object _certificateGate = new();
+    private readonly ECDsa? _serverKey;
+    private readonly IPAddress? _address;
+    private readonly TimeProvider _clock;
+    private X509Certificate2 _serverCertificate;
+    private X509Certificate2? _previousServerCertificate;
+    private bool _disposed;
+
     private ProbeIdentity(X509Certificate2 authority, X509Certificate2 serverCertificate, string serverId,
-        IReadOnlyList<string>? replacedIdentityFiles = null)
+        IReadOnlyList<string>? replacedIdentityFiles = null, ECDsa? serverKey = null, IPAddress? address = null,
+        TimeProvider? clock = null)
     {
         Authority = authority;
-        ServerCertificate = serverCertificate;
+        _serverCertificate = serverCertificate;
         ServerId = serverId;
         ReplacedIdentityFiles = replacedIdentityFiles ?? [];
+        _serverKey = serverKey;
+        _address = address;
+        _clock = clock ?? TimeProvider.System;
     }
 
+    /// <summary>
+    /// How long an issued server certificate is valid.
+    /// </summary>
+    public static TimeSpan ServerCertificateLifetime { get; } = TimeSpan.FromHours(12);
+
+    /// <summary>
+    /// A persistent identity issues a new server certificate once the current one has less than this left.
+    /// </summary>
+    public static TimeSpan ServerCertificateRenewalMargin { get; } = TimeSpan.FromHours(1);
+
     public X509Certificate2 Authority { get; }
-    public X509Certificate2 ServerCertificate { get; }
+
+    /// <summary>
+    /// The server certificate issued most recently. Hosts that stay up should present
+    /// <see cref="GetCurrentServerCertificate"/> to each new connection instead of holding on to this value.
+    /// </summary>
+    public X509Certificate2 ServerCertificate
+    {
+        get
+        {
+            lock (_certificateGate)
+            {
+                return _serverCertificate;
+            }
+        }
+    }
+
     public string ServerId { get; }
 
     /// <summary>
@@ -39,12 +76,45 @@ public sealed class ProbeIdentity : IDisposable
         Create(certificateAddress, compact: true);
 
     /// <summary>
+    /// Returns the server certificate to present to a new connection. A persistent identity signs its server
+    /// key again once the current certificate is within <see cref="ServerCertificateRenewalMargin"/> of
+    /// expiry, so a host that stays up longer than one certificate lifetime keeps accepting connections.
+    /// The key is unchanged, so the public-key pin held by paired devices stays valid. One-shot identities
+    /// return their only certificate.
+    /// </summary>
+    public X509Certificate2 GetCurrentServerCertificate()
+    {
+        lock (_certificateGate)
+        {
+            if (_disposed || _serverKey is null || _address is null)
+            {
+                return _serverCertificate;
+            }
+
+            var now = _clock.GetUtcNow();
+            if (now.UtcDateTime >= _serverCertificate.NotAfter.ToUniversalTime() - ServerCertificateRenewalMargin)
+            {
+                var renewed = IssueServerCertificate(Authority, _serverKey, _address, now);
+
+                // A handshake in flight may still hold the outgoing certificate, so it is released one renewal later.
+                _previousServerCertificate?.Dispose();
+                _previousServerCertificate = _serverCertificate;
+                _serverCertificate = renewed;
+            }
+
+            return _serverCertificate;
+        }
+    }
+
+    /// <summary>
     /// Loads (or first-time creates) a long-lived ECDSA P-256 root CA and stable server identifier from
     /// <paramref name="stateDirectory"/>, then issues a short-lived server certificate carrying the current
     /// <paramref name="address"/> as an IP SAN. Paired clients keep trusting the same CA across host restarts,
-    /// port changes, and IP changes (once they refresh the address).
+    /// port changes, and IP changes (once they refresh the address). The certificate is reissued while the
+    /// host runs; see <see cref="GetCurrentServerCertificate"/>. <paramref name="clock"/> is for tests.
     /// </summary>
-    public static ProbeIdentity CreateOrLoadPersistent(IPAddress address, string stateDirectory)
+    public static ProbeIdentity CreateOrLoadPersistent(IPAddress address, string stateDirectory,
+        TimeProvider? clock = null)
     {
         if (string.IsNullOrWhiteSpace(stateDirectory))
         {
@@ -61,23 +131,16 @@ public sealed class ProbeIdentity : IDisposable
         {
             var serverId = LoadOrCreateServerId(Path.Combine(identityRoot, "server-id.txt"));
             var serverKey = LoadOrCreateServerKey(Path.Combine(identityRoot, "server-key.enc"), replaced);
-            X509Certificate2 server;
             try
             {
-                server = IssueServerCertificate(authority, serverKey, address);
-            }
-            finally
-            {
-                serverKey.Dispose();
-            }
-
-            try
-            {
-                return new ProbeIdentity(authority, server, serverId, replaced);
+                // The identity keeps the server key so it can sign the next certificate without a restart.
+                var time = clock ?? TimeProvider.System;
+                var server = IssueServerCertificate(authority, serverKey, address, time.GetUtcNow());
+                return new ProbeIdentity(authority, server, serverId, replaced, serverKey, address, time);
             }
             catch
             {
-                server.Dispose();
+                serverKey.Dispose();
                 throw;
             }
         }
@@ -207,9 +270,8 @@ public sealed class ProbeIdentity : IDisposable
     }
 
     private static X509Certificate2 IssueServerCertificate(X509Certificate2 authority, ECDsa serverKey,
-        IPAddress address)
+        IPAddress address, DateTimeOffset now)
     {
-        var now = DateTimeOffset.UtcNow;
         var serverRequest = new CertificateRequest($"CN={address}", serverKey, HashAlgorithmName.SHA256);
         serverRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, critical: true));
         serverRequest.CertificateExtensions.Add(
@@ -221,7 +283,7 @@ public sealed class ProbeIdentity : IDisposable
         serverRequest.CertificateExtensions.Add(names.Build());
 
         var serial = RandomNumberGenerator.GetBytes(16);
-        using var server = serverRequest.Create(authority, now.AddMinutes(-5), now.AddHours(12), serial);
+        using var server = serverRequest.Create(authority, now.AddMinutes(-5), now + ServerCertificateLifetime, serial);
 
         if (!OperatingSystem.IsWindows())
         {
@@ -300,7 +362,19 @@ public sealed class ProbeIdentity : IDisposable
 
     public void Dispose()
     {
-        ServerCertificate.Dispose();
+        lock (_certificateGate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _previousServerCertificate?.Dispose();
+            _serverCertificate.Dispose();
+            _serverKey?.Dispose();
+        }
+
         Authority.Dispose();
     }
 }

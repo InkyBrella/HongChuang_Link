@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -10,6 +11,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -105,7 +107,10 @@ public static class ProbeHost
     /// </summary>
     public static WebApplication BuildForPersistent(IPAddress address, int port, HostContext context)
     {
-        var app = BuildDiagnostics(address, port, context.Identity.ServerCertificate, null);
+        // The persistent host can outlive one certificate, so each connection asks the identity for the
+        // current one instead of binding the listener to the certificate issued at startup.
+        var app = BuildDiagnostics(address, port, context.Identity.ServerCertificate, null,
+            context.Identity.GetCurrentServerCertificate);
         var devices = context.Devices;
         var pairs = context.PairRequests;
         var control = context.Control;
@@ -501,7 +506,7 @@ public static class ProbeHost
     }
 
     private static WebApplication BuildDiagnostics(IPAddress address, int port, X509Certificate2 serverCertificate,
-        Action? onControlProbeReceived)
+        Action? onControlProbeReceived, Func<X509Certificate2>? currentCertificate = null)
     {
         if (address.AddressFamily != AddressFamily.InterNetwork ||
             address.GetAddressBytes()[0] is 0 or >= 224)
@@ -515,7 +520,20 @@ public static class ProbeHost
             server.Listen(address, port, listener =>
             {
                 listener.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
-                listener.UseHttps(serverCertificate);
+                if (currentCertificate is null)
+                {
+                    listener.UseHttps(serverCertificate);
+                    return;
+                }
+
+                var certificates = new ServerCertificateSource(currentCertificate);
+                listener.UseHttps(new TlsHandshakeCallbackOptions
+                {
+                    OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificateContext = certificates.Current()
+                    })
+                });
             }));
         var app = builder.Build();
         app.UseWebSockets();
@@ -524,6 +542,32 @@ public static class ProbeHost
             EchoAsync(context, app.Lifetime.ApplicationStopping, onControlProbeReceived, app.Logger));
 
         return app;
+    }
+
+    /// <summary>
+    /// Supplies the TLS certificate context for new connections. The context is built once per certificate,
+    /// as Kestrel does for a fixed certificate, and rebuilt only when the identity hands out a new one.
+    /// </summary>
+    private sealed class ServerCertificateSource(Func<X509Certificate2> currentCertificate)
+    {
+        private readonly object _gate = new();
+        private X509Certificate2? _certificate;
+        private SslStreamCertificateContext? _context;
+
+        public SslStreamCertificateContext Current()
+        {
+            var certificate = currentCertificate();
+            lock (_gate)
+            {
+                if (_context is null || !ReferenceEquals(certificate, _certificate))
+                {
+                    _context = SslStreamCertificateContext.Create(certificate, additionalCertificates: null);
+                    _certificate = certificate;
+                }
+
+                return _context;
+            }
+        }
     }
 
     private static void EnableUploads(WebApplication app, UploadStore store, Func<string, bool> authorize)

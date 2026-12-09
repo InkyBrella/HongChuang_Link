@@ -128,6 +128,9 @@ Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification
 await RunPersistentHostRegressionTestsAsync(token);
 Console.WriteLine("PASS: Device table write frequency, self-only revocation, client instance id binding, and presence across reconnects.");
 
+await RunCertificateRenewalTestsAsync(token);
+Console.WriteLine("PASS: A running persistent host reissues its server certificate before expiry and keeps its public-key pin.");
+
 if (OperatingSystem.IsWindows())
 {
     H264DecoderTests.Run();
@@ -1211,6 +1214,104 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
     }
 }
 
+static async Task RunCertificateRenewalTestsAsync(CancellationToken token)
+{
+    var root = Directory.CreateTempSubdirectory("hcl-renew-").FullName;
+    var stateDir = Path.Combine(root, "state");
+    try
+    {
+        var clock = new ShiftedClock();
+        using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, clock);
+        var pin = identity.ServerPublicKeyPin;
+        var issued = identity.GetCurrentServerCertificate();
+        var issuedSerial = issued.SerialNumber;
+        var issuedExpiry = issued.NotAfter;
+
+        var devices = new DeviceStore(stateDir);
+        var shares = new ShareStore();
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "续签电脑",
+            Devices = devices,
+            PairRequests = new PairRequestStore(),
+            Control = new ControlChannelHub(),
+            Shares = shares,
+            StorageRoot = root,
+            Pairing = null
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+
+        // With the real time, a client that validates the chain, the IP SAN and validity accepts the host.
+        using (var strict = new HttpClient(CreateHandler(identity.Authority)))
+        {
+            using var health = await strict.GetAsync(new Uri(origin, "/v1/health"), token);
+            Require(health.StatusCode == HttpStatusCode.OK, "persistent host serves TLS through the per-connection certificate");
+        }
+
+        clock.Advance(ProbeIdentity.ServerCertificateLifetime - ProbeIdentity.ServerCertificateRenewalMargin -
+            TimeSpan.FromMinutes(1));
+        Require(await PresentedSerialAsync(origin, token) == issuedSerial &&
+            ReferenceEquals(identity.GetCurrentServerCertificate(), issued),
+            "the certificate is kept while more than the renewal margin remains");
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        var renewedSerial = await PresentedSerialAsync(origin, token);
+        var renewed = identity.ServerCertificate;
+        Require(renewedSerial != issuedSerial && renewedSerial == renewed.SerialNumber,
+            "a new connection inside the renewal margin gets a reissued certificate");
+        Require(renewed.NotAfter > issuedExpiry && identity.ServerPublicKeyPin == pin,
+            "reissuing extends validity and keeps the public-key pin");
+
+        using (var chain = new X509Chain())
+        {
+            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            chain.ChainPolicy.CustomTrustStore.Add(identity.Authority);
+            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+            chain.ChainPolicy.VerificationTime = renewed.NotBefore.AddMinutes(10);
+            Require(chain.Build(renewed), "the reissued certificate chains to the persistent authority");
+        }
+
+        clock.Advance(ProbeIdentity.ServerCertificateLifetime + ProbeIdentity.ServerCertificateLifetime);
+        var laterSerial = await PresentedSerialAsync(origin, token);
+        Require(laterSerial != renewedSerial && laterSerial != issuedSerial && identity.ServerPublicKeyPin == pin,
+            "reissuing repeats for a host that stays up");
+
+        await app.StopAsync(token);
+        shares.Dispose();
+        devices.Dispose();
+    }
+    finally
+    {
+        try
+        {
+            Directory.Delete(root, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}
+
+static async Task<string> PresentedSerialAsync(Uri origin, CancellationToken token)
+{
+    string? serial = null;
+    using var handler = new SocketsHttpHandler { UseProxy = false };
+
+    // The shifted clock puts later certificates outside the system clock's idea of "now", so this client
+    // does not judge validity. It only records which certificate a fresh connection is given.
+    handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, _, _) =>
+    {
+        serial = certificate?.GetSerialNumberString();
+        return true;
+    };
+    using var client = new HttpClient(handler);
+    using var response = await client.GetAsync(new Uri(origin, "/v1/health"), token);
+    Require(response.StatusCode == HttpStatusCode.OK && serial is not null, "health over a fresh TLS connection");
+    return serial!;
+}
+
 static async Task RequireSocketEndsAsync(ClientWebSocket socket, CancellationToken token, string test)
 {
     using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -1576,6 +1677,13 @@ static string? Field(string json, string name)
 }
 
 static string? Code(string json) => Field(json, "code");
+
+sealed class ShiftedClock : TimeProvider
+{
+    private TimeSpan _shift = TimeSpan.Zero;
+    public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow + _shift;
+    public void Advance(TimeSpan elapsed) => _shift += elapsed;
+}
 
 sealed class PairingTestClock : TimeProvider
 {
