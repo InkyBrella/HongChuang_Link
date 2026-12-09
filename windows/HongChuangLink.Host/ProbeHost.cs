@@ -127,6 +127,18 @@ public static class ProbeHost
             return false;
         }
 
+        string? AuthenticatedDeviceId(string? authorization)
+        {
+            if (authorization is null || authorization.Length <= 7 ||
+                !authorization.AsSpan(0, 7).Equals("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var credential = authorization[7..];
+            return Authorize(credential) ? devices.FindDeviceIdByCredential(credential) : null;
+        }
+
         EnableUploads(app, new UploadStore(context.StorageRoot), Authorize);
         EnableOffers(app, shares, Authorize);
 
@@ -284,12 +296,19 @@ public static class ProbeHost
         app.MapDelete("/v1/devices/{deviceId}", async (HttpContext http) =>
         {
             http.Response.Headers.CacheControl = "no-store";
-            if (!IsAuthorized(http.Request.Headers.Authorization, Authorize))
+            var callerId = AuthenticatedDeviceId(http.Request.Headers.Authorization);
+            if (callerId is null)
             {
                 return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
             }
 
+            // A credential speaks for its own device only. Other devices are removed by the operator on the PC.
             var deviceId = http.Request.RouteValues["deviceId"] as string;
+            if (!string.Equals(callerId, deviceId, StringComparison.Ordinal))
+            {
+                return Results.Json(new { code = "forbidden" }, UploadJson, statusCode: 403);
+            }
+
             if (!devices.Revoke(deviceId))
             {
                 return Results.Json(new { code = "device_not_found" }, UploadJson, statusCode: 404);
@@ -471,14 +490,10 @@ public static class ProbeHost
                 await context.Control.SendToAsync(deviceId, new { type = "pong", ts = frame.Ts }, cancellationToken);
                 break;
             case "hello":
-                if (!string.IsNullOrWhiteSpace(frame.ClientInstanceId))
+                // The device may rename itself and report its client instance id when none is recorded yet.
+                // It cannot take an id that another device holds; see DeviceStore.BindClientInstance.
+                if (context.Devices.BindClientInstance(deviceId, frame.ClientInstanceId, frame.DeviceName))
                 {
-                    context.Devices.BindClientInstance(deviceId, frame.ClientInstanceId, frame.DeviceName);
-                    context.Control.NotifyDevicesChanged();
-                }
-                else if (!string.IsNullOrWhiteSpace(frame.DeviceName))
-                {
-                    context.Devices.RenameDevice(deviceId, frame.DeviceName);
                     context.Control.NotifyDevicesChanged();
                 }
                 break;

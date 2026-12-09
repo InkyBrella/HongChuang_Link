@@ -109,13 +109,13 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 
 ## DELETE /v1/devices/{deviceId}
 
-需 `Authorization: Bearer <credential>` 认证。成功返回 200 `{ "removed": "<deviceId>" }`。宿主立即：
+需 `Authorization: Bearer <credential>` 认证，且路径中的 `deviceId` 必须是该凭证所属的设备：设备只能撤销自己。成功返回 200 `{ "removed": "<deviceId>" }`。宿主立即：
 
 - 从持久设备表移除该设备。
 - 向其活跃 `/v1/control` WebSocket 发送 `{ "type": "revoked", "deviceId": "..." }` 后关闭连接。
 - 后续使用该 credential 访问 `/v1/uploads`、`/v1/offers`、`/v1/control` 均立即返回 401。
 
-未认证返回 401，未知设备返回 404。电脑端本地撤销通过 `RevokePairedDeviceAsync(deviceId)` 执行同样动作。
+未认证返回 401；`deviceId` 不是凭证所属的设备返回 `403 { "code": "forbidden" }`；设备已不存在返回 404。撤销其他设备只能在电脑端进行，电脑端通过 `RevokePairedDeviceAsync(deviceId)` 执行同样动作。
 
 ## WSS /v1/control
 
@@ -141,7 +141,7 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 | --- | --- | --- |
 | 客户端 → 服务端 | `{ "type": "ping", "ts": 123 }` | 保活 |
 | 服务端 → 客户端 | `{ "type": "pong", "ts": 123 }` | 回显时间戳 |
-| 客户端 → 服务端 | `{ "type": "hello", "deviceName": "..." }` | 更新设备显示名称 |
+| 客户端 → 服务端 | `{ "type": "hello", "deviceName": "...", "clientInstanceId": "..." }` | 更新设备显示名称。`clientInstanceId` 只在该设备还没有记录时补记；设备已有记录，或该值已被其他设备占用时忽略 |
 | 服务端 → 客户端 | `{ "type": "offer_changed", "active": true, "offerId": "...", "fileName": "...", "size": 123 }` | 分享发布或取消时推送 |
 | 服务端 → 客户端 | `{ "type": "revoked", "deviceId": "..." }` | 设备被撤销后推送并关闭 |
 

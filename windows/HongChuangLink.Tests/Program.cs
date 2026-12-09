@@ -123,7 +123,7 @@ await RunPersistentTestsAsync(token);
 Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
 
 await RunPersistentHostRegressionTestsAsync(token);
-Console.WriteLine("PASS: Device table write frequency.");
+Console.WriteLine("PASS: Device table write frequency, self-only revocation, and client instance id binding.");
 
 if (OperatingSystem.IsWindows())
 {
@@ -837,9 +837,14 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
                 invoker, token);
             await ReceiveJsonAsync(revokeSocket, token);
 
-            var deleteResult = await SendAsync(authClient, Authorized(HttpMethod.Delete,
+            var foreignDelete = await SendAsync(authClient, Authorized(HttpMethod.Delete,
                 new Uri(origin, $"/v1/devices/{qrDeviceId}"), survivorCredential), token);
-            Require(deleteResult.Status == HttpStatusCode.OK, "authenticated DELETE revokes device");
+            Require(foreignDelete.Status == HttpStatusCode.Forbidden,
+                "DELETE with another device's credential is forbidden");
+
+            var deleteResult = await SendAsync(authClient, Authorized(HttpMethod.Delete,
+                new Uri(origin, $"/v1/devices/{qrDeviceId}"), qrCredential), token);
+            Require(deleteResult.Status == HttpStatusCode.OK, "authenticated DELETE revokes the caller's own device");
 
             using var recvCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             recvCts.CancelAfter(TimeSpan.FromSeconds(8));
@@ -854,7 +859,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
 
         Require(devices.GetDevices().Count == 1, "revoked device removed from store");
 
-        // ---- Second device added then revoked via HTTP using the surviving device ----
+        // ---- Second device added, then it revokes itself via HTTP ----
         var victimRequest = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
             new Uri(origin, "/v1/pair/requests"))
         { Content = JsonBody(new { clientName = "待撤销手机", platform = "harmonyos", clientInstanceId = "inst-4" }) }, token);
@@ -871,7 +876,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             victimSelfBefore.Body.Contains(victimDeviceId), "GET /v1/devices/self returns current device");
 
         var victimDelete = await SendAsync(authClient, Authorized(HttpMethod.Delete,
-            new Uri(origin, $"/v1/devices/{victimDeviceId}"), survivorCredential), token);
+            new Uri(origin, $"/v1/devices/{victimDeviceId}"), Field(victimApproved.Body, "credential")!), token);
         Require(victimDelete.Status == HttpStatusCode.OK, "authenticated DELETE revokes victim device");
         Require(devices.GetDevices().Count == 1, "victim device removed after HTTP revoke");
         var victimCredentialRejected = await SendAsync(authClient,
@@ -1070,6 +1075,61 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
             var saved = reloaded.GetDevice(phone.DeviceId)!;
             Require(saved.LastSeenUtc >= activityFloor && !saved.IsOnline,
                 "activity time is saved once when the control session ends");
+        }
+
+        // ---- A credential can revoke only its own device ----
+        var other = await PairAsync("手机乙", "inst-regress-b");
+        var foreignRevoke = await SendAsync(client, Authorized(HttpMethod.Delete,
+            new Uri(origin, $"/v1/devices/{phone.DeviceId}"), other.Credential), token);
+        Require(foreignRevoke.Status == HttpStatusCode.Forbidden && Code(foreignRevoke.Body) == "forbidden",
+            "a device cannot revoke another device");
+        var phoneStillPaired = await SendAsync(client, Authorized(HttpMethod.Get,
+            new Uri(origin, "/v1/devices/self"), phone.Credential), token);
+        Require(phoneStillPaired.Status == HttpStatusCode.OK && devices.GetDevices().Count == 2,
+            "the device named in a forbidden DELETE stays paired");
+
+        // ---- hello cannot take a client instance id that another device holds ----
+        Require(devices.SetDefault(phone.DeviceId), "first phone is the default device");
+        var ping = Encoding.UTF8.GetBytes("{\"type\":\"ping\",\"ts\":7}");
+        using (var claimant = await OpenControlAsync(other.Credential))
+        {
+            await claimant.SendAsync(Encoding.UTF8.GetBytes(
+                    "{\"type\":\"hello\",\"deviceName\":\"手机乙\",\"clientInstanceId\":\"inst-regress-a\"}"),
+                WebSocketMessageType.Text, true, token);
+            // Frames are handled in order, so the pong proves the hello above has been processed.
+            await claimant.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            Require((await ReceiveJsonAsync(claimant, token)).GetProperty("type").GetString() == "pong",
+                "pong after hello with a foreign client instance id");
+            var afterClaim = await SendAsync(client, Authorized(HttpMethod.Get,
+                new Uri(origin, "/v1/devices/self"), phone.Credential), token);
+            Require(afterClaim.Status == HttpStatusCode.OK && devices.GetDevices().Count == 2 &&
+                devices.GetDevices().Single(device => device.IsDefault).DeviceId == phone.DeviceId,
+                "hello with another device's client instance id removes nothing and keeps the default device");
+            await claimant.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+
+        // ---- hello records a missing client instance id once ----
+        var legacy = devices.AddDevice("旧版手机", "harmonyos", null)
+            ?? throw new InvalidOperationException("Failed: legacy device added without a client instance id");
+        using (var legacySocket = await OpenControlAsync(legacy.Credential))
+        {
+            await legacySocket.SendAsync(Encoding.UTF8.GetBytes(
+                    "{\"type\":\"hello\",\"deviceName\":\"旧版手机\",\"clientInstanceId\":\"inst-regress-legacy\"}"),
+                WebSocketMessageType.Text, true, token);
+            await legacySocket.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            await ReceiveJsonAsync(legacySocket, token);
+            Require(devices.GetPairedIdentifiers().Contains("inst-regress-legacy"),
+                "hello records the client instance id of a device that had none");
+
+            await legacySocket.SendAsync(Encoding.UTF8.GetBytes(
+                    "{\"type\":\"hello\",\"deviceName\":\"旧版手机\",\"clientInstanceId\":\"inst-regress-changed\"}"),
+                WebSocketMessageType.Text, true, token);
+            await legacySocket.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            await ReceiveJsonAsync(legacySocket, token);
+            Require(devices.GetPairedIdentifiers().Contains("inst-regress-legacy") &&
+                !devices.GetPairedIdentifiers().Contains("inst-regress-changed"),
+                "hello does not replace a recorded client instance id");
+            await legacySocket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
         }
 
         await app.StopAsync(token);

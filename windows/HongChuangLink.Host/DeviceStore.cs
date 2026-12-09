@@ -451,64 +451,48 @@ public sealed class DeviceStore : IDisposable
         return (oldItems, inheritDefault);
     }
 
-    public IReadOnlyList<string> BindClientInstance(string deviceId, string? clientInstanceId, string? deviceName = null)
+    /// <summary>
+    /// Applies what an authenticated device reports about itself over the control channel: a display name,
+    /// and its client instance id when the entry has none yet. The id is broadcast on the LAN, so presenting
+    /// it proves nothing. It therefore never replaces an id already recorded for this device and never
+    /// displaces another device that holds it; entries for the same phone are merged only at pairing time,
+    /// which the operator approves. Returns true when the entry changed.
+    /// </summary>
+    public bool BindClientInstance(string deviceId, string? clientInstanceId, string? deviceName = null)
     {
         lock (_gate)
         {
-            var removedIds = new List<string>();
             var target = FindLocked(deviceId);
             if (target is null)
             {
-                return removedIds;
+                return false;
             }
 
+            var changed = false;
             if (!string.IsNullOrWhiteSpace(deviceName))
             {
-                target.DeviceName = CleanName(deviceName, target.Platform);
+                var cleaned = CleanName(deviceName, target.Platform);
+                if (!string.Equals(target.DeviceName, cleaned, StringComparison.Ordinal))
+                {
+                    target.DeviceName = cleaned;
+                    changed = true;
+                }
             }
 
-            if (!string.IsNullOrWhiteSpace(clientInstanceId))
+            var reported = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
+            if (reported is not null && target.ClientInstanceId is null &&
+                !_state.Devices.Any(device => string.Equals(device.ClientInstanceId, reported, StringComparison.Ordinal)))
             {
-                target.ClientInstanceId = clientInstanceId.Trim();
-                var duplicates = _state.Devices
-                    .Where(device => !ReferenceEquals(device, target) &&
-                                     string.Equals(device.ClientInstanceId, target.ClientInstanceId,
-                                         StringComparison.Ordinal))
-                    .ToList();
-                if (duplicates.Count > 0)
-                {
-                    var duplicateDefault = duplicates.Any(device => device.IsDefault);
-                    foreach (var duplicate in duplicates)
-                    {
-                        _state.Devices.Remove(duplicate);
-                        removedIds.Add(duplicate.DeviceId);
-                    }
-
-                    if (duplicateDefault)
-                    {
-                        foreach (var other in _state.Devices)
-                        {
-                            other.IsDefault = ReferenceEquals(other, target);
-                        }
-
-                        target.IsDefault = true;
-                    }
-                }
+                target.ClientInstanceId = reported;
+                changed = true;
             }
 
-            SaveLocked();
-            foreach (var oldId in removedIds)
+            if (changed)
             {
-                try
-                {
-                    DeviceReplaced?.Invoke(oldId);
-                }
-                catch (Exception)
-                {
-                }
+                SaveLocked();
             }
 
-            return removedIds;
+            return changed;
         }
     }
 
