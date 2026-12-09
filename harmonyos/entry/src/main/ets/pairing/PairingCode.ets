@@ -8,6 +8,12 @@ interface PairingPayload {
   token: string;
 }
 
+interface PairedDevicePayload {
+  deviceId?: string;
+  credential?: string | null;
+  privateKey?: string;
+}
+
 export interface PairingPreview {
   address: string;
   port: string;
@@ -22,6 +28,7 @@ export interface PairingInvitation extends PairingPreview {
 export interface PairingCredential {
   deviceId: string;
   credential: string;
+  privateKey?: string;
 }
 
 export function isWindowsEndpoint(address: string, port: string): boolean {
@@ -32,6 +39,10 @@ export function isWindowsEndpoint(address: string, port: string): boolean {
   const octets = address.split('.');
   const first = Number(octets[0]);
   return first > 0 && first < 224 && octets.every((octet: string) => Number(octet) <= 255);
+}
+
+export function isValidPairedDeviceId(deviceId: string): boolean {
+  return deviceId.length === 22 && /^[A-Za-z0-9_-]{21}[AQgw]$/.test(deviceId);
 }
 
 export function parsePairingCode(content: string): PairingInvitation | undefined {
@@ -70,11 +81,41 @@ export function parsePairingCredential(content: string): PairingCredential | und
   try {
     const result = JSON.parse(content) as PairingCredential | null;
     if (result === null || typeof result.deviceId !== 'string' || typeof result.credential !== 'string' ||
-      result.deviceId.length !== 22 || !/^[A-Za-z0-9_-]{21}[AQgw]$/.test(result.deviceId) ||
-      result.credential.length !== 43 || !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(result.credential)) {
+      !isValidPairedDeviceId(result.deviceId)) {
       return undefined;
     }
-    return { deviceId: result.deviceId, credential: result.credential };
+    if (result.credential.length === 43 && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(result.credential)) {
+      return {
+        deviceId: result.deviceId,
+        credential: result.credential,
+        privateKey: typeof result.privateKey === 'string' ? result.privateKey : undefined
+      };
+    }
+    if (result.credential.length === 0 && typeof result.privateKey === 'string' &&
+      result.privateKey.length > 0 && result.privateKey.length <= 512) {
+      return { deviceId: result.deviceId, credential: result.credential, privateKey: result.privateKey };
+    }
+    return undefined;
+  } catch (_) {
+    return undefined;
+  }
+}
+
+export function parsePairedDeviceResponse(content: string): PairingCredential | undefined {
+  try {
+    const result = JSON.parse(content) as PairedDevicePayload | null;
+    if (result === null || typeof result.deviceId !== 'string' || !isValidPairedDeviceId(result.deviceId)) {
+      return undefined;
+    }
+    if (typeof result.credential === 'string' && result.credential.length > 0 &&
+      (result.credential.length !== 43 || !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(result.credential))) {
+      return undefined;
+    }
+    return {
+      deviceId: result.deviceId,
+      credential: typeof result.credential === 'string' ? result.credential : '',
+      privateKey: typeof result.privateKey === 'string' ? result.privateKey : undefined
+    };
   } catch (_) {
     return undefined;
   }

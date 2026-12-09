@@ -4,9 +4,11 @@ import {
   activateDefaultPairingByDevice,
   loadStoredPairingByDevice,
   removeStoredPairingByDevice,
-  savePairingForDevice
+  savePairingForDevice,
+  setPairingFilesDir
 } from '../pairing/PairingAsset';
 import { isWindowsEndpoint, PairingCredential, PairingPreview } from '../pairing/PairingCode';
+import { invalidateSessionToken } from '../pairing/DeviceKeyAuth';
 
 export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
 
@@ -60,6 +62,7 @@ async function openStore(context: common.Context): Promise<preferences.Preferenc
 }
 
 async function writeRecords(context: common.Context, records: PairedComputerRecord[]): Promise<void> {
+  setPairingFilesDir(context.filesDir);
   const store = await openStore(context);
   const envelope: StoredRecordsEnvelope = { records };
   await store.put(pairedComputersKey, JSON.stringify(envelope));
@@ -67,6 +70,7 @@ async function writeRecords(context: common.Context, records: PairedComputerReco
 }
 
 async function readRecordsRaw(context: common.Context): Promise<PairedComputerRecord[]> {
+  setPairingFilesDir(context.filesDir);
   const store = await openStore(context);
   const raw = await store.get(pairedComputersKey, '');
   return typeof raw === 'string' ? parseRecords(raw) : [];
@@ -286,6 +290,7 @@ export async function removePairedComputerRecord(context: common.Context, device
     }
     await writeRecords(context, next);
     await removeStoredPairingByDevice(deviceId);
+    invalidateSessionToken(deviceId);
   });
 }
 
@@ -348,12 +353,14 @@ export async function updatePairedComputerEndpoint(context: common.Context, devi
         };
         const credential: PairingCredential = {
           deviceId: stored.deviceId,
-          credential: stored.credential
+          credential: stored.credential,
+          privateKey: stored.privateKey
         };
         try {
           await savePairingForDevice(preview, credential, targetIsDefault);
         } catch (_) {
         }
+        invalidateSessionToken(deviceId);
       }
     }
     return true;

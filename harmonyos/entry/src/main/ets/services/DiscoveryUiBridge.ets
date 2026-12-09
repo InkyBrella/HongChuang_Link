@@ -513,7 +513,7 @@ export async function pollOutgoingRequest(context: common.Context,
     return retry;
   }
 
-  if (status === 'approved' && resultDeviceId.length > 0 && resultCredential.length > 0) {
+  if (status === 'approved' && resultDeviceId.length > 0) {
     const approved = copyOutgoingState(state);
     approved.peerApproved = true;
     approved.approvedDeviceId = resultDeviceId;
@@ -534,7 +534,7 @@ export async function pollOutgoingRequest(context: common.Context,
     return pending;
   }
 
-  if (status === 'redeemed' && state.peerApproved && state.approvedCredential.length > 0) {
+  if (status === 'redeemed' && state.peerApproved && state.approvedDeviceId.length > 0) {
     const waiting = copyOutgoingState(state);
     waiting.active = true;
     waiting.isError = false;
@@ -561,7 +561,7 @@ export async function confirmOutgoingPairCode(context: common.Context,
   state: OutgoingPairRequestState): Promise<OutgoingPairRequestState> {
   const confirmed = copyOutgoingState(state);
   confirmed.userConfirmedCode = true;
-  if (!state.peerApproved || state.approvedDeviceId.length === 0 || state.approvedCredential.length === 0) {
+  if (!state.peerApproved || state.approvedDeviceId.length === 0) {
     confirmed.statusText = '已确认手机端核验码一致，正在等待电脑端点击「允许连接」…';
     return confirmed;
   }

@@ -3,8 +3,9 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { rcp } from '@kit.RemoteCommunicationKit';
-import { savePairingForDevice } from '../pairing/PairingAsset';
+import { savePairingForDevice, setPairingFilesDir } from '../pairing/PairingAsset';
 import { PairingCredential, PairingPreview } from '../pairing/PairingCode';
+import { generateDeviceKeyPair } from '../pairing/DeviceKeyAuth';
 import {
   PairedComputerRecord,
   peekClientInstanceId,
@@ -72,6 +73,8 @@ interface PairRequestBody {
 interface PairRevealBody {
   np: string;
 }
+
+const pendingPrivateKeys: Map<string, string> = new Map<string, string>();
 
 interface PairRequestTicketPayload {
   requestId: string;
@@ -276,12 +279,13 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
   const npBytes = (await cryptoFramework.createRandom().generateRandom(32)).data;
   const commitHex = bytesToHex(await sha256Bytes(npBytes));
   const npHex = bytesToHex(npBytes);
+  const keyPair = await generateDeviceKeyPair();
   const body: PairRequestBody = {
     clientName: resolvedName,
     platform: 'harmonyos',
     clientInstanceId: id,
     commit: commitHex,
-    clientPublicKey: ''
+    clientPublicKey: keyPair.publicKeySpkiBase64
   };
   const response = await performRequest(url, 'POST', headers, JSON.stringify(body), caPem, info.spkiSha256, true);
   if (response.statusCode !== 201) {
@@ -302,7 +306,15 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
   if (revealResponse.statusCode !== 200) {
     throw new Error('电脑拒绝了配对校验。');
   }
-  const verificationCode = await computeSasCode(info.caDer, info.spkiSha256, id, '', nsBytes, npBytes);
+  const verificationCode = await computeSasCode(info.caDer, info.spkiSha256, id, keyPair.publicKeySpkiBase64,
+    nsBytes, npBytes);
+  if (pendingPrivateKeys.size >= 16) {
+    const oldestKey: string | undefined = pendingPrivateKeys.keys().next().value;
+    if (oldestKey !== undefined) {
+      pendingPrivateKeys.delete(oldestKey);
+    }
+  }
+  pendingPrivateKeys.set(payload.requestId, keyPair.privateKeyDerBase64);
   const ticket: PairRequestTicket = {
     requestId: payload.requestId,
     pollToken: payload.pollToken,
@@ -341,13 +353,16 @@ export async function pollPairRequestOnce(_context: common.Context, info: Discov
 
 export async function finalizeConfirmedPairRequest(context: common.Context, info: DiscoverHostInfo,
   requestId: string, pollToken: string, deviceId: string, credential: string): Promise<void> {
+  setPairingFilesDir(context.filesDir);
   const preview: PairingPreview = {
     address: info.address,
     port: String(info.httpsPort),
     caDer: info.caDer,
     pin: info.spkiSha256
   };
-  const credentialPair: PairingCredential = { deviceId, credential };
+  const privateKey = pendingPrivateKeys.get(requestId);
+  pendingPrivateKeys.delete(requestId);
+  const credentialPair: PairingCredential = { deviceId: deviceId, credential: credential, privateKey: privateKey };
   await savePairingForDevice(preview, credentialPair, true);
   const record: PairedComputerRecord = {
     deviceId,

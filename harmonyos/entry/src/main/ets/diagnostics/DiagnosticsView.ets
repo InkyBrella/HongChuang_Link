@@ -1,10 +1,10 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
-import { canSavePairing, loadPairingSummary, SavedPairingSummary, savePairing } from '../pairing/PairingAsset';
+import { canSavePairing, loadPairingSummary, SavedPairingSummary, savePairing, setPairingFilesDir } from '../pairing/PairingAsset';
 import { isWindowsEndpoint, PairingInvitation, PairingPreview, parsePairingCode,
-  parsePairingCredential } from '../pairing/PairingCode';
-import { applyHttpsTrust, lanRequestOptions, redeemPairing, windowsConnectionMessage } from '../pairing/PairingConnection';
+  parsePairedDeviceResponse } from '../pairing/PairingCode';
+import { applyHttpsTrust, lanRequestOptions, redeemPairingWithKey, windowsConnectionMessage } from '../pairing/PairingConnection';
 import { testM0ControlWebSocket } from '../pairing/M0WebSocketProbe';
 import {
   loadOrCreateClientInstanceId,
@@ -126,13 +126,15 @@ export struct DiagnosticsView {
     let clientId = '';
     if (pairingContext !== undefined) {
       try {
+        await setPairingFilesDir(pairingContext.filesDir);
         clientId = await loadOrCreateClientInstanceId(pairingContext);
       } catch (_) {
         clientId = '';
       }
     }
     try {
-      const response = await redeemPairing(invitation, clientId, localPhoneDisplayName(clientId));
+      const redeemed = await redeemPairingWithKey(invitation, clientId, localPhoneDisplayName(clientId));
+      const response = redeemed.response;
       if (response.responseCode === http.ResponseCode.FORBIDDEN) {
         this.scanStatus = '配对码已失效，请在 Windows 上生成新码。';
         return;
@@ -143,11 +145,12 @@ export struct DiagnosticsView {
         return;
       }
       const device = response.responseCode === http.ResponseCode.CREATED && typeof response.result === 'string'
-        ? parsePairingCredential(response.result) : undefined;
+        ? parsePairedDeviceResponse(response.result) : undefined;
       if (device === undefined) {
         this.scanStatus = 'Windows 返回了意外的配对响应，请重新扫码。';
         return;
       }
+      device.privateKey = redeemed.privateKey;
       try {
         await savePairing(invitation, device);
       } catch (_) {

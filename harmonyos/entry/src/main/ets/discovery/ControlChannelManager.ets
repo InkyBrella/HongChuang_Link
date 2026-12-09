@@ -1,8 +1,15 @@
 import { common } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection as netConnection, http, webSocket } from '@kit.NetworkKit';
-import { loadStoredPairingByDevice, StoredPairing } from '../pairing/PairingAsset';
+import { loadStoredPairingByDevice, setPairingFilesDir, StoredPairing } from '../pairing/PairingAsset';
 import { pairedTransferRequest } from '../pairing/PairingConnection';
+import {
+  acquireWsTicket,
+  AuthUnauthorizedError,
+  invalidateSessionToken,
+  verifyWsHelloServerProof,
+  WsTicketGrant
+} from '../pairing/DeviceKeyAuth';
 import {
   AutoConnectMode,
   loadAutoConnectMode,
@@ -18,10 +25,6 @@ import {
 import { isWindowsEndpoint } from '../pairing/PairingCode';
 import { localPhoneDisplayName } from './PairRequestClient';
 
-interface ControlAuthHeader {
-  Authorization: string;
-}
-
 interface ControlInboundFrame {
   type: string;
   deviceId?: string;
@@ -35,6 +38,8 @@ interface ControlInboundFrame {
   fileName?: string;
   size?: number;
   autoScanEnabled?: boolean;
+  serverPublicKey?: string;
+  serverProof?: string;
 }
 
 interface ControlPingFrame {
@@ -85,6 +90,13 @@ class ControlConnection {
   pingTimer: number = -1;
   closed: boolean = false;
   lastInboundMs: number = Date.now();
+  expectedPin: string = '';
+  clientNonce: Uint8Array = new Uint8Array(0);
+  serverNonce: Uint8Array = new Uint8Array(0);
+  authenticated: boolean = false;
+  isAutoConnect: boolean = false;
+  onAuthenticated: (() => void) | undefined = undefined;
+  onAuthFailed: (() => void) | undefined = undefined;
 
   constructor(deviceId: string, socket: webSocket.WebSocket) {
     this.deviceId = deviceId;
@@ -193,6 +205,7 @@ export class ControlChannelManager {
   async connectComputerDetailed(context: common.Context, deviceId: string,
     isAuto: boolean = false): Promise<ConnectOutcome> {
     this.context = context;
+    setPairingFilesDir(context.filesDir);
     if (!isAuto) {
       this.manuallyDisconnected.delete(deviceId);
       this.manualConnections.set(deviceId, await loadAutoConnectMode(context));
@@ -212,36 +225,20 @@ export class ControlChannelManager {
         return 'unreachable';
       }
       const clientInstanceId = await loadOrCreateClientInstanceId(context);
-      let selfResponseCode = 0;
-      let resolvedName = '';
-      let resolvedServerId = '';
+      let ticketGrant: WsTicketGrant;
       try {
-        const selfResponse = await pairedTransferRequest(pairing, http.RequestMethod.GET, '/v1/devices/self',
-          undefined, 4000, 0);
-        selfResponseCode = selfResponse.responseCode;
-        if (selfResponseCode === 200 && typeof selfResponse.result === 'string') {
-          const selfPayload = JSON.parse(selfResponse.result) as DeviceSelfPayload | null;
-          if (selfPayload !== null) {
-            resolvedName = typeof selfPayload.deviceName === 'string' ? selfPayload.deviceName : '';
-            resolvedServerId = typeof selfPayload.serverId === 'string' ? selfPayload.serverId : '';
-          }
+        ticketGrant = await acquireWsTicket(pairing);
+      } catch (err) {
+        if (err instanceof AuthUnauthorizedError) {
+          this.manuallyDisconnected.delete(deviceId);
+          invalidateSessionToken(deviceId);
+          this.notifyOnline(deviceId, false);
+          await markPairedComputerNeedsRepairing(context, deviceId, true).catch(() => {
+          });
+          this.notifyRevoked(deviceId);
+          return 'revoked';
         }
-      } catch (_) {
         return 'unreachable';
-      }
-      if (selfResponseCode === 401) {
-        this.manuallyDisconnected.delete(deviceId);
-        this.disconnectComputer(deviceId, false);
-        await markPairedComputerNeedsRepairing(context, deviceId, true);
-        this.notifyRevoked(deviceId);
-        return 'revoked';
-      }
-      if (selfResponseCode === 200) {
-        try {
-          await updatePairedComputerMeta(context, deviceId, resolvedName, resolvedServerId, Date.now());
-        } catch (_) {
-        }
-        await markPairedComputerNeedsRepairing(context, deviceId, false);
       }
       let caPath = '';
       try {
@@ -249,10 +246,13 @@ export class ControlChannelManager {
       } catch (_) {
         return 'unreachable';
       }
-      const authHeader: ControlAuthHeader = { Authorization: 'Bearer ' + pairing.credential };
       const ws = webSocket.createWebSocket();
       const connection = new ControlConnection(deviceId, ws);
-      connection.deviceName = resolvedName.length > 0 ? resolvedName : 'Windows 电脑';
+      connection.deviceName = 'Windows 电脑';
+      connection.expectedPin = pairing.pin;
+      connection.clientNonce = ticketGrant.clientNonce;
+      connection.serverNonce = ticketGrant.serverNonce;
+      connection.isAutoConnect = isAuto;
       this.connections.set(deviceId, connection);
       const displayName = localPhoneDisplayName(clientInstanceId);
       const opened = new Promise<boolean>((resolve: (value: boolean) => void) => {
@@ -266,19 +266,20 @@ export class ControlChannelManager {
         const timer: number = setTimeout(() => {
           settle(false);
         }, openTimeoutMs);
-        ws.on('open', () => {
+        connection.onAuthenticated = (): void => {
           clearTimeout(timer);
+          settle(true);
+        };
+        connection.onAuthFailed = (): void => {
+          clearTimeout(timer);
+          settle(false);
+        };
+        ws.on('open', () => {
           if (connection.closed) {
             settle(false);
             return;
           }
           connection.lastInboundMs = Date.now();
-          this.notifyOnline(deviceId, true);
-          if (connection.pingTimer < 0) {
-            connection.pingTimer = setInterval(() => {
-              this.sendPing(connection);
-            }, pingIntervalMs);
-          }
           const hello: ControlHelloFrame = {
             type: 'hello',
             deviceName: displayName,
@@ -286,8 +287,6 @@ export class ControlChannelManager {
           };
           ws.send(JSON.stringify(hello)).catch(() => {
           });
-          this.notifyOnlineTransition(deviceId, connection.deviceName, true, isAuto);
-          settle(true);
         });
         ws.on('message', (error, data) => {
           if (error !== undefined && error !== null) {
@@ -308,9 +307,9 @@ export class ControlChannelManager {
       });
       try {
         const created = await ws.connect(
-          'wss://' + pairing.address + ':' + pairing.port + '/v1/control?token=' +
-            encodeURIComponent(pairing.credential),
-          { header: authHeader, caPath: caPath, proxy: 'no-proxy', pingInterval: 20, pongTimeout: 15 });
+          'wss://' + pairing.address + ':' + pairing.port + '/v1/control?ticket=' +
+            encodeURIComponent(ticketGrant.wsTicket),
+          { caPath: caPath, proxy: 'no-proxy', pingInterval: 20, pongTimeout: 15 });
         if (!created) {
           this.teardown(connection);
           return 'unreachable';
@@ -326,6 +325,8 @@ export class ControlChannelManager {
         });
         return 'unreachable';
       }
+      await markPairedComputerNeedsRepairing(context, deviceId, false).catch(() => {
+      });
       return 'connected';
     } finally {
       this.connecting.delete(deviceId);
@@ -366,12 +367,18 @@ export class ControlChannelManager {
     if (activeConn !== undefined) {
       activeConn.lastInboundMs = Date.now();
     }
+    if (frame.type === 'hello') {
+      this.handleHelloFrame(deviceId, frame, activeConn).catch(() => {
+      });
+      return;
+    }
+    if (activeConn === undefined || !activeConn.authenticated) {
+      return;
+    }
     if (frame.type === 'pong') {
       return;
     }
-    if (frame.type === 'hello') {
-      this.handleHelloFrame(deviceId, frame, activeConn);
-    } else if (frame.type === 'offer_changed') {
+    if (frame.type === 'offer_changed') {
       this.handleOfferChangedFrame(deviceId, frame, activeConn);
     } else if (frame.type === 'preferences') {
       this.handlePreferencesFrame(frame).catch(() => {
@@ -410,8 +417,40 @@ export class ControlChannelManager {
     }
   }
 
-  private handleHelloFrame(deviceId: string, frame: ControlInboundFrame,
-    activeConn: ControlConnection | undefined): void {
+  private async handleHelloFrame(deviceId: string, frame: ControlInboundFrame,
+    activeConn: ControlConnection | undefined): Promise<void> {
+    if (activeConn === undefined) {
+      return;
+    }
+    if (!activeConn.authenticated) {
+      const ok: boolean = await verifyWsHelloServerProof(activeConn.expectedPin, deviceId,
+        activeConn.clientNonce, activeConn.serverNonce, frame.serverPublicKey, frame.serverProof)
+        .catch((): boolean => false);
+      if (!ok) {
+        const failCb = activeConn.onAuthFailed;
+        this.teardown(activeConn, true, true);
+        activeConn.socket.close({ code: 1008, reason: 'pin proof failed' }).catch(() => {
+        });
+        if (failCb !== undefined) {
+          failCb();
+        }
+        return;
+      }
+      activeConn.authenticated = true;
+      if (typeof frame.deviceName === 'string' && frame.deviceName.length > 0) {
+        activeConn.deviceName = frame.deviceName;
+      }
+      this.notifyOnline(deviceId, true);
+      if (activeConn.pingTimer < 0) {
+        activeConn.pingTimer = setInterval(() => {
+          this.sendPing(activeConn);
+        }, pingIntervalMs);
+      }
+      this.notifyOnlineTransition(deviceId, activeConn.deviceName, true, activeConn.isAutoConnect);
+      if (activeConn.onAuthenticated !== undefined) {
+        activeConn.onAuthenticated();
+      }
+    }
     const context = this.context;
     if (context === undefined) {
       return;
@@ -421,7 +460,7 @@ export class ControlChannelManager {
     if (!hasName && !hasServerId) {
       return;
     }
-    if (activeConn !== undefined && typeof frame.deviceName === 'string' && frame.deviceName.length > 0) {
+    if (typeof frame.deviceName === 'string' && frame.deviceName.length > 0) {
       activeConn.deviceName = frame.deviceName;
     }
     updatePairedComputerMeta(context, deviceId,
@@ -712,7 +751,8 @@ export class ControlChannelManager {
       caDer: stored.caDer,
       pin: stored.pin,
       deviceId: stored.deviceId,
-      credential: stored.credential
+      credential: stored.credential,
+      privateKey: stored.privateKey
     };
     let responseCode = 0;
     let payload: DeviceSelfPayload | null = null;

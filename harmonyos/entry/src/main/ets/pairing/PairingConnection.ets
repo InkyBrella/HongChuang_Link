@@ -4,16 +4,23 @@ import { http } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { PairingInvitation, PairingPreview } from './PairingCode';
 import { StoredPairing } from './PairingAsset';
+import { AuthUnauthorizedError, generateDeviceKeyPair, getValidSessionToken } from './DeviceKeyAuth';
 
 interface PairingRequest {
   token: string;
   clientName?: string;
   clientInstanceId?: string;
+  clientPublicKey?: string;
 }
 
 export interface PairedResponse {
   responseCode: number;
   result: string | ArrayBuffer;
+}
+
+export interface RedeemedPairingResult {
+  response: PairedResponse;
+  privateKey: string;
 }
 
 export function windowsConnectionMessage(code: number, https: boolean): string {
@@ -67,13 +74,57 @@ export async function redeemPairing(invitation: PairingInvitation, clientInstanc
     JSON.stringify(body), 4000, 0);
 }
 
+export async function redeemPairingWithKey(invitation: PairingInvitation, clientInstanceId?: string,
+  clientName?: string): Promise<RedeemedPairingResult> {
+  const keyPair = await generateDeviceKeyPair();
+  const body: PairingRequest = {
+    token: invitation.token,
+    clientPublicKey: keyPair.publicKeySpkiBase64
+  };
+  if (clientInstanceId !== undefined && clientInstanceId.length > 0) {
+    body.clientInstanceId = clientInstanceId;
+  }
+  if (clientName !== undefined && clientName.length > 0) {
+    body.clientName = clientName;
+  }
+  const response = await secureRequest(invitation, 'POST', '/v1/pair', { 'Content-Type': 'application/json' },
+    JSON.stringify(body), 4000, 0);
+  return { response: response, privateKey: keyPair.privateKeyDerBase64 };
+}
+
 export async function pairedTransferRequest(pairing: StoredPairing, method: http.RequestMethod, path: string,
   data?: string | ArrayBuffer, readTimeout: number = 15000, binaryLimit: number = 0): Promise<PairedResponse> {
-  const headers: rcp.RequestHeaders = { 'Authorization': `Bearer ${pairing.credential}` };
-  if (data !== undefined) {
-    headers['Content-Type'] = typeof data === 'string' ? 'application/json' : 'application/octet-stream';
+  let token = '';
+  try {
+    token = await getValidSessionToken(pairing, false);
+  } catch (error) {
+    if (error instanceof AuthUnauthorizedError) {
+      return { responseCode: 401, result: '{"code":"unauthorized"}' };
+    }
+    throw (error instanceof Error ? error : new Error('HTTPS 请求中断。请检查 Windows 服务、网络和配对信息。'));
   }
-  return await secureRequest(pairing, method, path, headers, data, readTimeout, binaryLimit);
+  const buildHeaders = (bearer: string): rcp.RequestHeaders => {
+    const headers: rcp.RequestHeaders = { 'Authorization': 'Bearer ' + bearer };
+    if (data !== undefined) {
+      headers['Content-Type'] = typeof data === 'string' ? 'application/json' : 'application/octet-stream';
+    }
+    return headers;
+  };
+  let response = await secureRequest(pairing, method, path, buildHeaders(token), data, readTimeout, binaryLimit);
+  if (response.responseCode === 401 && pairing.privateKey !== undefined && pairing.privateKey.length > 0) {
+    let refreshedToken = '';
+    try {
+      refreshedToken = await getValidSessionToken(pairing, true);
+    } catch (error) {
+      if (error instanceof AuthUnauthorizedError) {
+        return { responseCode: 401, result: '{"code":"unauthorized"}' };
+      }
+      throw (error instanceof Error ? error : new Error('HTTPS 请求中断。请检查 Windows 服务、网络和配对信息。'));
+    }
+    response = await secureRequest(pairing, method, path, buildHeaders(refreshedToken), data, readTimeout,
+      binaryLimit);
+  }
+  return response;
 }
 
 async function secureRequest(pairing: PairingPreview, method: rcp.HttpMethod, path: string,
