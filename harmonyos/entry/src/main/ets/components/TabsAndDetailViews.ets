@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { DownloadPanel } from '../download/DownloadPanel';
 import {
   cancelOutgoingRequest,
+  confirmOutgoingPairCode,
   connectComputer,
   disconnectComputer,
   loadDiscoveryPreferences,
@@ -27,7 +28,12 @@ function emptyOutgoingState(): OutgoingPairRequestState {
     statusText: '',
     isError: false,
     requestId: '',
-    targetInstanceId: ''
+    targetInstanceId: '',
+    pollToken: '',
+    userConfirmedCode: false,
+    peerApproved: false,
+    approvedDeviceId: '',
+    approvedCredential: ''
   };
 }
 
@@ -122,6 +128,7 @@ export struct DevicesTabView {
   @State private autoScanEnabled: boolean = true;
   @State private connectingDeviceId: string = '';
   private pollTimer: number = -1;
+  private pollingInFlight: boolean = false;
   private actionStatusTimer: number = -1;
   private controlHandler: () => void = () => {};
 
@@ -210,7 +217,7 @@ export struct DevicesTabView {
 
   private stopPolling(): void {
     if (this.pollTimer >= 0) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = -1;
     }
   }
@@ -237,35 +244,61 @@ export struct DevicesTabView {
 
   private startPolling(): void {
     this.stopPolling();
-    this.pollTimer = setInterval(() => {
+    this.scheduleNextPoll();
+  }
+
+  private scheduleNextPoll(): void {
+    this.stopPolling();
+    if (!this.outgoing.active) {
+      return;
+    }
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = -1;
       this.tickOutgoing();
     }, 1500);
   }
 
   private async tickOutgoing(): Promise<void> {
-    const context = this.hostContext();
-    if (context === undefined || !this.outgoing.active) {
-      this.stopPolling();
+    if (this.pollingInFlight) {
       return;
     }
-    const current = this.outgoing;
-    const next = await pollOutgoingRequest(context, current);
-    if (!this.outgoing.active || this.outgoing.requestId !== current.requestId) {
-      this.stopPolling();
-      return;
-    }
-    this.outgoing = next;
-    if (!next.active) {
-      this.stopPolling();
-      if (!next.isError) {
-        await this.reloadPaired();
-        this.onRefreshPairing();
+    this.pollingInFlight = true;
+    let continuePolling = true;
+    try {
+      const context = this.hostContext();
+      if (context === undefined || !this.outgoing.active) {
+        continuePolling = false;
+        return;
+      }
+      const current = this.outgoing;
+      const next = await pollOutgoingRequest(context, current);
+      if (!this.outgoing.active || this.outgoing.requestId !== current.requestId) {
+        continuePolling = false;
+        return;
+      }
+      this.outgoing = next;
+      if (!next.active) {
+        continuePolling = false;
+        if (!next.isError) {
+          this.showActionStatus(next.statusText, false, true);
+          await this.reloadPaired();
+          this.onRefreshPairing();
+        }
+      }
+    } finally {
+      this.pollingInFlight = false;
+      if (continuePolling && this.outgoing.active) {
+        this.scheduleNextPoll();
       }
     }
   }
 
   private async beginRequest(target: NearbyComputerItem): Promise<void> {
     if (this.outgoing.active) {
+      return;
+    }
+    const context = this.hostContext();
+    if (context === undefined) {
       return;
     }
     this.showActionStatus('', false, false);
@@ -277,9 +310,14 @@ export struct DevicesTabView {
       statusText: '正在向电脑发起连接请求，请稍候…',
       isError: false,
       requestId: '',
-      targetInstanceId: target.instanceId
+      targetInstanceId: target.instanceId,
+      pollToken: '',
+      userConfirmedCode: false,
+      peerApproved: false,
+      approvedDeviceId: '',
+      approvedCredential: ''
     };
-    const next = await requestConnection(target);
+    const next = await requestConnection(context, target);
     if (this.outgoing.targetEndpoint !== next.targetEndpoint) {
       return;
     }
@@ -296,6 +334,21 @@ export struct DevicesTabView {
   private cancelWaiting(): void {
     this.stopPolling();
     this.outgoing = cancelOutgoingRequest(this.outgoing);
+  }
+
+  private async confirmCodeMatch(): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    const next = await confirmOutgoingPairCode(context, this.outgoing);
+    this.outgoing = next;
+    if (!next.active) {
+      this.stopPolling();
+      this.showActionStatus(next.statusText, next.isError, true);
+      await this.reloadPaired();
+      this.onRefreshPairing();
+    }
   }
 
   private async makeDefault(deviceId: string): Promise<void> {
@@ -469,13 +522,15 @@ export struct DevicesTabView {
           .fontWeight(FontWeight.Medium)
           .fontColor(this.outgoing.isError ? '#D93026' : '#0A59F7')
         Blank()
-        Button('取消等待')
-          .id('outgoing-cancel')
-          .fontSize(12)
-          .height(28)
-          .backgroundColor('#E6E8EB')
-          .fontColor('#182431')
-          .onClick(() => { this.cancelWaiting(); })
+        if (this.outgoing.verificationCode.length === 0) {
+          Button('取消等待')
+            .id('outgoing-cancel')
+            .fontSize(12)
+            .height(28)
+            .backgroundColor('#E6E8EB')
+            .fontColor('#182431')
+            .onClick(() => { this.cancelWaiting(); })
+        }
       }
       .width('100%')
 
@@ -490,6 +545,23 @@ export struct DevicesTabView {
           .fontWeight(FontWeight.Bold)
           .fontColor('#0A59F7')
           .width('100%')
+        Row({ space: 8 }) {
+          Button(this.outgoing.userConfirmedCode ? '已确认号码一致（等待电脑端）' : '号码一致，确认连接')
+            .id('outgoing-confirm-code')
+            .fontSize(12)
+            .height(32)
+            .layoutWeight(1)
+            .enabled(!this.outgoing.userConfirmedCode)
+            .onClick(() => { this.confirmCodeMatch(); })
+          Button('号码不符，取消')
+            .id('outgoing-cancel-code')
+            .fontSize(12)
+            .height(32)
+            .backgroundColor('#E6E8EB')
+            .fontColor('#182431')
+            .onClick(() => { this.cancelWaiting(); })
+        }
+        .width('100%')
       }
 
       Text(this.outgoing.statusText.length > 0

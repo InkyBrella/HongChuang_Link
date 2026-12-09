@@ -21,6 +21,7 @@ import {
 import {
   DiscoverHostInfo,
   fetchDiscoverInfo,
+  finalizeConfirmedPairRequest,
   localPhoneDisplayName,
   pollPairRequestOnce,
   submitPairRequest
@@ -57,6 +58,11 @@ export interface OutgoingPairRequestState {
   isError: boolean;
   requestId: string;
   targetInstanceId: string;
+  pollToken: string;
+  userConfirmedCode: boolean;
+  peerApproved: boolean;
+  approvedDeviceId: string;
+  approvedCredential: string;
 }
 
 export interface DiscoveryPreferences {
@@ -361,7 +367,48 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
   };
 }
 
-export async function requestConnection(target: NearbyComputerItem): Promise<OutgoingPairRequestState> {
+function copyOutgoingState(state: OutgoingPairRequestState): OutgoingPairRequestState {
+  return {
+    active: state.active,
+    targetName: state.targetName,
+    targetEndpoint: state.targetEndpoint,
+    verificationCode: state.verificationCode,
+    statusText: state.statusText,
+    isError: state.isError,
+    requestId: state.requestId,
+    targetInstanceId: state.targetInstanceId,
+    pollToken: state.pollToken,
+    userConfirmedCode: state.userConfirmedCode,
+    peerApproved: state.peerApproved,
+    approvedDeviceId: state.approvedDeviceId,
+    approvedCredential: state.approvedCredential
+  };
+}
+
+async function finalizeOutgoingPair(context: common.Context, state: OutgoingPairRequestState,
+  hostInfo: DiscoverHostInfo): Promise<OutgoingPairRequestState> {
+  const next = copyOutgoingState(state);
+  try {
+    await finalizeConfirmedPairRequest(context, hostInfo, state.requestId, state.pollToken,
+      state.approvedDeviceId, state.approvedCredential);
+    await controlChannelManager().applyAutoConnectPolicy(context);
+  } catch (_) {
+    next.active = false;
+    next.isError = true;
+    next.statusText = '双端核验码已确认一致，但保存配对失败，请重新扫描后再试。';
+    return next;
+  }
+  next.active = false;
+  next.isError = false;
+  next.userConfirmedCode = true;
+  next.peerApproved = true;
+  next.approvedCredential = '';
+  next.statusText = '双端核验码已确认一致，已建立安全控制连接。';
+  return next;
+}
+
+export async function requestConnection(context: common.Context,
+  target: NearbyComputerItem): Promise<OutgoingPairRequestState> {
   const endpoint = target.address + ':' + String(target.port);
   let hostInfo: DiscoverHostInfo;
   try {
@@ -375,20 +422,36 @@ export async function requestConnection(target: NearbyComputerItem): Promise<Out
       statusText: '无法读取该电脑的连接信息，请重新扫描后再试。',
       isError: true,
       requestId: '',
-      targetInstanceId: target.instanceId
+      targetInstanceId: target.instanceId,
+      pollToken: '',
+      userConfirmedCode: false,
+      peerApproved: false,
+      approvedDeviceId: '',
+      approvedCredential: ''
     };
   }
+  let clientId = '';
   try {
-    const ticket = await submitPairRequest(hostInfo, localPhoneDisplayName());
+    clientId = await loadOrCreateClientInstanceId(context);
+  } catch (_) {
+    clientId = '';
+  }
+  try {
+    const ticket = await submitPairRequest(hostInfo, localPhoneDisplayName(), clientId);
     return {
       active: true,
       targetName: hostInfo.deviceName.length > 0 ? hostInfo.deviceName : target.deviceName,
       targetEndpoint: endpoint,
       verificationCode: ticket.verificationCode,
-      statusText: '请在电脑端核对核验码并点击「允许连接」。',
+      statusText: '请核对双端显示的 6 位核验码是否完全一致：一致请点击下方「号码一致，确认连接」，同时在电脑端点击「允许连接」。',
       isError: false,
       requestId: ticket.requestId,
-      targetInstanceId: target.instanceId
+      targetInstanceId: target.instanceId,
+      pollToken: ticket.pollToken,
+      userConfirmedCode: false,
+      peerApproved: false,
+      approvedDeviceId: '',
+      approvedCredential: ''
     };
   } catch (_) {
     return {
@@ -399,7 +462,12 @@ export async function requestConnection(target: NearbyComputerItem): Promise<Out
       statusText: '发起连接请求失败，请确认电脑端仍在等待连接后重试。',
       isError: true,
       requestId: '',
-      targetInstanceId: target.instanceId
+      targetInstanceId: target.instanceId,
+      pollToken: '',
+      userConfirmedCode: false,
+      peerApproved: false,
+      approvedDeviceId: '',
+      approvedCredential: ''
     };
   }
 }
@@ -411,58 +479,55 @@ export async function pollOutgoingRequest(context: common.Context,
   }
   const hostInfo = discoveredHosts.get(state.targetInstanceId);
   if (hostInfo === undefined) {
-    return {
-      active: false,
-      targetName: state.targetName,
-      targetEndpoint: state.targetEndpoint,
-      verificationCode: state.verificationCode,
-      statusText: '连接信息已失效，请重新扫描后再试。',
-      isError: true,
-      requestId: state.requestId,
-      targetInstanceId: state.targetInstanceId
-    };
+    const lost = copyOutgoingState(state);
+    lost.active = false;
+    lost.statusText = '连接信息已失效，请重新扫描后再试。';
+    lost.isError = true;
+    return lost;
   }
   let status = '';
+  let resultDeviceId = '';
+  let resultCredential = '';
   try {
-    const result = await pollPairRequestOnce(context, hostInfo, state.requestId);
+    const result = await pollPairRequestOnce(context, hostInfo, state.requestId, state.pollToken);
     status = result.status;
+    resultDeviceId = result.deviceId;
+    resultCredential = result.credential;
   } catch (_) {
-    return {
-      active: true,
-      targetName: state.targetName,
-      targetEndpoint: state.targetEndpoint,
-      verificationCode: state.verificationCode,
-      statusText: '暂时无法获取电脑端确认状态，正在继续重试…',
-      isError: false,
-      requestId: state.requestId,
-      targetInstanceId: state.targetInstanceId
-    };
+    const retry = copyOutgoingState(state);
+    retry.active = true;
+    retry.statusText = '暂时无法获取电脑端确认状态，正在继续重试…';
+    retry.isError = false;
+    return retry;
   }
 
-  if (status === 'approved') {
-    await controlChannelManager().applyAutoConnectPolicy(context);
-    return {
-      active: false,
-      targetName: state.targetName,
-      targetEndpoint: state.targetEndpoint,
-      verificationCode: state.verificationCode,
-      statusText: '电脑端已允许连接，已建立安全控制通道。',
-      isError: false,
-      requestId: state.requestId,
-      targetInstanceId: state.targetInstanceId
-    };
+  if (status === 'approved' && resultDeviceId.length > 0 && resultCredential.length > 0) {
+    const approved = copyOutgoingState(state);
+    approved.peerApproved = true;
+    approved.approvedDeviceId = resultDeviceId;
+    approved.approvedCredential = resultCredential;
+    if (state.userConfirmedCode) {
+      return finalizeOutgoingPair(context, approved, hostInfo);
+    }
+    approved.active = true;
+    approved.isError = false;
+    approved.statusText = '电脑端已允许连接！请核对上方 6 位核验码与电脑显示一致后，点击「号码一致，确认连接」完成配对。';
+    return approved;
   }
   if (status === 'pending') {
-    return {
-      active: true,
-      targetName: state.targetName,
-      targetEndpoint: state.targetEndpoint,
-      verificationCode: state.verificationCode,
-      statusText: '已提交连接请求，正在等待电脑端核对核验码…',
-      isError: false,
-      requestId: state.requestId,
-      targetInstanceId: state.targetInstanceId
-    };
+    const pending = copyOutgoingState(state);
+    pending.active = true;
+    pending.statusText = '已提交连接请求，正在等待电脑端核对核验码…';
+    pending.isError = false;
+    return pending;
+  }
+
+  if (status === 'redeemed' && state.peerApproved && state.approvedCredential.length > 0) {
+    const waiting = copyOutgoingState(state);
+    waiting.active = true;
+    waiting.isError = false;
+    waiting.statusText = '电脑端已允许连接！请核对上方 6 位核验码与电脑显示一致后，点击「号码一致，确认连接」完成配对。';
+    return waiting;
   }
 
   let message = '电脑端处理了该连接请求，请刷新已配对设备。';
@@ -473,29 +538,38 @@ export async function pollOutgoingRequest(context: common.Context,
   } else if (status === 'redeemed') {
     message = '该连接请求已完成兑换，请刷新已配对设备。';
   }
-  return {
-    active: false,
-    targetName: state.targetName,
-    targetEndpoint: state.targetEndpoint,
-    verificationCode: state.verificationCode,
-    statusText: message,
-    isError: true,
-    requestId: state.requestId,
-    targetInstanceId: state.targetInstanceId
-  };
+  const finished = copyOutgoingState(state);
+  finished.active = false;
+  finished.statusText = message;
+  finished.isError = true;
+  return finished;
+}
+
+export async function confirmOutgoingPairCode(context: common.Context,
+  state: OutgoingPairRequestState): Promise<OutgoingPairRequestState> {
+  const confirmed = copyOutgoingState(state);
+  confirmed.userConfirmedCode = true;
+  if (!state.peerApproved || state.approvedDeviceId.length === 0 || state.approvedCredential.length === 0) {
+    confirmed.statusText = '已确认手机端核验码一致，正在等待电脑端点击「允许连接」…';
+    return confirmed;
+  }
+  const hostInfo = discoveredHosts.get(state.targetInstanceId);
+  if (hostInfo === undefined) {
+    confirmed.active = false;
+    confirmed.isError = true;
+    confirmed.statusText = '连接信息已失效，请重新扫描后再试。';
+    return confirmed;
+  }
+  return finalizeOutgoingPair(context, confirmed, hostInfo);
 }
 
 export function cancelOutgoingRequest(state: OutgoingPairRequestState): OutgoingPairRequestState {
-  return {
-    active: false,
-    targetName: state.targetName,
-    targetEndpoint: state.targetEndpoint,
-    verificationCode: '',
-    statusText: '已取消等待电脑端确认。',
-    isError: false,
-    requestId: state.requestId,
-    targetInstanceId: state.targetInstanceId
-  };
+  const next = copyOutgoingState(state);
+  next.active = false;
+  next.verificationCode = '';
+  next.statusText = '已取消等待电脑端确认。';
+  next.isError = false;
+  return next;
 }
 
 export async function setDefaultComputer(context: common.Context,
