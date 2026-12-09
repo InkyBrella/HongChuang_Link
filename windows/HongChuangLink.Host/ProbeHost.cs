@@ -378,9 +378,9 @@ public static class ProbeHost
 
         using var socket = await http.WebSockets.AcceptWebSocketAsync();
         var ip = http.Connection.RemoteIpAddress?.ToString();
-        context.Devices.SetOnline(deviceId, true);
         context.Devices.MarkSeen(deviceId, ip);
-        var closeToken = context.Control.Register(deviceId, socket, http.RequestAborted);
+        var closeToken = context.Control.Register(deviceId, socket, http.RequestAborted,
+            () => context.Devices.SetOnline(deviceId, true));
         context.Control.NotifyDevicesChanged();
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(http.RequestAborted, closeToken);
@@ -455,13 +455,13 @@ public static class ProbeHost
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
         }
-        catch (WebSocketException)
+        catch (Exception error) when (error is WebSocketException or ObjectDisposedException)
         {
+            // Includes a socket disposed by the hub because a newer connection replaced this one.
         }
         finally
         {
-            context.Control.Unregister(deviceId, socket);
-            context.Devices.SetOnline(deviceId, false);
+            context.Control.Unregister(deviceId, socket, () => context.Devices.SetOnline(deviceId, false));
             context.Control.NotifyDevicesChanged();
         }
     }

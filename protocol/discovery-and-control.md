@@ -145,7 +145,7 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 | 服务端 → 客户端 | `{ "type": "offer_changed", "active": true, "offerId": "...", "fileName": "...", "size": 123 }` | 分享发布或取消时推送 |
 | 服务端 → 客户端 | `{ "type": "revoked", "deviceId": "..." }` | 设备被撤销后推送并关闭 |
 
-连接断开时服务端标记该设备 `IsOnline = false` 并触发状态变更回调。
+同一设备再次建立控制连接时，宿主结束它之前的那条连接，以新连接为准。设备的最后一条控制连接断开时，服务端标记该设备 `IsOnline = false` 并触发状态变更回调；被新连接取代的旧连接结束时不改变在线状态。
 
 ## 持久设备表与连接设置
 

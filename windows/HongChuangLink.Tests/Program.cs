@@ -123,7 +123,7 @@ await RunPersistentTestsAsync(token);
 Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
 
 await RunPersistentHostRegressionTestsAsync(token);
-Console.WriteLine("PASS: Device table write frequency, self-only revocation, and client instance id binding.");
+Console.WriteLine("PASS: Device table write frequency, self-only revocation, client instance id binding, and presence across reconnects.");
 
 if (OperatingSystem.IsWindows())
 {
@@ -1132,6 +1132,24 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
             await legacySocket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
         }
 
+        // ---- A reconnect that overlaps the previous connection leaves the device online ----
+        using (var firstSession = await OpenControlAsync(phone.Credential))
+        using (var secondSession = await OpenControlAsync(phone.Credential))
+        {
+            await RequireSocketEndsAsync(firstSession, token, "the host ends a superseded control connection");
+            firstSession.Abort();
+            await Task.Delay(300, token);
+            await secondSession.SendAsync(ping, WebSocketMessageType.Text, true, token);
+            Require((await ReceiveJsonAsync(secondSession, token)).GetProperty("type").GetString() == "pong",
+                "the newer control connection keeps working");
+            Require(control.IsOnline(phone.DeviceId) && devices.GetDevice(phone.DeviceId)!.IsOnline,
+                "the device stays online after its superseded connection ends");
+
+            await secondSession.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+            await WaitUntilAsync(() => !control.IsOnline(phone.DeviceId) && !devices.GetDevice(phone.DeviceId)!.IsOnline,
+                token, "the device goes offline when its last control connection closes");
+        }
+
         await app.StopAsync(token);
         shares.Dispose();
         devices.Dispose();
@@ -1145,6 +1163,25 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
         }
+    }
+}
+
+static async Task RequireSocketEndsAsync(ClientWebSocket socket, CancellationToken token, string test)
+{
+    using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+    limit.CancelAfter(TimeSpan.FromSeconds(5));
+    try
+    {
+        var result = await socket.ReceiveAsync(new ArraySegment<byte>(new byte[256]), limit.Token);
+        Require(result.MessageType == WebSocketMessageType.Close, test);
+    }
+    catch (WebSocketException)
+    {
+        // The host dropped the connection without a close handshake, which also counts as ended.
+    }
+    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+    {
+        throw new InvalidOperationException($"Failed: {test}");
     }
 }
 

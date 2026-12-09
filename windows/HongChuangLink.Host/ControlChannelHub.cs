@@ -13,6 +13,10 @@ public sealed class ControlChannelHub
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<string, Session> _sessions = new(StringComparer.Ordinal);
 
+    // Serializes "which session is current" with the callbacks that record presence elsewhere, so a reconnect
+    // that overlaps the end of the previous connection cannot leave a connected device marked offline.
+    private readonly object _presenceGate = new();
+
     public event Action? StateChanged;
 
     public int Count => _sessions.Count;
@@ -20,26 +24,58 @@ public sealed class ControlChannelHub
     public bool IsOnline(string? deviceId) =>
         deviceId is not null && _sessions.ContainsKey(deviceId);
 
-    public CancellationToken Register(string deviceId, WebSocket socket, CancellationToken cancellationToken)
+    /// <summary>
+    /// Makes <paramref name="socket"/> the device's current session and ends any earlier one.
+    /// <paramref name="markOnline"/> runs while the registry is locked.
+    /// </summary>
+    public CancellationToken Register(string deviceId, WebSocket socket, CancellationToken cancellationToken,
+        Action? markOnline = null)
     {
         var session = new Session(socket, cancellationToken);
-        _sessions.AddOrUpdate(deviceId,
-            _ => session,
-            (_, existing) =>
-            {
-                existing.Dispose();
-                return session;
-            });
+        Session? replaced;
+        lock (_presenceGate)
+        {
+            _sessions.TryRemove(deviceId, out replaced);
+            _sessions[deviceId] = session;
+            markOnline?.Invoke();
+        }
+
+        if (replaced is not null)
+        {
+            // Stop the superseded connection's receive loop now instead of waiting for its transport to fail.
+            replaced.SignalClose();
+            replaced.Dispose();
+        }
+
         NotifyStateChanged();
         return session.CloseToken;
     }
 
-    public void Unregister(string deviceId, WebSocket socket)
+    /// <summary>
+    /// Removes <paramref name="socket"/> if it is still the device's current session.
+    /// <paramref name="markOffline"/> runs, while the registry is locked, only when the device is left with
+    /// no session: a connection that was superseded must not mark its successor's device offline.
+    /// </summary>
+    public void Unregister(string deviceId, WebSocket socket, Action? markOffline = null)
     {
-        if (_sessions.TryGetValue(deviceId, out var session) && ReferenceEquals(session.Socket, socket) &&
-            _sessions.TryRemove(deviceId, out _))
+        Session? removed = null;
+        lock (_presenceGate)
         {
-            session.Dispose();
+            if (_sessions.TryGetValue(deviceId, out var session) && ReferenceEquals(session.Socket, socket) &&
+                _sessions.TryRemove(deviceId, out _))
+            {
+                removed = session;
+            }
+
+            if (!_sessions.ContainsKey(deviceId))
+            {
+                markOffline?.Invoke();
+            }
+        }
+
+        if (removed is not null)
+        {
+            removed.Dispose();
             NotifyStateChanged();
         }
     }
