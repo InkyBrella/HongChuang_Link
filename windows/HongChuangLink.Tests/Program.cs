@@ -119,6 +119,9 @@ Console.WriteLine("PASS: State protection round trip leaves caller buffers intac
 RunStateFileRecoveryTests();
 Console.WriteLine("PASS: Unreadable device table and identity files are reported and kept, not overwritten.");
 
+RunPairRequestLimitTests();
+Console.WriteLine("PASS: Pairing requests are limited per source, replaced on retry, and forgotten after retention.");
+
 await RunPersistentTestsAsync(token);
 Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
 
@@ -596,6 +599,48 @@ static void RunStateFileRecoveryTests()
         {
         }
     }
+}
+
+static void RunPairRequestLimitTests()
+{
+    static (string DeviceId, string Credential) NeverIssued() =>
+        throw new InvalidOperationException("Failed: a credential must not be issued in this test");
+
+    var clock = new PairingTestClock();
+    var store = new PairRequestStore(clock);
+    var first = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a")
+        ?? throw new InvalidOperationException("Failed: first pairing request accepted");
+    var retry = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a")
+        ?? throw new InvalidOperationException("Failed: repeated pairing request accepted");
+    Require(store.GetPending().Count == 1 && store.GetPending()[0].RequestId == retry.RequestId,
+        "a repeated request from the same phone replaces its earlier one");
+    Require(store.Poll(first.RequestId, NeverIssued, "server", "电脑")?.Status == PairRequestStore.StatusExpired,
+        "the replaced request reports expired");
+
+    Require(store.Create("手机乙", "harmonyos", "192.168.1.30", "inst-limit-b") is not null,
+        "a second phone behind the same address is accepted");
+    Require(store.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c") is null,
+        "a third pending request from one address is refused");
+    Require(store.Create("手机丁", "harmonyos", "192.168.1.31", "inst-limit-d") is not null,
+        "another address is not affected by the per-source limit");
+
+    for (var index = store.GetPending().Count; index < PairRequestStore.MaxPending; index++)
+    {
+        Require(store.Create($"手机{index}", "harmonyos", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
+            "requests from distinct addresses fill the remaining slots");
+    }
+
+    Require(store.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e") is null,
+        "the total number of pending requests stays capped");
+
+    Require(store.Reject(retry.RequestId), "pending request rejected");
+    clock.Advance(PairRequestStore.Lifetime + PairRequestStore.Retention - TimeSpan.FromSeconds(1));
+    Require(store.Poll(retry.RequestId, NeverIssued, "server", "电脑")?.Status == PairRequestStore.StatusRejected,
+        "a finished request stays answerable during the retention period");
+    clock.Advance(TimeSpan.FromSeconds(2));
+    Require(store.Poll(retry.RequestId, NeverIssued, "server", "电脑") is null &&
+        store.Poll(first.RequestId, NeverIssued, "server", "电脑") is null && store.GetPending().Count == 0,
+        "requests are forgotten after the retention period");
 }
 
 static async Task RunPersistentTestsAsync(CancellationToken token)

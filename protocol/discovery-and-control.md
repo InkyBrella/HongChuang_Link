@@ -59,7 +59,8 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 { "clientName": "我的手机", "platform": "harmonyos", "clientInstanceId": "..." }
 ```
 
-- 最大挂起请求数 8，超出返回 `429 { "code": "too_many_requests" }`。
+- 最大挂起请求数 8，同一来源地址最多 2 个，超出返回 `429 { "code": "too_many_requests" }`。
+- 同一来源地址、同一 `clientInstanceId` 再次请求时，它之前的挂起请求作废，之后轮询为 `expired`。
 - 成功返回 201：
 
 ```json
@@ -95,7 +96,7 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 | `approved` | 电脑端允许，首次轮询 | 一次性明文 `deviceId` + `credential` |
 | `redeemed` | 已兑付，后续轮询 | 无（不重放明文凭证） |
 
-电脑端调用 `ApprovePairRequestAsync(requestId)` 允许后，宿主生成持久设备凭证写入设备表。**首次**轮询返回 `approved` 及一次性明文 `deviceId` + `credential`，随后立即擦除内存中的明文凭证；再次轮询返回 `redeemed` 且不含 `credential`，防止重放窃取。未知 `requestId` 返回 404。
+电脑端调用 `ApprovePairRequestAsync(requestId)` 允许后，宿主生成持久设备凭证写入设备表。**首次**轮询返回 `approved` 及一次性明文 `deviceId` + `credential`，随后立即擦除内存中的明文凭证；再次轮询返回 `redeemed` 且不含 `credential`，防止重放窃取。请求在过期时间之后再保留 10 分钟，随后删除。未知或已删除的 `requestId` 返回 404。
 
 ## GET /v1/devices/self
 
