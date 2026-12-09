@@ -12,6 +12,29 @@ export function setConnectWakeHandler(handler: ConnectWakeHandler | undefined): 
   connectWakeHandler = handler;
 }
 
+export type EndpointHintHandler = (serverId: string, address: string, httpsPort: number) => void;
+
+let endpointHintHandler: EndpointHintHandler | undefined = undefined;
+const lastHintMs: Map<string, number> = new Map<string, number>();
+
+export function setEndpointHintHandler(handler: EndpointHintHandler | undefined): void {
+  endpointHintHandler = handler;
+}
+
+function notifyEndpointHint(serverId: string, address: string, httpsPort: number): void {
+  if (endpointHintHandler === undefined || serverId.length === 0 || address.length === 0) {
+    return;
+  }
+  const key = serverId + '|' + address + ':' + String(httpsPort);
+  const now = Date.now();
+  const last = lastHintMs.get(key);
+  if (last !== undefined && now - last < 5000) {
+    return;
+  }
+  lastHintMs.set(key, now);
+  endpointHintHandler(serverId, address, httpsPort);
+}
+
 export interface DiscoveredComputerInfo {
   address: string;
   deviceName: string;
@@ -255,6 +278,7 @@ function handleMessage(info: socket.SocketMessageInfo): void {
         address: info.remoteInfo.address,
         seenMs: Date.now()
       });
+      notifyEndpointHint(frame.instanceId, info.remoteInfo.address, frame.httpsPort);
     }
     return;
   }
@@ -262,6 +286,11 @@ function handleMessage(info: socket.SocketMessageInfo): void {
     if (frame.httpsPort >= 1 && frame.httpsPort <= 65535 && connectWakeHandler !== undefined) {
       connectWakeHandler(frame.serverId !== undefined ? frame.serverId : '',
         info.remoteInfo.address, frame.httpsPort);
+    }
+    if (frame.httpsPort >= 1 && frame.httpsPort <= 65535) {
+      const hintServerId = frame.serverId !== undefined && frame.serverId.length > 0 ?
+        frame.serverId : frame.instanceId;
+      notifyEndpointHint(hintServerId, info.remoteInfo.address, frame.httpsPort);
     }
     return;
   }

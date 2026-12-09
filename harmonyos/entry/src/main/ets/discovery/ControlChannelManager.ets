@@ -8,10 +8,12 @@ import {
   loadAutoConnectMode,
   loadOrCreateClientInstanceId,
   loadPairedComputerRecords,
+  markPairedComputerNeedsRepairing,
   PairedComputerRecord,
-  removePairedComputerRecord,
+  updatePairedComputerEndpoint,
   updatePairedComputerMeta
 } from './DeviceSettingsStore';
+import { isWindowsEndpoint } from '../pairing/PairingCode';
 import { localPhoneDisplayName } from './PairRequestClient';
 
 interface ControlAuthHeader {
@@ -186,7 +188,7 @@ export class ControlChannelManager {
       if (selfResponseCode === 401) {
         this.manuallyDisconnected.delete(deviceId);
         this.disconnectComputer(deviceId, false);
-        await removePairedComputerRecord(context, deviceId);
+        await markPairedComputerNeedsRepairing(context, deviceId, true);
         this.notifyRevoked(deviceId);
         return 'revoked';
       }
@@ -195,6 +197,7 @@ export class ControlChannelManager {
           await updatePairedComputerMeta(context, deviceId, resolvedName, resolvedServerId, Date.now());
         } catch (_) {
         }
+        await markPairedComputerNeedsRepairing(context, deviceId, false);
       }
       let caPath = '';
       try {
@@ -308,31 +311,35 @@ export class ControlChannelManager {
       return;
     }
     if (frame.type === 'revoked') {
-      const revokedId = typeof frame.deviceId === 'string' ? frame.deviceId : deviceId;
-      this.manuallyDisconnected.delete(revokedId);
-      const targetConn = this.connections.get(revokedId);
+      if (typeof frame.deviceId === 'string' && frame.deviceId.length > 0 && frame.deviceId !== deviceId) {
+        return;
+      }
+      this.manuallyDisconnected.delete(deviceId);
+      const targetConn = this.connections.get(deviceId);
       if (targetConn !== undefined) {
         this.teardown(targetConn, true);
         targetConn.socket.close({ code: 1000, reason: 'revoked' }).catch(() => {
         });
       } else {
-        this.notifyOnline(revokedId, false);
+        this.notifyOnline(deviceId, false);
       }
       if (this.context !== undefined) {
-        removePairedComputerRecord(this.context, revokedId).catch(() => {
+        markPairedComputerNeedsRepairing(this.context, deviceId, true).catch(() => {
         });
       }
-      this.notifyRevoked(revokedId);
+      this.notifyRevoked(deviceId);
     } else if (frame.type === 'disconnect') {
-      const targetId = typeof frame.deviceId === 'string' && frame.deviceId.length > 0 ? frame.deviceId : deviceId;
-      this.manuallyDisconnected.add(targetId);
-      const targetConn = this.connections.get(targetId);
+      if (typeof frame.deviceId === 'string' && frame.deviceId.length > 0 && frame.deviceId !== deviceId) {
+        return;
+      }
+      this.manuallyDisconnected.add(deviceId);
+      const targetConn = this.connections.get(deviceId);
       if (targetConn !== undefined) {
         this.teardown(targetConn);
         targetConn.socket.close({ code: 1000, reason: 'peer disconnect' }).catch(() => {
         });
       } else {
-        this.notifyOnline(targetId, false);
+        this.notifyOnline(deviceId, false);
       }
     }
   }
@@ -413,7 +420,7 @@ export class ControlChannelManager {
     const wanted: Set<string> = new Set<string>();
     for (let index = 0; index < records.length; index++) {
       const record = records[index];
-      if (mode === 'allPaired' || record.isDefault) {
+      if ((mode === 'allPaired' || record.isDefault) && record.needsRepairing !== true) {
         wanted.add(record.deviceId);
       }
     }
@@ -438,6 +445,88 @@ export class ControlChannelManager {
         }
       }
     }
+  }
+
+  async tryUpdateComputerEndpoint(context: common.Context, deviceId: string, candidateAddress: string,
+    candidatePort: string, autoConnectAfter: boolean = true): Promise<boolean> {
+    if (!isWindowsEndpoint(candidateAddress, candidatePort)) {
+      return false;
+    }
+    const records: PairedComputerRecord[] = await loadPairedComputerRecords(context);
+    let record: PairedComputerRecord | undefined = undefined;
+    for (let index = 0; index < records.length; index++) {
+      if (records[index].deviceId === deviceId) {
+        record = records[index];
+        break;
+      }
+    }
+    const stored: StoredPairing | undefined = await loadStoredPairingByDevice(deviceId);
+    if (record === undefined || stored === undefined) {
+      return false;
+    }
+    const candidatePairing: StoredPairing = {
+      address: candidateAddress,
+      port: candidatePort,
+      caDer: stored.caDer,
+      pin: stored.pin,
+      deviceId: stored.deviceId,
+      credential: stored.credential
+    };
+    let responseCode = 0;
+    let payload: DeviceSelfPayload | null = null;
+    try {
+      const resp = await pairedTransferRequest(candidatePairing, http.RequestMethod.GET, '/v1/devices/self',
+        undefined, 3500, 0);
+      responseCode = resp.responseCode;
+      if (resp.responseCode === 200 && typeof resp.result === 'string') {
+        payload = JSON.parse(resp.result) as DeviceSelfPayload | null;
+      }
+    } catch (_) {
+      return false;
+    }
+    if (responseCode !== 200 || payload === null) {
+      return false;
+    }
+    const serverId = typeof payload.serverId === 'string' ? payload.serverId : '';
+    if (serverId.length === 0 || (record.serverId.length > 0 && serverId !== record.serverId)) {
+      return false;
+    }
+    const saved = await updatePairedComputerEndpoint(context, deviceId, candidateAddress, candidatePort);
+    await updatePairedComputerMeta(context, deviceId,
+      typeof payload.deviceName === 'string' ? payload.deviceName : '', serverId, Date.now());
+    if (!saved) {
+      return false;
+    }
+    this.disconnectComputer(deviceId, false);
+    this.notifyOnline(deviceId, false);
+    if (autoConnectAfter) {
+      await this.connectComputerDetailed(context, deviceId, false);
+    }
+    return true;
+  }
+
+  async handlePeerEndpointHint(hintServerId: string, remoteAddress: string, httpsPort: number): Promise<void> {
+    if (this.context === undefined || hintServerId.length === 0 || remoteAddress.length === 0) {
+      return;
+    }
+    const records: PairedComputerRecord[] = await loadPairedComputerRecords(this.context);
+    let record: PairedComputerRecord | undefined = undefined;
+    for (let index = 0; index < records.length; index++) {
+      if (records[index].serverId === hintServerId) {
+        record = records[index];
+        break;
+      }
+    }
+    if (record === undefined || record.needsRepairing === true || this.isComputerOnline(record.deviceId) ||
+      this.connecting.has(record.deviceId)) {
+      return;
+    }
+    const portText = String(httpsPort);
+    if (record.address === remoteAddress && record.port === portText) {
+      return;
+    }
+    await this.tryUpdateComputerEndpoint(this.context, record.deviceId, remoteAddress, portText,
+      !this.manuallyDisconnected.has(record.deviceId));
   }
 
   async connectByServerWake(serverId: string, remoteAddress: string, httpsPort: number): Promise<void> {
