@@ -1,8 +1,8 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { DownloadOffer, findDownloadOffer, OfferChangedError } from './DownloadConnection';
-import { clearDownload, DownloadControl, DownloadDraft, loadDownloadDraft, receiveDownload,
-  saveDownloadDraft, saveDownloadedFile } from './DownloadTask';
+import { acquireDirectDownloadDirectory, clearDownload, DownloadControl, DownloadDraft, loadDownloadDraft,
+  receiveDownload, saveDownloadDraft, saveDownloadedFile } from './DownloadTask';
 
 const noSpaceLeftCode = 13900025;
 
@@ -124,17 +124,37 @@ export struct DownloadPanel {
     const control: DownloadControl = { cancelled: false };
     this.control = control;
     try {
-      const draft: DownloadDraft = this.draft ?? { deviceId: this.deviceId, offer, offset: 0, verified: false };
-      if (this.draft === undefined) {
-        await saveDownloadDraft(context, draft);
-        this.draft = draft;
+      let existing = this.draft;
+      if (existing === undefined) {
+        const directDir = await acquireDirectDownloadDirectory(context);
+        const created: DownloadDraft = { deviceId: this.deviceId, offer, offset: 0, verified: false };
+        if (directDir !== undefined) {
+          created.targetDirPath = directDir;
+        }
+        await saveDownloadDraft(context, created);
+        this.draft = created;
+        existing = created;
+      } else if (existing.offset === 0 && (existing.targetDirPath === undefined || existing.targetDirPath.length === 0)) {
+        const directDir = await acquireDirectDownloadDirectory(context);
+        if (directDir !== undefined) {
+          existing.targetDirPath = directDir;
+          await saveDownloadDraft(context, existing);
+        }
       }
-      await receiveDownload(context, draft, control, (offset: number) => { this.savedBytes = offset; });
+      if (existing === undefined) {
+        return;
+      }
+      const draft: DownloadDraft = existing;
+      const directSavedName = await receiveDownload(context, draft, control, (offset: number) => { this.savedBytes = offset; });
       if (control.cancelled) {
-        await clearDownload(context);
+        await clearDownload(context, draft);
         this.reset();
         this.status = '已取消下载。';
         this.statusKind = 'info';
+      } else if (directSavedName !== undefined && directSavedName.length > 0) {
+        this.reset();
+        this.statusKind = 'success';
+        this.status = 'SHA-256 校验通过，已直接保存至下载目录：' + directSavedName;
       } else {
         this.verified = true;
         this.statusKind = 'success';
@@ -143,7 +163,7 @@ export struct DownloadPanel {
     } catch (error) {
       if (!control.cancelled && error instanceof OfferChangedError) {
         try {
-          await clearDownload(context);
+          await clearDownload(context, this.draft);
           this.reset();
           this.notifyWarning(`分享已失效：「${offer.fileName}」已被电脑端取消或更换，请重新查找分享。`);
         } catch (_) {
@@ -152,7 +172,7 @@ export struct DownloadPanel {
         }
       } else if (control.cancelled) {
         try {
-          await clearDownload(context);
+          await clearDownload(context, this.draft);
           this.reset();
           this.status = '已取消下载。';
           this.statusKind = 'info';
@@ -192,7 +212,7 @@ export struct DownloadPanel {
     this.working = true;
     try {
       if (this.draft !== undefined) {
-        await clearDownload(context);
+        await clearDownload(context, this.draft);
       }
       this.reset();
       this.status = '已取消下载。';
@@ -219,7 +239,7 @@ export struct DownloadPanel {
       }
       this.status = '正在保存已校验的文件…';
       await saveDownloadedFile(context, draft, selected[0]);
-      await clearDownload(context);
+      await clearDownload(context, this.draft);
       this.reset();
       this.status = '已保存文件。';
       this.statusKind = 'success';

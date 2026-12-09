@@ -4,9 +4,18 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest as uploadRequest } from '../pairing/PairingConnection';
-import { isUploadIdentifier, readUploadChunk, UploadDraft, validTransferChunkSize } from './UploadFile';
+import { isUploadIdentifier, readUploadChunk, tryActivateReadPermission, UploadDraft, validTransferChunkSize } from './UploadFile';
 
 const uploadsPath = '/v1/uploads';
+const backoffDelays: number[] = [300, 800, 1800];
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(() => {
+      resolve();
+    }, ms);
+  });
+}
 
 interface UploadStatus {
   uploadId: string;
@@ -106,6 +115,7 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
     progress(status.committedOffset);
     if (status.state === 'receiving' && status.committedOffset < draft.metadata.size) {
       let file: fileIo.File;
+      await tryActivateReadPermission(draft.uri);
       try {
         file = await fileIo.open(draft.uri, fileIo.OpenMode.READ_ONLY);
       } catch (_) {
@@ -124,22 +134,42 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
             hilog.info(0x0000, 'LanUpload', 'upload_chunk_attempt id=%{public}s offset=%{public}s bytes=%{public}d',
               draft.uploadId, offset.toString(), chunk.byteLength);
           }
-          let response: PairedResponse | undefined;
-          try {
-            response = await uploadRequest(pairing, http.RequestMethod.PUT, `${path}/chunks/${offset}`, chunk);
-          } catch (_) {
-            // The receiver may already have committed the block.
-          }
-          if (response === undefined || response.responseCode === http.ResponseCode.CONFLICT) {
-            status = readUploadStatus(await uploadRequest(pairing, http.RequestMethod.GET, path), draft);
-            if (status.state === 'receiving' && status.committedOffset === offset) {
-              throw new Error('Windows 尚未确认这个文件块。点「继续上传」可重试。');
+          let attempt = 0;
+          while (true) {
+            let response: PairedResponse | undefined;
+            try {
+              response = await uploadRequest(pairing, http.RequestMethod.PUT, `${path}/chunks/${offset}`, chunk);
+            } catch (_) {
+              response = undefined;
             }
-          } else {
-            status = readUploadStatus(response, draft);
-            if (status.state !== 'receiving' || status.committedOffset !== offset + length) {
-              throw new Error('Windows 返回了意外的上传偏移。');
+            if (response !== undefined && response.responseCode === http.ResponseCode.OK) {
+              status = readUploadStatus(response, draft);
+              break;
             }
+            if (response !== undefined && (response.responseCode === 401 ||
+              response.responseCode === 404 ||
+              response.responseCode === 422 ||
+              response.responseCode === 507)) {
+              status = readUploadStatus(response, draft);
+              break;
+            }
+            let probed: PairedResponse | undefined;
+            try {
+              probed = await uploadRequest(pairing, http.RequestMethod.GET, path);
+            } catch (_) {
+              probed = undefined;
+            }
+            if (probed !== undefined) {
+              status = readUploadStatus(probed, draft);
+              if (status.committedOffset > offset || status.state !== 'receiving') {
+                break;
+              }
+            }
+            if (attempt >= backoffDelays.length) {
+              throw new Error('网络波动导致分块上传多次重试仍未确认。点「继续上传」可从断点恢复。');
+            }
+            await delayMs(backoffDelays[attempt]);
+            attempt += 1;
           }
           progress(status.committedOffset);
         }

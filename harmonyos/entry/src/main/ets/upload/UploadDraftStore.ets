@@ -21,7 +21,9 @@ export async function loadUploadDraft(context: common.Context, deviceId: string)
     !draft.metadata || !isUploadIdentifier(draft.metadata.requestId) || typeof draft.metadata.fileName !== 'string' ||
     !draft.metadata.fileName || !Number.isSafeInteger(draft.metadata.size) || draft.metadata.size < 0 ||
     draft.metadata.size > maxUploadSize || typeof draft.metadata.sha256 !== 'string' ||
-    !/^[a-f0-9]{64}$/.test(draft.metadata.sha256)) {
+    !/^[a-f0-9]{64}$/.test(draft.metadata.sha256) ||
+    (draft.sampleSha256 !== undefined &&
+      (typeof draft.sampleSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(draft.sampleSha256)))) {
     throw new Error('Invalid upload draft preference');
   }
   return draft.deviceId === deviceId ? draft : undefined;

@@ -1,7 +1,7 @@
 import { picker } from '@kit.CoreFileKit';
 import { cancelUpload, sendUpload } from './UploadClient';
 import { loadUploadDraft, saveUploadDraft } from './UploadDraftStore';
-import { prepareUpload, UploadDraft } from './UploadFile';
+import { prepareUpload, resumeUploadFromReselectedFile, UploadDraft } from './UploadFile';
 
 @Component
 export struct UploadPanel {
@@ -68,27 +68,25 @@ export struct UploadPanel {
       if (selected.length === 0) {
         return;
       }
-      this.status = '正在计算文件 SHA-256…';
-      const selectedDraft = await prepareUpload(selected[0], this.deviceId);
       if (original !== undefined) {
-        if (selectedDraft.metadata.size !== original.metadata.size || selectedDraft.metadata.sha256 !== original.metadata.sha256) {
-          this.status = '所选文件的 SHA-256 或长度与原文件不同。';
-          return;
-        }
-        const restored: UploadDraft = {
-          uri: selectedDraft.uri, modifiedAt: selectedDraft.modifiedAt, deviceId: original.deviceId,
-          metadata: original.metadata, uploadId: original.uploadId, createAttempted: original.createAttempted
-        };
+        this.status = '正在核验原文件…';
+        const restored = await resumeUploadFromReselectedFile(selected[0], original);
         await saveUploadDraft(context, restored);
         this.draft = restored;
-        this.status = '已验证原文件。可继续上传。';
+        this.status = '已验证原文件，可直接从断点继续上传。';
       } else {
+        this.status = '正在计算文件 SHA-256…';
+        const selectedDraft = await prepareUpload(selected[0], this.deviceId);
         await saveUploadDraft(context, selectedDraft);
         this.draft = selectedDraft;
         this.status = '';
       }
-    } catch (_) {
-      this.status = '无法读取所选文件。请选择可访问且不超过 8 GiB 的本地文件。';
+    } catch (err) {
+      if (original !== undefined && err instanceof Error && err.message.length > 0) {
+        this.status = err.message;
+      } else {
+        this.status = '无法读取所选文件。请选择可访问且不超过 8 GiB 的本地文件。';
+      }
     } finally {
       this.working = false;
     }

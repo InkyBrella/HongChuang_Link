@@ -11,6 +11,7 @@ export interface DownloadOffer {
   size: number;
   sha256: string;
   chunkSize: number;
+  chunkSha256?: string[];
 }
 
 interface OfferList {
@@ -24,11 +25,25 @@ export class OfferChangedError extends Error {
 }
 
 export function validDownloadOffer(offer: DownloadOffer | null): boolean {
-  return offer !== null && isUploadIdentifier(offer.offerId) && typeof offer.fileName === 'string' &&
-    offer.fileName.length > 0 && offer.fileName.length <= 1020 && offer.fileName !== '.' && offer.fileName !== '..' &&
-    !/[\/\\\u0000-\u001F]/.test(offer.fileName) && Number.isSafeInteger(offer.size) &&
-    offer.size >= 0 && offer.size <= maxUploadSize && typeof offer.sha256 === 'string' &&
-    /^[a-f0-9]{64}$/.test(offer.sha256) && validTransferChunkSize(offer.chunkSize);
+  if (offer === null || !isUploadIdentifier(offer.offerId) || typeof offer.fileName !== 'string' ||
+    !(offer.fileName.length > 0 && offer.fileName.length <= 1020) || offer.fileName === '.' || offer.fileName === '..' ||
+    /[\/\\\u0000-\u001F]/.test(offer.fileName) || !Number.isSafeInteger(offer.size) ||
+    !(offer.size >= 0 && offer.size <= maxUploadSize) || typeof offer.sha256 !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(offer.sha256) || !validTransferChunkSize(offer.chunkSize)) {
+    return false;
+  }
+  if (offer.chunkSha256 !== undefined && offer.chunkSha256 !== null) {
+    if (!Array.isArray(offer.chunkSha256)) {
+      return false;
+    }
+    for (let i = 0; i < offer.chunkSha256.length; i++) {
+      const item = offer.chunkSha256[i];
+      if (typeof item !== 'string' || !/^[a-f0-9]{64}$/.test(item)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 export async function downloadPairing(deviceId: string): Promise<StoredPairing> {
@@ -80,6 +95,9 @@ export async function verifyDownloadOffer(pairing: StoredPairing, offer: Downloa
     const current = JSON.parse(response.result) as DownloadOffer | null;
     if (current !== null && validDownloadOffer(current) && current.offerId === offer.offerId &&
       current.size === offer.size && current.sha256 === offer.sha256 && current.chunkSize === offer.chunkSize) {
+      if (current.chunkSha256 !== undefined && Array.isArray(current.chunkSha256)) {
+        offer.chunkSha256 = current.chunkSha256;
+      }
       return;
     }
   }

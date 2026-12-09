@@ -175,42 +175,108 @@ export async function pairedTransferRequest(pairing: StoredPairing, method: http
   return response;
 }
 
+interface PooledRcpSession {
+  key: string;
+  session: rcp.Session;
+  lastUsedMs: number;
+}
+
+const maxPooledSessions = 4;
+const sessionPool: Map<string, PooledRcpSession> = new Map<string, PooledRcpSession>();
+
+function sessionPoolKey(pairing: PairingPreview): string {
+  return pairing.address + ':' + pairing.port + '|' + pairing.pin + '|' + pairing.caDer;
+}
+
+export function closeAllPooledSessions(): void {
+  sessionPool.forEach((entry: PooledRcpSession) => {
+    entry.session.close();
+  });
+  sessionPool.clear();
+}
+
+function getOrCreatePooledSession(pairing: PairingPreview, caPem: string): rcp.Session {
+  const key = sessionPoolKey(pairing);
+  const existing = sessionPool.get(key);
+  if (existing !== undefined) {
+    existing.lastUsedMs = Date.now();
+    return existing.session;
+  }
+  if (sessionPool.size >= maxPooledSessions) {
+    let evictKey = '';
+    let oldestMs = Number.MAX_SAFE_INTEGER;
+    sessionPool.forEach((entry: PooledRcpSession, entryKey: string) => {
+      if (entry.lastUsedMs < oldestMs) {
+        oldestMs = entry.lastUsedMs;
+        evictKey = entryKey;
+      }
+    });
+    if (evictKey.length > 0) {
+      const evicted = sessionPool.get(evictKey);
+      if (evicted !== undefined) {
+        sessionPool.delete(evictKey);
+        evicted.session.close();
+      }
+    }
+  }
+  const session = rcp.createSession({
+    requestConfiguration: {
+      proxy: 'no-proxy',
+      transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: 15000 } },
+      security: {
+        remoteValidation: { content: caPem },
+        certificatePinning: { kind: 'public-key', publicKeyHash: pairing.pin, hashAlgorithm: 'SHA-256' }
+      }
+    }
+  });
+  sessionPool.set(key, { key: key, session: session, lastUsedMs: Date.now() });
+  return session;
+}
+
+function evictPooledSession(pairing: PairingPreview): void {
+  const key = sessionPoolKey(pairing);
+  const entry = sessionPool.get(key);
+  if (entry !== undefined) {
+    sessionPool.delete(key);
+    entry.session.close();
+  }
+}
+
 async function secureRequest(pairing: PairingPreview, method: rcp.HttpMethod, path: string,
   headers: rcp.RequestHeaders, data: string | ArrayBuffer | undefined, timeout: number,
   binaryLimit: number): Promise<PairedResponse> {
   const lines = pairing.caDer.match(/.{1,64}/g) ?? [];
   const caPem = `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
-  const buffer = new Uint8Array(binaryLimit > 0 ? binaryLimit : 1024);
+  const buffer = new Uint8Array(binaryLimit > 0 ? binaryLimit : 262144);
   let size = 0;
   let limitExceeded = false;
-  let session: rcp.Session | undefined;
+  // Reuse the pooled TLS 1.3 connection keyed by the full trust identity.
+  const session = getOrCreatePooledSession(pairing, caPem);
   try {
-    // Each request gets its own trust context, even after re-pairing at the same address.
-    session = rcp.createSession({
-      requestConfiguration: {
-        proxy: 'no-proxy',
-        transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: timeout } },
-        security: {
-          remoteValidation: { content: caPem },
-          certificatePinning: { kind: 'public-key', publicKeyHash: pairing.pin, hashAlgorithm: 'SHA-256' }
-        },
-        tracing: {
-          httpEventsHandler: {
-            onDataReceive: (chunk: ArrayBuffer): number => {
-              if (limitExceeded || chunk.byteLength > buffer.byteLength - size) {
-                limitExceeded = true;
-                session?.cancel();
-                return 0;
-              }
-              buffer.set(new Uint8Array(chunk), size);
-              size += chunk.byteLength;
-              return chunk.byteLength;
+    const request = new rcp.Request(`https://${pairing.address}:${pairing.port}${path}`, method, headers, data);
+    const requestConfiguration: rcp.Configuration = {
+      proxy: 'no-proxy',
+      transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: timeout } },
+      security: {
+        remoteValidation: { content: caPem },
+        certificatePinning: { kind: 'public-key', publicKeyHash: pairing.pin, hashAlgorithm: 'SHA-256' }
+      },
+      tracing: {
+        httpEventsHandler: {
+          onDataReceive: (chunk: ArrayBuffer): number => {
+            if (limitExceeded || chunk.byteLength > buffer.byteLength - size) {
+              limitExceeded = true;
+              session.cancel(request);
+              return 0;
             }
+            buffer.set(new Uint8Array(chunk), size);
+            size += chunk.byteLength;
+            return chunk.byteLength;
           }
         }
       }
-    });
-    const request = new rcp.Request(`https://${pairing.address}:${pairing.port}${path}`, method, headers, data);
+    };
+    request.configuration = requestConfiguration;
     const response = await session.fetch(request);
     if (limitExceeded) {
       throw new Error('Response limit exceeded');
@@ -224,13 +290,12 @@ async function secureRequest(pairing: PairingPreview, method: rcp.HttpMethod, pa
     if (limitExceeded) {
       throw new Error('Windows 返回的响应超出大小限制。');
     }
+    evictPooledSession(pairing);
     const code = (error as BusinessError).code;
     if (code === 1007900035 || code === 1007900090) {
       throw new Error(windowsConnectionMessage(2300060, true));
     }
     throw new Error(windowsConnectionMessage(code >= 1007900000 && code < 1007900100 ?
       2300000 + (code - 1007900000) : 0, true));
-  } finally {
-    session?.close();
   }
 }
