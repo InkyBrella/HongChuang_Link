@@ -609,40 +609,91 @@ static void RunPairRequestLimitTests()
     static (string DeviceId, string Credential) NeverIssued() =>
         throw new InvalidOperationException("Failed: a credential must not be issued in this test");
 
+    using var identity = ProbeIdentity.CreateForPairing(IPAddress.Loopback);
+    var npSample = RandomNumberGenerator.GetBytes(32);
+    var commitSample = Sha256(npSample);
+    var npHexSample = Convert.ToHexString(npSample).ToLowerInvariant();
+
+    PairCreateTicket CreateAndReveal(PairRequestStore target, string name, string ip, string inst)
+    {
+        var (createOut, ticket) = target.Create(name, "harmonyos", ip, inst, commitSample);
+        Require(createOut == PairCreateOutcome.Created && ticket is not null, $"create {name}");
+        Require(target.Reveal(ticket!.RequestId, ticket.PollToken, npHexSample, identity.CaDerBase64,
+            identity.ServerPublicKeyPin) == PairRevealOutcome.Revealed, $"reveal {name}");
+        return ticket;
+    }
+
     var clock = new PairingTestClock();
     var store = new PairRequestStore(clock);
-    var first = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a")
-        ?? throw new InvalidOperationException("Failed: first pairing request accepted");
-    var retry = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a")
-        ?? throw new InvalidOperationException("Failed: repeated pairing request accepted");
+    Require(store.Create("缺承诺", "harmonyos", "192.168.1.30", "inst-bad", "not-hex").Outcome ==
+        PairCreateOutcome.InvalidCommit, "invalid commit rejected");
+    Require(store.Create("缺标识", "harmonyos", "192.168.1.30", "", commitSample).Outcome ==
+        PairCreateOutcome.InvalidInstanceId, "missing clientInstanceId rejected");
+
+    var first = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
+    var retry = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
     Require(store.GetPending().Count == 1 && store.GetPending()[0].RequestId == retry.RequestId,
         "a repeated request from the same phone replaces its earlier one");
-    Require(store.Poll(first.RequestId, NeverIssued, "server", "电脑")?.Status == PairRequestStore.StatusExpired,
-        "the replaced request reports expired");
+    Require(store.Poll(first.RequestId, first.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
+        PairRequestStore.StatusExpired, "the replaced request reports expired");
+    Require(store.Poll(retry.RequestId, "wrong-token", NeverIssued, "server", "电脑").Outcome ==
+        PairPollOutcome.Forbidden, "polling without matching X-Pair-Token is forbidden");
 
-    Require(store.Create("手机乙", "harmonyos", "192.168.1.30", "inst-limit-b") is not null,
+    // 3A-S1 MITM forwarding regression: attacker with its own identity relays commit/ns/np verbatim.
+    using (var attackerIdentity = ProbeIdentity.CreateForPairing(IPAddress.Loopback))
+    {
+        var phoneNp = RandomNumberGenerator.GetBytes(32);
+        var phoneCommit = Sha256(phoneNp);
+        var (_, victimTicket) = store.Create("受害手机", "harmonyos", "192.168.1.99", "inst-mitm", phoneCommit);
+        Require(victimTicket is not null, "MITM forwarded commit accepted");
+        var nsBytes = Convert.FromHexString(victimTicket!.NsHex);
+        Require(store.Reveal(victimTicket.RequestId, victimTicket.PollToken,
+            Convert.ToHexString(phoneNp).ToLowerInvariant(), identity.CaDerBase64, identity.ServerPublicKeyPin) ==
+            PairRevealOutcome.Revealed, "MITM forwarded reveal accepted");
+        var serverSas = store.GetPending().Single(p => p.RequestId == victimTicket.RequestId).VerificationCode;
+        var phoneSasOnAttackerCert = PairRequestStore.ComputeSasCode(attackerIdentity.CaDerBase64,
+            attackerIdentity.ServerPublicKeyPin, "inst-mitm", string.Empty, nsBytes, phoneNp);
+        var phoneSasOnGenuineCert = PairRequestStore.ComputeSasCode(identity.CaDerBase64,
+            identity.ServerPublicKeyPin, "inst-mitm", string.Empty, nsBytes, phoneNp);
+        Require(serverSas == phoneSasOnGenuineCert && serverSas != phoneSasOnAttackerCert,
+            "MITM relay with attacker certificate produces a mismatched 6-digit SAS code");
+        Require(store.Reject(victimTicket.RequestId), "clean up MITM test request");
+    }
+
+    // Tampered reveal nonce is rejected and invalidates the request.
+    {
+        var (_, tamperTicket) = store.Create("篡改手机", "harmonyos", "192.168.1.98", "inst-tamper", commitSample);
+        var wrongNp = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        Require(store.Reveal(tamperTicket!.RequestId, tamperTicket.PollToken, wrongNp, identity.CaDerBase64,
+            identity.ServerPublicKeyPin) == PairRevealOutcome.CommitMismatch, "mismatched reveal nonce rejected");
+        Require(store.Poll(tamperTicket.RequestId, tamperTicket.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
+            PairRequestStore.StatusRejected, "commit mismatch invalidates the request");
+    }
+
+    Require(CreateAndReveal(store, "手机乙", "192.168.1.30", "inst-limit-b") is not null,
         "a second phone behind the same address is accepted");
-    Require(store.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c") is null,
-        "a third pending request from one address is refused");
-    Require(store.Create("手机丁", "harmonyos", "192.168.1.31", "inst-limit-d") is not null,
+    Require(store.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c", commitSample).Outcome ==
+        PairCreateOutcome.TooManyRequests, "a third pending request from one address is refused");
+    Require(CreateAndReveal(store, "手机丁", "192.168.1.31", "inst-limit-d") is not null,
         "another address is not affected by the per-source limit");
 
     for (var index = store.GetPending().Count; index < PairRequestStore.MaxPending; index++)
     {
-        Require(store.Create($"手机{index}", "harmonyos", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
+        Require(CreateAndReveal(store, $"手机{index}", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
             "requests from distinct addresses fill the remaining slots");
     }
 
-    Require(store.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e") is null,
-        "the total number of pending requests stays capped");
+    Require(store.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e", commitSample).Outcome ==
+        PairCreateOutcome.TooManyRequests, "the total number of pending requests stays capped");
 
     Require(store.Reject(retry.RequestId), "pending request rejected");
     clock.Advance(PairRequestStore.Lifetime + PairRequestStore.Retention - TimeSpan.FromSeconds(1));
-    Require(store.Poll(retry.RequestId, NeverIssued, "server", "电脑")?.Status == PairRequestStore.StatusRejected,
-        "a finished request stays answerable during the retention period");
+    Require(store.Poll(retry.RequestId, retry.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
+        PairRequestStore.StatusRejected, "a finished request stays answerable during the retention period");
     clock.Advance(TimeSpan.FromSeconds(2));
-    Require(store.Poll(retry.RequestId, NeverIssued, "server", "电脑") is null &&
-        store.Poll(first.RequestId, NeverIssued, "server", "电脑") is null && store.GetPending().Count == 0,
+    Require(store.Poll(retry.RequestId, retry.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
+        store.Poll(first.RequestId, first.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
+        store.GetPending().Count == 0,
         "requests are forgotten after the retention period");
 }
 
@@ -706,15 +757,55 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
                 "discover info schema");
         }
 
-        // Pairing request: create, inspect pending, approve, poll once, poll again (no replay).
-        var pairRequestBody = JsonBody(new { clientName = "测试手机", platform = "harmonyos", clientInstanceId = "inst-1" });
-        var created = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
-            new Uri(origin, "/v1/pair/requests")) { Content = pairRequestBody }, token);
-        Require(created.Status == HttpStatusCode.Created, "pair request created");
-        var requestId = Field(created.Body, "requestId")!;
-        var verificationCode = Field(created.Body, "verificationCode")!;
-        Require(Field(created.Body, "status") == "pending" && Field(created.Body, "expiresInSeconds") == "120" &&
-            verificationCode.Length == 6 && verificationCode.All(char.IsAsciiDigit), "pair request response shape");
+        async Task<(string RequestId, string PollToken, string ClientSas)> SubmitAndRevealSasAsync(
+            HttpClient targetClient, Uri targetOrigin, ProbeIdentity targetIdentity, string name, string instId)
+        {
+            var np = RandomNumberGenerator.GetBytes(32);
+            var commit = Sha256(np);
+            var npHex = Convert.ToHexString(np).ToLowerInvariant();
+            var createResp = await SendAsync(targetClient, new HttpRequestMessage(HttpMethod.Post,
+                new Uri(targetOrigin, "/v1/pair/requests"))
+            {
+                Content = JsonBody(new { clientName = name, platform = "harmonyos", clientInstanceId = instId, commit })
+            }, token);
+            Require(createResp.Status == HttpStatusCode.Created && Field(createResp.Body, "verificationCode") is null &&
+                Field(createResp.Body, "status") == PairRequestStore.StatusAwaitingReveal,
+                "pair request commit created without plaintext verificationCode");
+            var reqId = Field(createResp.Body, "requestId")!;
+            var nsHex = Field(createResp.Body, "ns")!;
+            var pToken = Field(createResp.Body, "pollToken")!;
+            var revealReq = new HttpRequestMessage(HttpMethod.Post, new Uri(targetOrigin, $"/v1/pair/requests/{reqId}/reveal"))
+            {
+                Content = JsonBody(new { np = npHex })
+            };
+            revealReq.Headers.Add("X-Pair-Token", pToken);
+            var revealResp = await SendAsync(targetClient, revealReq, token);
+            Require(revealResp.Status == HttpStatusCode.OK && Field(revealResp.Body, "status") == "pending" &&
+                Field(revealResp.Body, "verificationCode") is null, "pair request reveal transitions to pending");
+            var sas = PairRequestStore.ComputeSasCode(targetIdentity.CaDerBase64, targetIdentity.ServerPublicKeyPin,
+                instId, string.Empty, Convert.FromHexString(nsHex), np);
+            return (reqId, pToken, sas);
+        }
+
+        static HttpRequestMessage PollRequest(Uri targetOrigin, string reqId, string pToken)
+        {
+            var msg = new HttpRequestMessage(HttpMethod.Get, new Uri(targetOrigin, $"/v1/pair/requests/{reqId}"));
+            msg.Headers.Add("X-Pair-Token", pToken);
+            return msg;
+        }
+
+        static HttpRequestMessage AckRequest(Uri targetOrigin, string reqId, string pToken)
+        {
+            var msg = new HttpRequestMessage(HttpMethod.Post, new Uri(targetOrigin, $"/v1/pair/requests/{reqId}/ack"));
+            msg.Headers.Add("X-Pair-Token", pToken);
+            return msg;
+        }
+
+        // Pairing request: commit-reveal SAS, inspect pending, approve, idempotent poll before ack, scrub after ack.
+        var (requestId, pollToken, clientSas) = await SubmitAndRevealSasAsync(authClient, origin, identity, "测试手机", "inst-1");
+        var pendingEntry = pairRequests.GetPending().Single(p => p.RequestId == requestId);
+        Require(pendingEntry.VerificationCode == clientSas && clientSas.Length == 6 && clientSas.All(char.IsAsciiDigit),
+            "host and client independently derive identical 6-digit SAS code");
 
         // Oversized pair-request body is rejected.
         using (var tooLarge = await authClient.PostAsJsonAsync(new Uri(origin, "/v1/pair/requests"),
@@ -723,28 +814,41 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             Require(tooLarge.StatusCode == HttpStatusCode.RequestEntityTooLarge, "pair request body limit");
         }
 
-        var pending = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
+        var unauthPoll = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
             new Uri(origin, $"/v1/pair/requests/{requestId}")), token);
+        Require(unauthPoll.Status == HttpStatusCode.Forbidden, "poll without X-Pair-Token is forbidden");
+
+        var pending = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         Require(pending.Status == HttpStatusCode.OK && Field(pending.Body, "status") == "pending" &&
-            Field(pending.Body, "credential") is null, "pending poll has no credential");
+            Field(pending.Body, "credential") is null && Field(pending.Body, "verificationCode") is null,
+            "pending poll has no credential or verificationCode");
 
         Require(devices.GetDevices().Count == 0, "no device persisted before approval");
         Require(pairingSessionApprove(pairRequests, requestId), "approve succeeds");
         Require(!pairingSessionApprove(pairRequests, requestId), "second approve is rejected");
 
-        var approved = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-            new Uri(origin, $"/v1/pair/requests/{requestId}")), token);
+        var approved = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         var approvedDeviceId = Field(approved.Body, "deviceId");
         var approvedCredential = Field(approved.Body, "credential");
         Require(Field(approved.Body, "status") == "approved" && approvedDeviceId is { Length: 22 } &&
-            approvedCredential is { Length: 43 }, "first approved poll returns credential once");
+            approvedCredential is { Length: 43 }, "approved poll returns credential");
         Require(Field(approved.Body, "serverId") == identity.ServerId && Field(approved.Body, "serverName") == "测试电脑",
             "approved poll carries server identity");
 
-        var redeemed = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-            new Uri(origin, $"/v1/pair/requests/{requestId}")), token);
+        // 3A-C9: retrying poll with the valid pollToken within ClaimWindow recovers lost response idempotently.
+        var retryApproved = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
+        Require(Field(retryApproved.Body, "status") == "approved" &&
+            Field(retryApproved.Body, "deviceId") == approvedDeviceId &&
+            Field(retryApproved.Body, "credential") == approvedCredential,
+            "3A-C9 retry poll within claim window returns same credential");
+
+        var ackResp = await SendAsync(authClient, AckRequest(origin, requestId, pollToken), token);
+        Require(ackResp.Status == HttpStatusCode.OK && Field(ackResp.Body, "status") == "redeemed",
+            "ack scrubs plaintext credential");
+
+        var redeemed = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         Require(Field(redeemed.Body, "status") == "redeemed" && Field(redeemed.Body, "credential") is null &&
-            Field(redeemed.Body, "deviceId") == approvedDeviceId, "second poll does not replay credential");
+            Field(redeemed.Body, "deviceId") == approvedDeviceId, "poll after ack does not replay credential");
 
         Require(devices.GetDevices().Count == 1, "approved device persisted");
 
@@ -757,28 +861,19 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         Require(badCredential.Status == HttpStatusCode.Unauthorized, "wrong credential rejected");
 
         // Reject flow.
-        var rejectRequest = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
-            new Uri(origin, "/v1/pair/requests"))
-        { Content = JsonBody(new { clientName = "被拒手机", platform = "harmonyos", clientInstanceId = "inst-2" }) }, token);
-        var rejectId = Field(rejectRequest.Body, "requestId")!;
+        var (rejectId, rejectPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "被拒手机", "inst-2");
         Require(pairRequests.Reject(rejectId), "reject succeeds");
-        var rejected = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-            new Uri(origin, $"/v1/pair/requests/{rejectId}")), token);
+        var rejected = await SendAsync(authClient, PollRequest(origin, rejectId, rejectPollToken), token);
         Require(Field(rejected.Body, "status") == "rejected" && Field(rejected.Body, "credential") is null,
             "rejected request reports rejected without credential");
 
         // Expired flow.
-        var expireRequest = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
-            new Uri(origin, "/v1/pair/requests"))
-        { Content = JsonBody(new { clientName = "超时手机", platform = "harmonyos", clientInstanceId = "inst-3" }) }, token);
-        var expireId = Field(expireRequest.Body, "requestId")!;
+        var (expireId, expirePollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "超时手机", "inst-3");
         clock.Advance(PairRequestStore.Lifetime + TimeSpan.FromSeconds(1));
-        var expired = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-            new Uri(origin, $"/v1/pair/requests/{expireId}")), token);
+        var expired = await SendAsync(authClient, PollRequest(origin, expireId, expirePollToken), token);
         Require(Field(expired.Body, "status") == "expired", "expired request reports expired");
 
-        var missing = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-            new Uri(origin, "/v1/pair/requests/AAAAAAAAAAAAAAAAAAAAAA")), token);
+        var missing = await SendAsync(authClient, PollRequest(origin, "AAAAAAAAAAAAAAAAAAAAAA", "any"), token);
         Require(missing.Status == HttpStatusCode.NotFound, "unknown pair request is not found");
 
         // ---- Second device via QR invitation path, multi-device + default switching ----
@@ -908,13 +1003,10 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         Require(devices.GetDevices().Count == 1, "revoked device removed from store");
 
         // ---- Second device added, then it revokes itself via HTTP ----
-        var victimRequest = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
-            new Uri(origin, "/v1/pair/requests"))
-        { Content = JsonBody(new { clientName = "待撤销手机", platform = "harmonyos", clientInstanceId = "inst-4" }) }, token);
-        var victimId = Field(victimRequest.Body, "requestId")!;
+        var (victimId, victimPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "待撤销手机", "inst-4");
         pairRequests.Approve(victimId);
-        var victimApproved = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-            new Uri(origin, $"/v1/pair/requests/{victimId}")), token);
+        var victimApproved = await SendAsync(authClient, PollRequest(origin, victimId, victimPollToken), token);
+        await SendAsync(authClient, AckRequest(origin, victimId, victimPollToken), token);
         var victimDeviceId = Field(victimApproved.Body, "deviceId")!;
         Require(devices.GetDevices().Count == 2, "victim device added before HTTP revoke");
 
@@ -976,37 +1068,19 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             Require(File.ReadAllBytes(Path.Combine(root, "inbox", "persistent.txt")).AsSpan().SequenceEqual(uploadBytes),
                 "persisted upload content matches");
 
-            var dedupReq1 = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
-                new Uri(restartedOrigin, "/v1/pair/requests"))
-            {
-                Content = JsonBody(new
-                {
-                    clientName = "nova 14 Ultra #A8F2", platform = "harmonyos",
-                    clientInstanceId = "hm-dedup-instance-0001"
-                })
-            }, token);
-            var dedupId1 = Field(dedupReq1.Body, "requestId")!;
+            var (dedupId1, dedupToken1, _) = await SubmitAndRevealSasAsync(authClient, restartedOrigin, identity,
+                "nova 14 Ultra #A8F2", "hm-dedup-instance-0001");
             Require(restartedPairs.Approve(dedupId1), "first dedup pair request approved");
-            var dedupPoll1 = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-                new Uri(restartedOrigin, $"/v1/pair/requests/{dedupId1}")), token);
+            var dedupPoll1 = await SendAsync(authClient, PollRequest(restartedOrigin, dedupId1, dedupToken1), token);
             var dedupCred1 = Field(dedupPoll1.Body, "credential")!;
             Require(restartedDevices.GetDevices().Count == 2, "distinct clientInstanceId adds second device");
             Require(restartedDevices.GetPairedIdentifiers().Contains("hm-dedup-instance-0001"),
                 "paired identifiers include clientInstanceId");
 
-            var dedupReq2 = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post,
-                new Uri(restartedOrigin, "/v1/pair/requests"))
-            {
-                Content = JsonBody(new
-                {
-                    clientName = "nova 14 Ultra #A8F2", platform = "harmonyos",
-                    clientInstanceId = "hm-dedup-instance-0001"
-                })
-            }, token);
-            var dedupId2 = Field(dedupReq2.Body, "requestId")!;
+            var (dedupId2, dedupToken2, _) = await SubmitAndRevealSasAsync(authClient, restartedOrigin, identity,
+                "nova 14 Ultra #A8F2", "hm-dedup-instance-0001");
             Require(restartedPairs.Approve(dedupId2), "second dedup pair request approved");
-            var dedupPoll2 = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Get,
-                new Uri(restartedOrigin, $"/v1/pair/requests/{dedupId2}")), token);
+            var dedupPoll2 = await SendAsync(authClient, PollRequest(restartedOrigin, dedupId2, dedupToken2), token);
             var dedupCred2 = Field(dedupPoll2.Body, "credential")!;
             Require(restartedDevices.GetDevices().Count == 2,
                 "re-pairing same clientInstanceId replaces previous record in place");
@@ -1070,14 +1144,27 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
 
         async Task<(string DeviceId, string Credential)> PairAsync(string name, string instanceId)
         {
+            var np = RandomNumberGenerator.GetBytes(32);
+            var commit = Sha256(np);
+            var npHex = Convert.ToHexString(np).ToLowerInvariant();
             var created = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post,
                 new Uri(origin, "/v1/pair/requests"))
-            { Content = JsonBody(new { clientName = name, platform = "harmonyos", clientInstanceId = instanceId }) }, token);
+            { Content = JsonBody(new { clientName = name, platform = "harmonyos", clientInstanceId = instanceId, commit }) }, token);
             Require(created.Status == HttpStatusCode.Created, $"pair request for {name}");
             var requestId = Field(created.Body, "requestId")!;
+            var pToken = Field(created.Body, "pollToken")!;
+            var revealMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{requestId}/reveal"))
+            { Content = JsonBody(new { np = npHex }) };
+            revealMsg.Headers.Add("X-Pair-Token", pToken);
+            var revealed = await SendAsync(client, revealMsg, token);
+            Require(revealed.Status == HttpStatusCode.OK, $"reveal {name}");
             Require(pairRequests.Approve(requestId), $"approve {name}");
-            var polled = await SendAsync(client, new HttpRequestMessage(HttpMethod.Get,
-                new Uri(origin, $"/v1/pair/requests/{requestId}")), token);
+            var pollMsg = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/requests/{requestId}"));
+            pollMsg.Headers.Add("X-Pair-Token", pToken);
+            var polled = await SendAsync(client, pollMsg, token);
+            var ackMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{requestId}/ack"));
+            ackMsg.Headers.Add("X-Pair-Token", pToken);
+            await SendAsync(client, ackMsg, token);
             return (Field(polled.Body, "deviceId")!, Field(polled.Body, "credential")!);
         }
 

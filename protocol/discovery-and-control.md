@@ -2,6 +2,8 @@
 
 本文件定义 3A 阶段新增的局域网自动发现、免扫码请求配对、多设备持久凭据、显式撤销与 `/v1/control` 持久控制通道。所有 HTTPS 与 WSS 端点仍使用持久根 CA 签发的服务端证书，客户端按 CA 链、IP SAN 与公钥 PIN 校验。发现帧与配对请求绝不携带凭证或私钥。
 
+免扫码配对使用 **Commit-Reveal SAS（短认证字符串）**：手机先提交对随机数 `Np` 的承诺 `commit`，宿主返回自己的随机数 `Ns`，手机再揭示 `Np`。两端用同一公式 `ComputeSasCode(...)` 各自算出同一个 6 位核验码，由用户在两块屏幕上人工比对并确认后，才在手机上保存 CA/PIN 与凭证。`GET /v1/discover/info` 只是 TLS 之上的**未认证引导预览**，本身不建立信任；真正的信任绑定来自 SAS 推导与双端人工确认，任何 CA/PIN 或凭证都必须在此确认之后才落盘。
+
 ## 持久身份
 
 Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持久保存：
@@ -49,36 +51,83 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 }
 ```
 
-`caDer` 为 Base64 编码的 CA DER，`spkiSha256` 为 Base64 编码的服务端 SPKI SHA-256。手机可据此预览电脑名称与临时信任材料，再发起免扫码请求配对。
+`caDer` 为 Base64 编码的 CA DER，`spkiSha256` 为 Base64 编码的服务端 SPKI SHA-256。此接口是 TLS 之上的未认证引导预览：手机可据此预填电脑名称与候选信任材料，但不得把它当作已建立的信任。CA/PIN 与凭证只有在后续 Commit-Reveal SAS 推导出两端一致的核验码并经人工确认后才会被保存。
 
-## POST /v1/pair/requests
+## 免扫码请求配对（Commit-Reveal SAS）
+
+完整流程分四步：`commit` → `reveal` → `poll` → `ack`。任何一步失败都可让用户改走二维码邀请。
+
+### POST /v1/pair/requests（提交承诺）
 
 请求体（≤ 1024 字节）：
 
 ```json
-{ "clientName": "我的手机", "platform": "harmonyos", "clientInstanceId": "..." }
+{
+  "clientName": "我的手机",
+  "platform": "harmonyos",
+  "clientInstanceId": "...",
+  "commit": "<64 位十六进制，即 SHA-256(Np)>",
+  "clientPublicKey": "<可选，Base64 客户端公钥，≤ 512 ASCII 字符>"
+}
 ```
 
-- 最大挂起请求数 8，同一来源地址最多 2 个，超出返回 `429 { "code": "too_many_requests" }`。
-- 同一来源地址、同一 `clientInstanceId` 再次请求时，它之前的挂起请求作废，之后轮询为 `expired`。
+- `clientInstanceId` 去除首尾空白后必须非空、≤ 128 字符且不含 `\0`，否则 `400 { "code": "invalid_instance_id" }`。
+- `commit` 必须是 64 位十六进制（32 字节），否则 `400 { "code": "invalid_commit" }`。
+- 最大挂起请求数 8，同一来源地址最多 2 个；`awaiting_reveal` 与 `pending` 都计入配额，超出返回 `429 { "code": "too_many_requests" }`。
+- 同一来源地址、同一 `clientInstanceId` 再次请求时，它之前的挂起请求（`awaiting_reveal` 或 `pending`）作废，之后轮询为 `expired`。
 - 成功返回 201：
 
 ```json
-{ "requestId": "...", "status": "pending", "verificationCode": "123456", "expiresInSeconds": 120 }
+{
+  "requestId": "...",
+  "status": "awaiting_reveal",
+  "ns": "<64 位十六进制，宿主随机数 Ns>",
+  "pollToken": "<后续 reveal/poll/ack 必须携带>",
+  "expiresInSeconds": 120
+}
 ```
 
-- `verificationCode` 为 6 位纯数字（`000000`–`999999`），有效期 120 秒。
-- 非法 JSON 返回 `400`，超限返回 `413`。
+此时尚未通知电脑端弹出提示；请求在 `reveal` 成功后才进入 `pending`。
 
-## GET /v1/pair/requests/{requestId}
+### POST /v1/pair/requests/{requestId}/reveal（揭示承诺）
 
-返回 200：
+请求头 `X-Pair-Token: <pollToken>`。请求体（≤ 1024 字节）：
+
+```json
+{ "np": "<64 位十六进制，手机随机数 Np>" }
+```
+
+- 宿主校验 `SHA-256(Np) == commit`。
+- 成功：宿主计算核验码，请求转入 `pending`，通知电脑端，返回 200 `{ "requestId": "...", "status": "pending" }`。
+- `requestId` 不存在：`404 { "code": "request_not_found" }`；`X-Pair-Token` 不符：`403 { "code": "forbidden" }`；请求不处于 `awaiting_reveal`：`409 { "code": "invalid_state" }`；`np` 与承诺不符：`400 { "code": "commit_mismatch" }`（该请求随即作废为 `rejected`）。
+
+### SAS 核验码推导 `ComputeSasCode`
+
+两端独立计算同一 6 位码：
+
+```text
+caHash = SHA-256(caDer 字节)
+digest = SHA-256(
+  "hcl-sas-v1" || caHash || spkiSha256 字节 ||
+  UTF8(clientInstanceId) || 0x00 ||
+  UTF8(clientPublicKey)  || 0x00 ||
+  Ns 字节 || Np 字节
+)
+code = (大端 uint32(digest) % 1_000_000) 补零到 6 位
+```
+
+其中 `spkiSha256` 为 `GET /v1/discover/info` 的 `spkiSha256` 解 Base64 后的 32 字节；`Ns`、`Np` 为各自十六进制解的 32 字节。CA、公钥 PIN、客户端身份与双方随机数全部被绑定，中间人无法让两端显示相同核验码。
+
+**必须由用户在手机端人工确认**：手机显示本地算出的核验码，用户与电脑端提示中的 6 位码逐一比对一致后才继续；不一致则放弃配对。电脑端在 UI 中显示同一核验码。
+
+### GET /v1/pair/requests/{requestId}（轮询结果）
+
+请求头 `X-Pair-Token: <pollToken>`。返回 200：
 
 ```json
 {
   "requestId": "...",
   "status": "pending",
-  "verificationCode": "123456",
   "deviceId": null,
   "credential": null,
   "serverId": "...",
@@ -90,13 +139,20 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
 
 | status | 含义 | deviceId / credential |
 | --- | --- | --- |
-| `pending` | 未审批且未超时 | 无 |
-| `rejected` | 电脑端拒绝 | 无 |
-| `expired` | 超过 120 秒未审批 | 无 |
-| `approved` | 电脑端允许，首次轮询 | 一次性明文 `deviceId` + `credential` |
-| `redeemed` | 已兑付，后续轮询 | 无（不重放明文凭证） |
+| `awaiting_reveal` | 已提交承诺，等待 reveal | 无 |
+| `pending` | 已揭示、未审批且未超时 | 无 |
+| `rejected` | 电脑端拒绝或承诺不符 | 无 |
+| `expired` | 超过 120 秒未审批，或被同机新请求取代 | 无 |
+| `approved` | 电脑端允许，凭证在领取窗口内 | 一次性 `deviceId` + `credential` |
+| `redeemed` | 已确认或窗口过期，明文凭证已擦除 | 无 |
 
-电脑端调用 `ApprovePairRequestAsync(requestId)` 允许后，宿主生成持久设备凭证写入设备表。**首次**轮询返回 `approved` 及一次性明文 `deviceId` + `credential`，随后立即擦除内存中的明文凭证；再次轮询返回 `redeemed` 且不含 `credential`，防止重放窃取。请求在过期时间之后再保留 10 分钟，随后删除。未知或已删除的 `requestId` 返回 404。
+电脑端调用 `ApprovePairRequestAsync(requestId)` 允许后，宿主生成持久设备凭证写入设备表。**首次**轮询返回 `approved` 及 `deviceId` + `credential`；在 30 秒领取窗口内同一 `pollToken` 可重复读取该凭证（幂等，便于网络重试），窗口到期仍未收到 `ack` 则自动擦除并转 `redeemed`。手机确认保存成功后必须调用 `ack` 立即擦除，后续轮询返回 `redeemed` 且不含 `credential`，防止重放窃取。请求在过期时间之后再保留 10 分钟，随后删除。
+
+- `requestId` 不存在：`404 { "code": "request_not_found" }`；`X-Pair-Token` 不符：`403 { "code": "forbidden" }`。
+
+### POST /v1/pair/requests/{requestId}/ack（确认领取）
+
+请求头 `X-Pair-Token: <pollToken>`。手机在本地持久化凭证后调用，宿主立即擦除明文并转 `redeemed`。返回 200 `{ "requestId": "...", "status": "redeemed" }`；`requestId` 不存在或 token 不符返回 `404 { "code": "request_not_found" }`。
 
 ## GET /v1/devices/self
 
