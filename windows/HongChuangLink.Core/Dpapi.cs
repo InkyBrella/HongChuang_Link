@@ -17,7 +17,8 @@ public static class Dpapi
         if (!OperatingSystem.IsWindows())
         {
             // Portable fallback so tooling on non-Windows hosts can still round-trip state files.
-            return data;
+            // Return a copy: callers zero the result on their own schedule, and that must not wipe the input.
+            return (byte[])data.Clone();
         }
 
         return TransformWindows(data, protect);

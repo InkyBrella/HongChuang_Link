@@ -113,6 +113,9 @@ Console.WriteLine("PASS: Resumable upload authentication, validation, chunks, id
 await RunPairingTestsAsync(token);
 Console.WriteLine("PASS: Session pairing, invitation expiry and replay rejection, authenticated upload, reverse offers, chunk downloads, and inbox contents.");
 
+RunStateProtectionTests();
+Console.WriteLine("PASS: State protection round trip leaves caller buffers intact.");
+
 await RunPersistentTestsAsync(token);
 Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
 
@@ -475,6 +478,23 @@ static async Task RunPairingTestsAsync(CancellationToken token)
     {
         Directory.Delete(root, recursive: true);
     }
+}
+
+static void RunStateProtectionTests()
+{
+    // Callers wipe the protected and unprotected buffers independently, so neither call may alias its input.
+    var secret = RandomNumberGenerator.GetBytes(48);
+    var expected = (byte[])secret.Clone();
+    var protectedBytes = Dpapi.Protect(secret);
+    var stored = (byte[])protectedBytes.Clone();
+    CryptographicOperations.ZeroMemory(protectedBytes);
+    Require(secret.AsSpan().SequenceEqual(expected), "wiping protected output leaves the input intact");
+
+    var opened = Dpapi.Unprotect(stored);
+    Require(opened.AsSpan().SequenceEqual(expected), "protected state round trips");
+    var storedBefore = (byte[])stored.Clone();
+    CryptographicOperations.ZeroMemory(opened);
+    Require(stored.AsSpan().SequenceEqual(storedBefore), "wiping unprotected output leaves the stored bytes intact");
 }
 
 static async Task RunPersistentTestsAsync(CancellationToken token)
