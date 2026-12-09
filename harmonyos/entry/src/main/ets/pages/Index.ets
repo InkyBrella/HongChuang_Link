@@ -13,11 +13,12 @@ import { DiagnosticsView } from '../diagnostics/DiagnosticsView';
 import { loadPairingSummary, SavedPairingSummary } from '../pairing/PairingAsset';
 import {
   ConnectionNoticeKind,
+  resumeControlOnForeground,
   stopDiscoveryResponder,
   subscribeConnectionNotices,
   subscribeControlEvents,
-  syncAutoConnect,
   syncDiscoveryResponder,
+  suspendControlForBackground,
   unsubscribeConnectionNotices,
   unsubscribeControlEvents
 } from '../services/DiscoveryUiBridge';
@@ -65,6 +66,7 @@ struct Index {
 
   onPageHide(): void {
     stopDiscoveryResponder();
+    suspendControlForBackground();
   }
 
   aboutToDisappear(): void {
@@ -134,7 +136,7 @@ struct Index {
     if (context === undefined) {
       return;
     }
-    syncAutoConnect(context).catch(() => {
+    resumeControlOnForeground(context).catch(() => {
     });
     syncDiscoveryResponder(context).catch(() => {
     });

@@ -27,7 +27,7 @@ import {
   pollPairRequestOnce,
   submitPairRequest
 } from '../discovery/PairRequestClient';
-import { ConnectOutcome, controlChannelManager } from '../discovery/ControlChannelManager';
+import { ConnectOutcome, ControlOfferNotice, controlChannelManager } from '../discovery/ControlChannelManager';
 import { loadPairingSummary, loadStoredPairingByDevice, removeStoredPairingByDevice } from '../pairing/PairingAsset';
 import { pairedTransferRequest } from '../pairing/PairingConnection';
 
@@ -691,6 +691,14 @@ export async function syncAutoConnect(context: common.Context): Promise<void> {
   await controlChannelManager().applyAutoConnectPolicy(context);
 }
 
+export function suspendControlForBackground(): void {
+  controlChannelManager().suspendForBackground();
+}
+
+export async function resumeControlOnForeground(context: common.Context): Promise<void> {
+  await controlChannelManager().resumeOnForeground(context);
+}
+
 export function subscribeControlEvents(onStateChanged: () => void): void {
   ensureWakeHandlerBound();
   if (controlEventListeners.indexOf(onStateChanged) < 0) {
@@ -702,6 +710,15 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
   controlEventsBound = true;
   const manager = controlChannelManager();
   manager.onOnlineChanged((_deviceId: string, _online: boolean) => {
+    notifyControlEvents();
+  });
+  manager.onOfferChanged((notice: ControlOfferNotice) => {
+    if (notice.active && notice.fileName.length > 0) {
+      dispatchConnectionNotice('online_manual', '电脑端已分享文件「' + notice.fileName + '」，请前往「传输」接收');
+    }
+    notifyControlEvents();
+  });
+  manager.onPreferencesPushed((_autoScan: boolean, _mode: AutoConnectMode) => {
     notifyControlEvents();
   });
   manager.onRevoked((_deviceId: string) => {
