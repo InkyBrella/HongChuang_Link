@@ -4,7 +4,8 @@ import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { canSavePairing, loadPairingSummary, SavedPairingSummary, savePairing, setPairingFilesDir } from '../pairing/PairingAsset';
 import { isWindowsEndpoint, PairingInvitation, PairingPreview, parsePairingCode,
   parsePairedDeviceResponse } from '../pairing/PairingCode';
-import { applyHttpsTrust, lanRequestOptions, redeemPairingWithKey, windowsConnectionMessage } from '../pairing/PairingConnection';
+import { applyHttpsTrust, lanRequestOptions, PairedResponse, parseQrRedemptionPending, pollQrRedemption,
+  QrRedemptionPollPayload, redeemPairingWithKey, windowsConnectionMessage } from '../pairing/PairingConnection';
 import { testM0ControlWebSocket } from '../pairing/M0WebSocketProbe';
 import {
   loadOrCreateClientInstanceId,
@@ -18,6 +19,11 @@ import { DownloadPanel } from '../download/DownloadPanel';
 
 interface HealthResponse {
   status: string;
+}
+
+interface QrApprovedDevicePayload {
+  deviceId: string;
+  credential: string;
 }
 
 @Component
@@ -109,6 +115,14 @@ export struct DiagnosticsView {
     this.status = '';
   }
 
+  private delayMs(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      setTimeout(() => {
+        resolve();
+      }, ms);
+    });
+  }
+
   private async confirmPairing(): Promise<void> {
     const invitation = this.preview;
     if (invitation === undefined || this.isPairing || this.isChecking || this.isUploading || this.isDownloading) {
@@ -144,8 +158,63 @@ export struct DiagnosticsView {
         this.scanStatus = 'Windows 暂时无法保存配对，请重试。';
         return;
       }
-      const device = response.responseCode === http.ResponseCode.CREATED && typeof response.result === 'string'
+      let device = response.responseCode === http.ResponseCode.CREATED && typeof response.result === 'string'
         ? parsePairedDeviceResponse(response.result) : undefined;
+      if (response.responseCode === 202 && typeof response.result === 'string') {
+        const pending = parseQrRedemptionPending(response.result);
+        if (pending === undefined) {
+          this.scanStatus = 'Windows 返回了意外的配对响应，请重新扫码。';
+          return;
+        }
+        this.scanStatus = '已扫码提交，请在 Windows 二维码窗口点击「允许此设备配对」…';
+        const maxIterations = Math.min(75, Math.max(15, pending.expiresInSeconds + 5));
+        let approved = false;
+        for (let i = 0; i < maxIterations && !approved; i++) {
+          await this.delayMs(1000);
+          let polled: PairedResponse | undefined = undefined;
+          try {
+            polled = await pollQrRedemption(invitation, pending.redemptionId, pending.pollToken);
+          } catch (_) {
+            continue;
+          }
+          if (polled.responseCode === http.ResponseCode.OK && typeof polled.result === 'string') {
+            let statusObj: QrRedemptionPollPayload | null = null;
+            try {
+              statusObj = JSON.parse(polled.result) as QrRedemptionPollPayload | null;
+            } catch (_) {
+              statusObj = null;
+            }
+            if (statusObj !== null) {
+              if (statusObj.status === 'approved') {
+                device = parsePairedDeviceResponse(polled.result);
+                if (device === undefined) {
+                  const fallback: QrApprovedDevicePayload = {
+                    deviceId: typeof statusObj.deviceId === 'string' && statusObj.deviceId.length > 0 ?
+                      statusObj.deviceId : pending.deviceId,
+                    credential: typeof statusObj.credential === 'string' ? statusObj.credential : ''
+                  };
+                  device = parsePairedDeviceResponse(JSON.stringify(fallback));
+                }
+                if (device === undefined) {
+                  this.scanStatus = 'Windows 返回了意外的配对响应，请重新扫码。';
+                  return;
+                }
+                approved = true;
+              } else if (statusObj.status === 'rejected') {
+                this.scanStatus = 'Windows 已拒绝本次扫码配对。';
+                return;
+              } else if (statusObj.status === 'expired') {
+                this.scanStatus = 'Windows 确认超时，请重新生成配对码。';
+                return;
+              }
+            }
+          }
+        }
+        if (!approved) {
+          this.scanStatus = '等待 Windows 确认超时，请重新生成配对码。';
+          return;
+        }
+      }
       if (device === undefined) {
         this.scanStatus = 'Windows 返回了意外的配对响应，请重新扫码。';
         return;

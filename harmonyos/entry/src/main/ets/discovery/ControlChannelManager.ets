@@ -123,6 +123,7 @@ export class ControlChannelManager {
   private activeTransferCount: number = 0;
   private backgroundSuspended: boolean = false;
   private context: common.Context | undefined = undefined;
+  private readonly lastWakeMs: Map<string, number> = new Map<string, number>();
 
   static shared(): ControlChannelManager {
     if (ControlChannelManager.instance === undefined) {
@@ -816,7 +817,7 @@ export class ControlChannelManager {
   }
 
   async connectByServerWake(serverId: string, remoteAddress: string, httpsPort: number): Promise<void> {
-    if (this.context === undefined) {
+    if (this.context === undefined || this.backgroundSuspended) {
       return;
     }
     const records: PairedComputerRecord[] = await loadPairedComputerRecords(this.context);
@@ -829,12 +830,18 @@ export class ControlChannelManager {
         break;
       }
     }
-    if (matched === undefined) {
+    if (matched === undefined || matched.needsRepairing === true ||
+      this.manuallyDisconnected.has(matched.deviceId)) {
       return;
     }
-    this.manuallyDisconnected.delete(matched.deviceId);
+    const now = Date.now();
+    const lastWake = this.lastWakeMs.get(matched.deviceId);
+    if (lastWake !== undefined && now - lastWake < 5000) {
+      return;
+    }
+    this.lastWakeMs.set(matched.deviceId, now);
     if (!this.isComputerOnline(matched.deviceId) && !this.connecting.has(matched.deviceId)) {
-      await this.connectComputerDetailed(this.context, matched.deviceId, false);
+      await this.connectComputerDetailed(this.context, matched.deviceId, true);
     }
   }
 

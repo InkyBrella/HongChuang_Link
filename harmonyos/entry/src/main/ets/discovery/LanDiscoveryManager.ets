@@ -1,6 +1,6 @@
+import { deviceInfo } from '@kit.BasicServicesKit';
 import { connection, socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
-import { fetchDiscoverInfo, localPhoneDisplayName } from './PairRequestClient';
 
 export const discoveryPort = 45876;
 
@@ -64,27 +64,35 @@ interface CachedBeaconEntry {
   seenMs: number;
 }
 
-interface ByeFrame {
-  type: string;
-  version: number;
-  instanceId: string;
-}
-
 let activeInstanceId: string = '';
 
-function fallbackTempInstanceId(): string {
-  return 'hm-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1000000).toString(36);
+function randomHex32(): string {
+  const partOne = Math.floor(Math.random() * 0xFFFFFFFF).toString(16).padStart(8, '0');
+  const partTwo = Math.floor(Math.random() * 0xFFFFFFFF).toString(16).padStart(8, '0');
+  return partOne + partTwo;
 }
 
-function ensureActiveInstanceId(clientInstanceId: string): string {
-  if (clientInstanceId.length > 0) {
-    activeInstanceId = clientInstanceId;
-  }
-  if (activeInstanceId.length === 0) {
-    activeInstanceId = fallbackTempInstanceId();
-  }
+const ephemeralDiscoveryId: string = 'hm-' + randomHex32();
+
+function ensureActiveInstanceId(_clientInstanceId: string): string {
+  activeInstanceId = ephemeralDiscoveryId;
   return activeInstanceId;
 }
+
+function genericPhoneDisplayName(): string {
+  const market = typeof deviceInfo.marketName === 'string' ? deviceInfo.marketName.trim() : '';
+  if (market.length > 0) {
+    return market;
+  }
+  const product = typeof deviceInfo.productModel === 'string' ? deviceInfo.productModel.trim() : '';
+  if (product.length > 0) {
+    return product;
+  }
+  return 'HarmonyOS 手机';
+}
+
+const maxCachedBeacons: number = 32;
+const maxBeaconsPerIp: number = 2;
 
 let udp: socket.UDPSocket | undefined = undefined;
 let socketBound: boolean = false;
@@ -142,8 +150,8 @@ function buildPhoneBeacon(): DiscoveryFrame {
   const beacon: DiscoveryFrame = {
     type: 'hcl_beacon',
     version: 1,
-    instanceId: activeInstanceId,
-    deviceName: localPhoneDisplayName(activeInstanceId),
+    instanceId: ephemeralDiscoveryId,
+    deviceName: genericPhoneDisplayName(),
     platform: 'harmonyos',
     httpsPort: 0
   };
@@ -154,8 +162,8 @@ function buildPhoneProbe(): DiscoveryFrame {
   const probe: DiscoveryFrame = {
     type: 'hcl_probe',
     version: 1,
-    instanceId: activeInstanceId,
-    deviceName: localPhoneDisplayName(activeInstanceId),
+    instanceId: ephemeralDiscoveryId,
+    deviceName: genericPhoneDisplayName(),
     platform: 'harmonyos',
     httpsPort: 0
   };
@@ -262,6 +270,51 @@ async function ensureSocket(): Promise<void> {
   socketBound = true;
 }
 
+function insertCachedBeacon(frame: DiscoveryFrame, address: string): void {
+  if (!cachedBeacons.has(frame.instanceId)) {
+    const sameIpKeys: string[] = [];
+    let sameIpCount = 0;
+    cachedBeacons.forEach((entry: CachedBeaconEntry, key: string) => {
+      if (entry.address === address) {
+        sameIpCount++;
+        sameIpKeys.push(key);
+      }
+    });
+    if (sameIpCount >= maxBeaconsPerIp) {
+      let oldestKey = '';
+      let oldestMs = Number.MAX_SAFE_INTEGER;
+      for (let index = 0; index < sameIpKeys.length; index++) {
+        const entry = cachedBeacons.get(sameIpKeys[index]);
+        if (entry !== undefined && entry.seenMs < oldestMs) {
+          oldestMs = entry.seenMs;
+          oldestKey = sameIpKeys[index];
+        }
+      }
+      if (oldestKey.length > 0) {
+        cachedBeacons.delete(oldestKey);
+      }
+    }
+    if (cachedBeacons.size >= maxCachedBeacons) {
+      let staleKey = '';
+      let staleMs = Number.MAX_SAFE_INTEGER;
+      cachedBeacons.forEach((entry: CachedBeaconEntry, key: string) => {
+        if (entry.seenMs < staleMs) {
+          staleMs = entry.seenMs;
+          staleKey = key;
+        }
+      });
+      if (staleKey.length > 0) {
+        cachedBeacons.delete(staleKey);
+      }
+    }
+  }
+  cachedBeacons.set(frame.instanceId, {
+    beacon: frame,
+    address: address,
+    seenMs: Date.now()
+  });
+}
+
 function handleMessage(info: socket.SocketMessageInfo): void {
   const text = new util.TextDecoder('utf-8').decodeToString(new Uint8Array(info.message));
   const frame = parseFrame(text);
@@ -273,11 +326,7 @@ function handleMessage(info: socket.SocketMessageInfo): void {
   }
   if (frame.type === 'hcl_beacon') {
     if (frame.platform === 'windows' && frame.httpsPort >= 1 && frame.httpsPort <= 65535) {
-      cachedBeacons.set(frame.instanceId, {
-        beacon: frame,
-        address: info.remoteInfo.address,
-        seenMs: Date.now()
-      });
+      insertCachedBeacon(frame, info.remoteInfo.address);
       notifyEndpointHint(frame.instanceId, info.remoteInfo.address, frame.httpsPort);
     }
     return;
@@ -335,54 +384,6 @@ async function sendPhoneBeacon(address: string, port: number): Promise<void> {
   }
 }
 
-async function broadcastPhoneBeacon(): Promise<void> {
-  const instance = udp;
-  if (instance === undefined) {
-    return;
-  }
-  const payload = JSON.stringify(buildPhoneBeacon());
-  for (let index = 0; index < broadcastTargets.length; index++) {
-    try {
-      await instance.send({
-        data: payload,
-        address: { address: broadcastTargets[index], port: discoveryPort, family: 1 }
-      });
-    } catch (_) {
-    }
-  }
-}
-
-async function broadcastPhoneBye(): Promise<void> {
-  const instance = udp;
-  if (instance === undefined || activeInstanceId.length === 0) {
-    return;
-  }
-  const bye: ByeFrame = { type: 'hcl_bye', version: 1, instanceId: activeInstanceId };
-  const payload = JSON.stringify(bye);
-  const targets: string[] = broadcastTargets.length > 0 ? broadcastTargets : ['255.255.255.255'];
-  for (let round = 0; round < 2; round++) {
-    for (let index = 0; index < targets.length; index++) {
-      try {
-        await instance.send({
-          data: payload,
-          address: { address: targets[index], port: discoveryPort, family: 1 }
-        });
-      } catch (_) {
-      }
-    }
-  }
-}
-
-function startBroadcastTimer(): void {
-  if (broadcastTimer >= 0) {
-    return;
-  }
-  broadcastTimer = setInterval(() => {
-    broadcastPhoneBeacon().catch(() => {
-    });
-  }, 4000);
-}
-
 function stopBroadcastTimer(): void {
   if (broadcastTimer >= 0) {
     clearInterval(broadcastTimer);
@@ -396,57 +397,33 @@ export async function syncPhoneDiscoveryResponder(autoScanEnabled: boolean,
   if (!autoScanEnabled) {
     responderEnabled = false;
     stopBroadcastTimer();
-    broadcastPhoneBye().catch(() => {
-    });
     return;
   }
   responderEnabled = true;
   await ensureSocket();
   broadcastTargets = await resolveBroadcastTargets(knownIps);
-  startBroadcastTimer();
-  await broadcastPhoneBeacon();
 }
 
 export function stopPhoneDiscoveryResponder(): void {
   responderEnabled = false;
   stopBroadcastTimer();
-  broadcastPhoneBye().catch(() => {
-  });
 }
 
-async function enrichEntry(entry: CachedBeaconEntry, pairedSet: Set<string>): Promise<DiscoveredComputerInfo> {
+function toDiscoveredInfo(entry: CachedBeaconEntry, pairedSet: Set<string>): DiscoveredComputerInfo {
   const beacon = entry.beacon;
-  const fallbackPaired = pairedSet.has(beacon.instanceId);
-  try {
-    const detail = await fetchDiscoverInfo(entry.address, beacon.httpsPort);
-    const resolved: DiscoveredComputerInfo = {
-      address: entry.address,
-      deviceName: beacon.deviceName,
-      platform: beacon.platform,
-      httpsPort: beacon.httpsPort,
-      instanceId: beacon.instanceId,
-      serverId: detail.serverId,
-      caDer: detail.caDer,
-      spkiSha256: detail.spkiSha256,
-      isPaired: pairedSet.has(detail.serverId) || fallbackPaired,
-      lastSeenMs: entry.seenMs
-    };
-    return resolved;
-  } catch (_) {
-    const fallback: DiscoveredComputerInfo = {
-      address: entry.address,
-      deviceName: beacon.deviceName,
-      platform: beacon.platform,
-      httpsPort: beacon.httpsPort,
-      instanceId: beacon.instanceId,
-      serverId: beacon.instanceId,
-      caDer: '',
-      spkiSha256: '',
-      isPaired: fallbackPaired,
-      lastSeenMs: entry.seenMs
-    };
-    return fallback;
-  }
+  const info: DiscoveredComputerInfo = {
+    address: entry.address,
+    deviceName: beacon.deviceName,
+    platform: beacon.platform,
+    httpsPort: beacon.httpsPort,
+    instanceId: beacon.instanceId,
+    serverId: beacon.instanceId,
+    caDer: '',
+    spkiSha256: '',
+    isPaired: pairedSet.has(beacon.instanceId),
+    lastSeenMs: entry.seenMs
+  };
+  return info;
 }
 
 export async function discoverNearbyComputers(knownIps: string[],
@@ -508,9 +485,9 @@ export async function discoverNearbyComputers(knownIps: string[],
     entries.push(entry);
   });
 
-  const tasks: Promise<DiscoveredComputerInfo>[] = [];
+  const results: DiscoveredComputerInfo[] = [];
   for (let index = 0; index < entries.length; index++) {
-    tasks.push(enrichEntry(entries[index], pairedSet));
+    results.push(toDiscoveredInfo(entries[index], pairedSet));
   }
-  return await Promise.all(tasks);
+  return results;
 }

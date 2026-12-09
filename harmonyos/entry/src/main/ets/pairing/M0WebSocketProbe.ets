@@ -1,7 +1,20 @@
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { webSocket } from '@kit.NetworkKit';
 
 const probeMessage = 'HongChuang-Link M0 WSS probe';
+
+function toHexPrefix(bytes: Uint8Array): string {
+  let hex = '';
+  for (let index = 0; index < bytes.length; index++) {
+    hex += bytes[index].toString(16).padStart(2, '0');
+    if (hex.length >= 16) {
+      break;
+    }
+  }
+  return hex.substring(0, 16);
+}
 
 export async function testM0ControlWebSocket(
   address: string,
@@ -18,7 +31,17 @@ export async function testM0ControlWebSocket(
   const lines = normalizedCa.match(/.{1,64}/g) ?? [];
   const caPem = '-----BEGIN CERTIFICATE-----\n' + lines.join('\n') +
     '\n-----END CERTIFICATE-----\n';
-  const caPath = filesDir + '/m0-control-ca.pem';
+  const caBytes = new util.TextEncoder().encodeInto(normalizedCa);
+  let hashPrefix = '';
+  try {
+    const md = cryptoFramework.createMd('SHA256');
+    await md.update({ data: caBytes });
+    const digest = await md.digest();
+    hashPrefix = toHexPrefix(digest.data);
+  } catch (_) {
+    return '无法计算 CA 指纹。';
+  }
+  const caPath = filesDir + '/m0-probe-ca-' + hashPrefix + '.pem';
 
   try {
     const file = fileIo.openSync(

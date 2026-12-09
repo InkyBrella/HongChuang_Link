@@ -23,6 +23,27 @@ export interface RedeemedPairingResult {
   privateKey: string;
 }
 
+export interface QrRedemptionPending {
+  redemptionId: string;
+  pollToken: string;
+  deviceId: string;
+  expiresInSeconds: number;
+}
+
+export interface QrRedemptionPollPayload {
+  status: string;
+  deviceId?: string;
+  credential?: string | null;
+}
+
+interface QrRedemptionPendingPayload {
+  status?: string;
+  redemptionId?: string;
+  pollToken?: string;
+  deviceId?: string;
+  expiresInSeconds?: number;
+}
+
 export function windowsConnectionMessage(code: number, https: boolean): string {
   switch (code) {
     case 2300007:
@@ -90,6 +111,33 @@ export async function redeemPairingWithKey(invitation: PairingInvitation, client
   const response = await secureRequest(invitation, 'POST', '/v1/pair', { 'Content-Type': 'application/json' },
     JSON.stringify(body), 4000, 0);
   return { response: response, privateKey: keyPair.privateKeyDerBase64 };
+}
+
+export function parseQrRedemptionPending(content: string): QrRedemptionPending | undefined {
+  let payload: QrRedemptionPendingPayload | null = null;
+  try {
+    payload = JSON.parse(content) as QrRedemptionPendingPayload | null;
+  } catch (_) {
+    return undefined;
+  }
+  if (payload === null || payload.status !== 'pending' ||
+    typeof payload.redemptionId !== 'string' || payload.redemptionId.length === 0 ||
+    typeof payload.pollToken !== 'string' || payload.pollToken.length === 0 ||
+    typeof payload.deviceId !== 'string' || payload.deviceId.length === 0) {
+    return undefined;
+  }
+  return {
+    redemptionId: payload.redemptionId,
+    pollToken: payload.pollToken,
+    deviceId: payload.deviceId,
+    expiresInSeconds: typeof payload.expiresInSeconds === 'number' ? payload.expiresInSeconds : 60
+  };
+}
+
+export async function pollQrRedemption(invitation: PairingPreview, redemptionId: string,
+  pollToken: string): Promise<PairedResponse> {
+  return await secureRequest(invitation, 'GET', '/v1/pair/redemptions/' + encodeURIComponent(redemptionId),
+    { 'X-Pair-Token': pollToken }, undefined, 4000, 0);
 }
 
 export async function pairedTransferRequest(pairing: StoredPairing, method: http.RequestMethod, path: string,
