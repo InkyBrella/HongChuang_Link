@@ -569,33 +569,6 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                BorderThickness="1"
-                                Padding="16">
-                            <StackPanel Spacing="10">
-                                <TextBlock Text="自有事件通知偏好" FontWeight="SemiBold" />
-                                <StackPanel x:Name="OwnNotificationsHost" Spacing="8" />
-                            </StackPanel>
-                        </Border>
-
-                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                                BorderThickness="1"
-                                Padding="16">
-                            <StackPanel Spacing="10">
-                                <ToggleSwitch x:Name="ExperimentalWinNotifySwitch"
-                                              AutomationProperties.Name="Windows 应用通知转发到手机（实验能力）"
-                                              Header="Windows 应用通知转发到手机（实验能力）"
-                                              OffContent="未开启"
-                                              OnContent="已开启（默认仅发应用名与到达提示）"
-                                              Toggled="OnExperimentalNotifyToggled" />
-                                <StackPanel x:Name="ExperimentalSourcesHost" Spacing="8" Visibility="Collapsed" />
-                            </StackPanel>
-                        </Border>
-
                         <Expander Header="开发连接诊断（HTTPS / WSS 探针）"
                                   IsExpanded="False"
                                   HorizontalAlignment="Stretch"

@@ -3,7 +3,6 @@ using HongChuangLink.Host;
 namespace HongChuangLink.App.Services;
 
 public sealed record ReverseShareSnapshot(
-    bool IsBackendSupported,
     string State,
     string? OfferId = null,
     string? FileName = null,
@@ -13,9 +12,7 @@ public sealed record ReverseShareSnapshot(
 {
     public bool IsActive => string.Equals(State, "active", StringComparison.OrdinalIgnoreCase);
 
-    public static ReverseShareSnapshot Unsupported { get; } = new(false, "unsupported");
-
-    public static ReverseShareSnapshot None(bool supported = true) => new(supported, "none");
+    public static ReverseShareSnapshot None() => new("none");
 }
 
 /// <summary>
@@ -25,8 +22,6 @@ public sealed record ReverseShareSnapshot(
 /// </summary>
 public static class ReverseShareBridge
 {
-    public static bool IsBackendSupported => true;
-
     public static ReverseShareSnapshot GetStatus(DiagnosticsHostService host)
     {
         ArgumentNullException.ThrowIfNull(host);
@@ -54,7 +49,6 @@ public static class ReverseShareBridge
 
     private static ReverseShareSnapshot MapStatus(ShareStatus status) =>
         new(
-            IsBackendSupported: true,
             State: status.State,
             OfferId: status.OfferId,
             FileName: status.FileName,

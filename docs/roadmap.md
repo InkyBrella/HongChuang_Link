@@ -36,7 +36,7 @@
 
 ### 阶段 3A：局域网自动发现、免扫码配对与持久控制通道
 
-- 局域网设备自动扫描：Windows 宿主与 HarmonyOS 客户端在 UDP 45876 双向发现（支持子网定向广播与已知地址单播探测、手机切后台即时发送 `hcl_bye` 下线帧及 12 秒超时清理）；可配置是否开启自动扫描，已配对设备自动从附近新设备列表过滤。
+- 局域网设备自动扫描：Windows 宿主与 HarmonyOS 客户端在 UDP 45876 双向发现（仅绑定所选单网卡 IPv4 子网、Windows NLA 判定 `Public` 网络默认抑制周期广播、已知地址单播探测、统一 30 秒过期窗口清理、最多 32 项缓存且同源 IP 至多 4 项并对探测回复节流；不再接受可伪造的未认证 `hcl_bye` 下线帧）；可配置是否开启自动扫描，已配对设备自动从附近新设备列表过滤。
 - 连接请求允许/拒绝核验：手机 `POST /v1/pair/requests`（携带持久化 `clientInstanceId`）取得 6 位核验码，电脑端核对后允许或拒绝，手机轮询一次性取得凭证；同一设备重复配对原地更新并作废旧会话。
 - 持久多设备列表与默认设备：Windows 以 DPAPI 保护的持久存储保存多台已配对设备与唯一默认设备；手机端按 `deviceId` 保存多套凭证并切换默认电脑。
 - 三级自动连接模式与 `/v1/control` 持久控制通道：`never | defaultOnly | allPaired` 三种自动连接策略；已认证的 WSS 控制连接提供 `hello` / `ping` / `pong` / `offer_changed` / `disconnect` / `revoked` 帧；双端已配对列表统一提供「连接 / 断开连接 / 删除配对并撤销授权」控制（主动断开抑制自动重连，电脑端可通过 `hcl_connect` 局域网唤醒帧触发手机回连）。
@@ -44,6 +44,7 @@
 - 3A 进度与实测记录：
   - [x] Windows 本机（Windows 11 / .NET SDK 10.0.404）：全解决方案 Release 构建 0 警告、0 错误；`HongChuangLink.Tests` 5 组自动化集成测试全部通过，覆盖持久 CA 身份、DPAPI 多设备存储与同 `clientInstanceId` 重配去重、6 位核验码请求审批、默认设备切换、`/v1/control` 通道消息广播、手动断开（`disconnect` 帧保留凭证）与显式撤销（`revoked` 帧及 `GET /v1/devices/self` 返回 401）。HarmonyOS 工程经 DevEco API 26 SDK（target/compatible API 24）`hvigorw assembleHap` 构建通过。
   - [x] 实体手机联调验收（2026-12-10，Windows 11 WinUI 主窗口 + nova 14 Ultra / API 26，同一 `100.68.4.0/22` WLAN）：完成双端局域网双向自动发现、同设备进出应用唯一标识与即时下线、已配对设备双向隐藏、6 位核验码免扫码配对、跨重启自动重连与上线/离线自动消失提示、双端手动「连接 / 断开连接」（主动断开后不自动重连，双端均可手动发起恢复）以及任一端「删除配对并撤销授权」双向同步清理的完整验收。API 24 模拟器未在本次 3A 验收中执行局域网多播联调。
+  - [x] 安全、I/O 性能与崩溃恢复加固验证（Windows 11 / .NET SDK 10.0.404）：全解决方案 Release 构建 0 警告、0 错误；`HongChuangLink.Tests` 全部 13 组集成测试通过，覆盖 TLS 1.3 强制、ECDSA P-256 挑战-应答与单次 WS 票据、二维码配对操作员审批、临时并已清理的 CNG 密钥容器、MOTW `Zone.Identifier` 标记、无锁分块正文读取、确定性断电故障恢复以及并发无锁反向分享读取；HarmonyOS 工程 `hvigorw assembleHap` 构建通过。
 
 ### 阶段 3B：可配置的双端静默直发
 

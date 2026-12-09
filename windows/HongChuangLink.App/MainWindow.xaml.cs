@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using HongChuangLink.App.Dialogs;
-using HongChuangLink.App.Models;
 using HongChuangLink.App.Services;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
@@ -24,7 +23,6 @@ public sealed partial class MainWindow : Window
     private readonly DiagnosticsHostService _diagnostics = new();
     private readonly string _receiveRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "HongChuangLink");
-    private List<NotificationSourceRecord> _notificationSources = [];
     private ScreenShareWindow? _screenShareWindow;
     private bool _isClosingCleanedUp;
     private bool _pairDialogOpen;
@@ -43,7 +41,7 @@ public sealed partial class MainWindow : Window
     private IReadOnlyList<DiscoveredDeviceSnapshot> _discoveredDevices = [];
     private IReadOnlyList<PairedDeviceSnapshot> _pairedDevices = [];
     private ConnectionPreferencesSnapshot _connectionPreferences =
-        new(false, false, true, "defaultOnly");
+        new(false, true, "defaultOnly");
     private readonly Dictionary<string, (string Name, bool IsOnline)> _previousDeviceStates = new(StringComparer.Ordinal);
     private bool _deviceStatesInitialized;
     private readonly DispatcherTimer _connectionNoticeTimer = new();
@@ -69,9 +67,6 @@ public sealed partial class MainWindow : Window
         PcNameTextBox.Text = Environment.MachineName;
         SyncDeviceName();
         SaveFolderTextBox.Text = Path.Combine(_receiveRoot, "inbox");
-
-        _notificationSources = [.. NotificationDefaults.CreateDefault()];
-        RenderNotifications();
 
         AutoConnectModeComboBox.ItemsSource = new[]
         {
@@ -142,43 +137,6 @@ public sealed partial class MainWindow : Window
         else if (tag == "settings")
         {
             RefreshDiscoverySettingsUi();
-        }
-    }
-
-    private void RenderNotifications()
-    {
-        OwnNotificationsHost.Children.Clear();
-        ExperimentalSourcesHost.Children.Clear();
-
-        foreach (var src in _notificationSources)
-        {
-            var row = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 4, 0, 4) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var labels = new StackPanel { Spacing = 2 };
-            labels.Children.Add(new TextBlock { Text = src.Name, FontWeight = Microsoft.UI.Text.FontWeights.Medium });
-            labels.Children.Add(new TextBlock { Text = src.StatusHint, FontSize = 12, Foreground = SecondaryTextBrush() });
-            row.Children.Add(labels);
-
-            var toggle = new ToggleSwitch
-            {
-                IsOn = src.IsEnabled,
-                IsEnabled = src.CanToggle,
-                OffContent = "关闭",
-                OnContent = "开启",
-            };
-            Grid.SetColumn(toggle, 1);
-            row.Children.Add(toggle);
-
-            if (src.Id.StartsWith("win-", StringComparison.Ordinal))
-            {
-                ExperimentalSourcesHost.Children.Add(row);
-            }
-            else
-            {
-                OwnNotificationsHost.Children.Add(row);
-            }
         }
     }
 
@@ -351,14 +309,7 @@ public sealed partial class MainWindow : Window
 
     private void RefreshDiscoveryUi()
     {
-        var live = DiscoveryControlBridge.GetPreferences(_diagnostics);
-        _connectionPreferences = live.IsBackendSupported
-            ? live
-            : new ConnectionPreferencesSnapshot(
-                live.IsBackendSupported,
-                live.HasAuthorizedPairedDevice,
-                _connectionPreferences.AutoScanEnabled,
-                _connectionPreferences.AutoConnectMode);
+        _connectionPreferences = DiscoveryControlBridge.GetPreferences(_diagnostics);
 
         _pendingPairRequests = DiscoveryControlBridge.GetPendingPairRequests(_diagnostics);
         _discoveredDevices = DiscoveryControlBridge.GetDiscoveredDevices(_diagnostics);
@@ -541,9 +492,7 @@ public sealed partial class MainWindow : Window
         ScanNowButton.IsEnabled = !_discoveryBusy;
 
         var visible = _discoveredDevices.Where(device => !device.IsAlreadyPaired).ToList();
-        NearbyDevicesEmptyText.Text = _connectionPreferences.IsBackendSupported
-            ? "暂未发现同一局域网内正在等待连接的鸿蒙设备。请确认手机已打开鸿蒙互联并允许局域网发现，或点击「生成配对二维码」手动扫码连接。"
-            : "当前版本尚未启用局域网自动发现。仍可通过「生成配对二维码」，在手机端扫码完成连接。";
+        NearbyDevicesEmptyText.Text = "暂未发现同一局域网内正在等待连接的鸿蒙设备。请确认手机已打开鸿蒙互联并允许局域网发现，或点击「生成配对二维码」手动扫码连接。";
         NearbyDevicesEmptyText.Visibility = visible.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var signature = string.Join("\n", visible.Select(d =>
@@ -1024,19 +973,7 @@ public sealed partial class MainWindow : Window
 
     private void RefreshDiscoverySettingsUi()
     {
-        var live = DiscoveryControlBridge.GetPreferences(_diagnostics);
-        if (live.IsBackendSupported)
-        {
-            _connectionPreferences = live;
-        }
-        else
-        {
-            _connectionPreferences = new ConnectionPreferencesSnapshot(
-                live.IsBackendSupported,
-                live.HasAuthorizedPairedDevice,
-                _connectionPreferences.AutoScanEnabled,
-                _connectionPreferences.AutoConnectMode);
-        }
+        _connectionPreferences = DiscoveryControlBridge.GetPreferences(_diagnostics);
 
         _suppressDiscoverySettingsEvents = true;
         try
@@ -1056,9 +993,7 @@ public sealed partial class MainWindow : Window
 
         AutoScanToggleSwitch.IsEnabled = true;
         AutoConnectModeComboBox.IsEnabled = true;
-        DiscoverySettingsHintText.Text = _connectionPreferences.IsBackendSupported
-            ? "已启用局域网自动发现与自动连接设置，改动会立即保存。"
-            : "当前构建尚未提供局域网发现后端，设置会保留在本次运行中，合入后自动生效。";
+        DiscoverySettingsHintText.Text = "已启用局域网自动发现与自动连接设置，改动会立即保存。";
         DiscoverySettingsHintText.Visibility = Visibility.Visible;
     }
 
@@ -1109,7 +1044,6 @@ public sealed partial class MainWindow : Window
         }
 
         _connectionPreferences = new ConnectionPreferencesSnapshot(
-            DiscoveryControlBridge.IsBackendSupported(_diagnostics),
             _connectionPreferences.HasAuthorizedPairedDevice,
             autoScanEnabled,
             mode);
@@ -1120,8 +1054,7 @@ public sealed partial class MainWindow : Window
     private void RefreshReverseShareUi()
     {
         var paired = HasAuthorizedPairedDevice();
-        var backendSupported = ReverseShareBridge.IsBackendSupported;
-        var shareStatus = backendSupported ? ReverseShareBridge.GetStatus(_diagnostics) : ReverseShareSnapshot.Unsupported;
+        var shareStatus = ReverseShareBridge.GetStatus(_diagnostics);
 
         if (_hadActiveShareLastRefresh && !shareStatus.IsActive && !_shareBusy && string.IsNullOrEmpty(_reverseShareNotice))
         {
@@ -1170,10 +1103,6 @@ public sealed partial class MainWindow : Window
         {
             SetShareBadge("分享生效中 · 等待手机下载", BrushOf(0x1E, 0x8E, 0x3E), new SolidColorBrush(Colors.White));
         }
-        else if (!backendSupported)
-        {
-            SetShareBadge("后端接口待合入", BrushOf(0xD9, 0x77, 0x06), new SolidColorBrush(Colors.White));
-        }
         else if (!paired)
         {
             SetShareBadge("未配对", BrushOf(0x6B, 0x72, 0x80), new SolidColorBrush(Colors.White));
@@ -1198,11 +1127,6 @@ public sealed partial class MainWindow : Window
         else if (shareStatus.IsActive)
         {
             ReverseShareStatusText.Text = "分享已就绪。请在已配对的鸿蒙手机进入「接收电脑分享」，点击「查找 Windows 分享」查看并下载。";
-            ReverseShareStatusText.Foreground = SecondaryTextBrush();
-        }
-        else if (!backendSupported)
-        {
-            ReverseShareStatusText.Text = "提示：当前分支尚未合入 DiagnosticsHostService 反向分享接口；可验证本地选文件、确认与清除流程，不会伪造局域网分享成功状态。";
             ReverseShareStatusText.Foreground = SecondaryTextBrush();
         }
         else if (!paired)
@@ -1331,14 +1255,6 @@ public sealed partial class MainWindow : Window
                 RefreshReverseShareUi();
                 return;
             }
-        }
-
-        if (!ReverseShareBridge.IsBackendSupported)
-        {
-            _reverseShareNotice = "当前分支尚未合入 DiagnosticsHostService 反向传输接口（PublishShareAsync），仅完成本地文件选择与确认交互验证，未发布真实局域网分享。";
-            _reverseShareNoticeIsError = true;
-            RefreshReverseShareUi();
-            return;
         }
 
         var selectedPath = _pendingShareFilePath;
@@ -1706,11 +1622,6 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or FileNotFoundException)
         {
         }
-    }
-
-    private void OnExperimentalNotifyToggled(object sender, RoutedEventArgs e)
-    {
-        ExperimentalSourcesHost.Visibility = ExperimentalWinNotifySwitch.IsOn ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void OnNavShortcut1(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs a) { MainNavView.SelectedItem = NavDevicesItem; a.Handled = true; }

@@ -31,7 +31,6 @@ public sealed record PendingPairRequestSnapshot(
     DateTimeOffset ExpiresAtUtc);
 
 public sealed record ConnectionPreferencesSnapshot(
-    bool IsBackendSupported,
     bool HasAuthorizedPairedDevice,
     bool AutoScanEnabled,
     string AutoConnectMode);
@@ -41,12 +40,6 @@ public static class DiscoveryControlBridge
     private const string DefaultAutoConnectMode = "defaultOnly";
 
     private static readonly ConditionalWeakTable<DiagnosticsHostService, Subscription> Subscriptions = new();
-
-    public static bool IsBackendSupported(DiagnosticsHostService host)
-    {
-        ArgumentNullException.ThrowIfNull(host);
-        return true;
-    }
 
     public static ConnectionPreferencesSnapshot GetPreferences(DiagnosticsHostService host)
     {
@@ -58,7 +51,6 @@ public static class DiscoveryControlBridge
         }
 
         return new ConnectionPreferencesSnapshot(
-            true,
             host.HasAuthorizedPairedDevice,
             host.AutoScanEnabled,
             mode);
