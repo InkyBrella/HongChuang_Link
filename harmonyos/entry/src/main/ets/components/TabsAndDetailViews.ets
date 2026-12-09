@@ -16,7 +16,8 @@ import {
   scanNearbyComputers,
   setDefaultComputer,
   subscribeControlEvents,
-  unsubscribeControlEvents
+  unsubscribeControlEvents,
+  updateComputerAddress
 } from '../services/DiscoveryUiBridge';
 
 function emptyOutgoingState(): OutgoingPairRequestState {
@@ -127,6 +128,9 @@ export struct DevicesTabView {
   @State private actionFailed: boolean = false;
   @State private autoScanEnabled: boolean = true;
   @State private connectingDeviceId: string = '';
+  @State private editingEndpointDeviceId: string = '';
+  @State private editingEndpointInput: string = '';
+  @State private savingEndpointDeviceId: string = '';
   private pollTimer: number = -1;
   private pollingInFlight: boolean = false;
   private actionStatusTimer: number = -1;
@@ -176,10 +180,16 @@ export struct DevicesTabView {
   private prunePairedFromNearby(): void {
     const pairedEndpoints: Set<string> = new Set<string>();
     for (let index = 0; index < this.pairedComputers.length; index++) {
-      pairedEndpoints.add(this.pairedComputers[index].endpoint);
+      if (!this.pairedComputers[index].needsRepairing) {
+        pairedEndpoints.add(this.pairedComputers[index].endpoint);
+      }
     }
     if (this.pairedEndpoint.length > 0) {
-      pairedEndpoints.add(this.pairedEndpoint);
+      const endpointNeedsRepairing = this.pairedComputers.some((c: PairedComputerItem) =>
+        c.endpoint === this.pairedEndpoint && c.needsRepairing);
+      if (!endpointNeedsRepairing) {
+        pairedEndpoints.add(this.pairedEndpoint);
+      }
     }
     const filtered: NearbyComputerItem[] = [];
     for (let index = 0; index < this.nearbyComputers.length; index++) {
@@ -403,6 +413,39 @@ export struct DevicesTabView {
     this.onRefreshPairing();
   }
 
+  private toggleEditEndpoint(item: PairedComputerItem): void {
+    if (this.editingEndpointDeviceId === item.deviceId) {
+      this.editingEndpointDeviceId = '';
+      this.editingEndpointInput = '';
+      return;
+    }
+    this.editingEndpointDeviceId = item.deviceId;
+    this.editingEndpointInput = item.endpoint;
+  }
+
+  private async submitEndpointUpdate(item: PairedComputerItem): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined || this.savingEndpointDeviceId.length > 0) {
+      return;
+    }
+    this.savingEndpointDeviceId = item.deviceId;
+    this.showActionStatus('正在校验新地址的电脑证书与身份…', false, false);
+    try {
+      const parts = item.endpoint.split(':');
+      const defPort = parts.length > 1 ? parts[1] : '8443';
+      const res = await updateComputerAddress(context, item.deviceId, this.editingEndpointInput, defPort);
+      this.showActionStatus(res.statusText, res.isError, true);
+      if (res.success) {
+        this.editingEndpointDeviceId = '';
+        this.editingEndpointInput = '';
+      }
+    } finally {
+      this.savingEndpointDeviceId = '';
+      await this.reloadPaired();
+      this.onRefreshPairing();
+    }
+  }
+
   @Builder
   NearbyRow(item: NearbyComputerItem) {
     Row({ space: 10 }) {
@@ -446,14 +489,23 @@ export struct DevicesTabView {
           .fontSize(14)
           .fontColor('#182431')
           .fontWeight(FontWeight.Medium)
-        Text(this.connectingDeviceId === item.deviceId ? '连接中…' : (item.isOnline ? '● 在线' : '○ 离线'))
-          .fontSize(11)
-          .fontColor('#FFFFFF')
-          .backgroundColor(this.connectingDeviceId === item.deviceId
-            ? '#0A59F7'
-            : (item.isOnline ? '#1E8E3E' : '#6B7280'))
-          .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-          .borderRadius(4)
+        if (item.needsRepairing && !item.isOnline) {
+          Text('⚠ 需重新配对')
+            .fontSize(11)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#D97706')
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(4)
+        } else {
+          Text(this.connectingDeviceId === item.deviceId ? '连接中…' : (item.isOnline ? '● 在线' : '○ 离线'))
+            .fontSize(11)
+            .fontColor('#FFFFFF')
+            .backgroundColor(this.connectingDeviceId === item.deviceId
+              ? '#0A59F7'
+              : (item.isOnline ? '#1E8E3E' : '#6B7280'))
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(4)
+        }
         if (item.isDefault) {
           Text('★ 默认电脑')
             .fontSize(11)
@@ -470,10 +522,17 @@ export struct DevicesTabView {
         .fontSize(12)
         .fontColor('#666666')
         .width('100%')
-      Text(item.isOnline ? '安全控制通道已连接' : item.lastSeenText)
-        .fontSize(11)
-        .fontColor('#999999')
-        .width('100%')
+      if (item.needsRepairing && !item.isOnline) {
+        Text('电脑端凭证已失效，可重新发起配对或手动删除')
+          .fontSize(11)
+          .fontColor('#D97706')
+          .width('100%')
+      } else {
+        Text(item.isOnline ? '安全控制通道已连接' : item.lastSeenText)
+          .fontSize(11)
+          .fontColor('#999999')
+          .width('100%')
+      }
 
       Row({ space: 8 }) {
         if (this.pairedComputers.length > 1 && !item.isDefault) {
@@ -485,11 +544,18 @@ export struct DevicesTabView {
             .fontColor('#182431')
             .onClick(() => { this.makeDefault(item.deviceId); })
         }
+        Button(this.editingEndpointDeviceId === item.deviceId ? '收起地址' : '修改地址')
+          .id('paired-edit-addr-' + item.deviceId)
+          .fontSize(12)
+          .height(30)
+          .backgroundColor('#E6E8EB')
+          .fontColor('#182431')
+          .onClick(() => { this.toggleEditEndpoint(item); })
         Button(this.connectingDeviceId === item.deviceId ? '连接中…' : '连接')
           .id('paired-connect-' + item.deviceId)
           .fontSize(12)
           .height(30)
-          .enabled(!item.isOnline && this.connectingDeviceId.length === 0)
+          .enabled(!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
           .onClick(() => { this.connectPaired(item.deviceId); })
         Button('断开连接')
           .id('paired-disconnect-' + item.deviceId)
@@ -508,6 +574,24 @@ export struct DevicesTabView {
           .onClick(() => { this.deletePairing(item.deviceId); })
       }
       .width('100%')
+
+      if (this.editingEndpointDeviceId === item.deviceId) {
+        Row({ space: 8 }) {
+          TextInput({ text: this.editingEndpointInput, placeholder: '例如 192.168.1.20:8443' })
+            .id('paired-addr-input-' + item.deviceId)
+            .fontSize(12)
+            .height(34)
+            .layoutWeight(1)
+            .onChange((val: string) => { this.editingEndpointInput = val; })
+          Button(this.savingEndpointDeviceId === item.deviceId ? '验证中…' : '验证保存')
+            .id('paired-addr-save-' + item.deviceId)
+            .fontSize(12)
+            .height(34)
+            .enabled(this.savingEndpointDeviceId.length === 0)
+            .onClick(() => { this.submitEndpointUpdate(item); })
+        }
+        .width('100%')
+      }
     }
     .width('100%')
     .padding({ top: 8, bottom: 8 })
@@ -627,7 +711,7 @@ export struct DevicesTabView {
         if (this.pairedComputers.length > 0) {
           ForEach(this.pairedComputers, (item: PairedComputerItem) => {
             this.PairedRow(item)
-          }, (item: PairedComputerItem) => item.deviceId + '|' + (item.isOnline ? '1' : '0') + '|' + (this.connectingDeviceId === item.deviceId ? '1' : '0') + '|' + (item.isDefault ? '1' : '0') + '|' + item.deviceName + '|' + item.endpoint + '|' + item.lastSeenText + '|' + String(this.pairedComputers.length))
+          }, (item: PairedComputerItem) => item.deviceId + '|' + (item.isOnline ? '1' : '0') + '|' + (this.connectingDeviceId === item.deviceId ? '1' : '0') + '|' + (item.isDefault ? '1' : '0') + '|' + item.deviceName + '|' + item.endpoint + '|' + item.lastSeenText + '|' + String(this.pairedComputers.length) + '|' + (item.needsRepairing ? '1' : '0') + '|' + (this.editingEndpointDeviceId === item.deviceId ? '1' : '0') + '|' + (this.savingEndpointDeviceId === item.deviceId ? '1' : '0'))
         } else {
           Text('还没有已保存的配对电脑。完成一次扫码配对或连接审批后，电脑会保存在这里，重启后无需重新扫码。')
             .id('devices-paired-empty')
