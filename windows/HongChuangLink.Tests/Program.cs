@@ -1298,6 +1298,56 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
         }
 
         await app.StopAsync(token);
+
+        // ---- 3A-C5 & 3A-C8: control channel idle heartbeat timeout and bounded revoke teardown ----
+        var idleControl = new ControlChannelHub { SendTimeout = TimeSpan.FromMilliseconds(500) };
+        await using (var idleApp = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "超时回归电脑",
+            Devices = devices,
+            PairRequests = pairRequests,
+            Control = idleControl,
+            Shares = shares,
+            StorageRoot = root,
+            Pairing = null,
+            ControlIdleTimeout = TimeSpan.FromMilliseconds(350)
+        }))
+        {
+            await idleApp.StartAsync(token);
+            var idleOrigin = new Uri(idleApp.Urls.Single());
+            var idleControlUri = new UriBuilder(idleOrigin) { Scheme = "wss", Path = "/v1/control" }.Uri;
+
+            using (var silentClient = new ClientWebSocket())
+            {
+                silentClient.Options.SetRequestHeader("Authorization", $"Bearer {phone.Credential}");
+                await silentClient.ConnectAsync(idleControlUri, invoker, token);
+                Require((await ReceiveJsonAsync(silentClient, token)).GetProperty("type").GetString() == "hello",
+                    "3A-C5 silent client receives hello");
+                Require(idleControl.IsOnline(phone.DeviceId) && devices.GetDevice(phone.DeviceId)!.IsOnline,
+                    "3A-C5 silent client initially online");
+
+                // Send no ping frames; host must time out the idle socket and mark the device offline.
+                await WaitUntilAsync(() => !idleControl.IsOnline(phone.DeviceId) && !devices.GetDevice(phone.DeviceId)!.IsOnline,
+                    token, "3A-C5 host closes silent control connection and marks device offline");
+            }
+
+            // 3A-C8: revoking a peer that never replies with a WebSocket close handshake still tears down promptly.
+            using (var uncooperative = new ClientWebSocket())
+            {
+                uncooperative.Options.SetRequestHeader("Authorization", $"Bearer {other.Credential}");
+                await uncooperative.ConnectAsync(idleControlUri, invoker, token);
+                await ReceiveJsonAsync(uncooperative, token);
+                Require(idleControl.IsOnline(other.DeviceId), "3A-C8 uncooperative peer online before revoke");
+                Require(devices.Revoke(other.DeviceId), "3A-C8 revoke uncooperative peer in store");
+                await idleControl.RevokeAsync(other.DeviceId, token);
+                await WaitUntilAsync(() => !idleControl.IsOnline(other.DeviceId),
+                    token, "3A-C8 uncooperative peer session forcibly closed after revoke");
+            }
+
+            await idleApp.StopAsync(token);
+        }
+
         shares.Dispose();
         devices.Dispose();
     }

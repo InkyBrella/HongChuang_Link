@@ -19,6 +19,8 @@ public sealed class ControlChannelHub
 
     public event Action? StateChanged;
 
+    public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(3);
+
     public int Count => _sessions.Count;
 
     public bool IsOnline(string? deviceId) =>
@@ -82,11 +84,14 @@ public sealed class ControlChannelHub
 
     public async Task BroadcastAsync(object payload, CancellationToken cancellationToken = default)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
-        foreach (var pair in _sessions)
+        var snapshot = _sessions.Values.ToArray();
+        if (snapshot.Length == 0)
         {
-            await SendBytesAsync(pair.Value, bytes, cancellationToken);
+            return;
         }
+
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
+        await Task.WhenAll(snapshot.Select(session => SendBytesAsync(session, bytes, cancellationToken)));
     }
 
     public async Task<bool> SendToAsync(string deviceId, object payload, CancellationToken cancellationToken = default)
@@ -136,8 +141,9 @@ public sealed class ControlChannelHub
                 lockTaken = true;
                 if (session.Socket.State == WebSocketState.Open)
                 {
+                    using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                     await session.Socket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "revoked",
-                        CancellationToken.None);
+                        closeCts.Token);
                 }
             }
             catch (Exception error) when (error is WebSocketException or OperationCanceledException or
@@ -154,7 +160,14 @@ public sealed class ControlChannelHub
         }
 
         // Server-initiated close frames are flushed above. The device's own receive loop ends when the client
-        // acknowledges the close or the connection tears down.
+        // acknowledges the close or the connection tears down. Bound the teardown so an uncooperative peer
+        // cannot hold the connection open forever.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(1500)).ConfigureAwait(false);
+            session.SignalClose();
+            session.Dispose();
+        });
         NotifyStateChanged();
     }
 
@@ -220,20 +233,28 @@ public sealed class ControlChannelHub
     /// </summary>
     public void NotifyDevicesChanged() => NotifyStateChanged();
 
-    private static async Task<bool> SendBytesAsync(Session session, byte[] payload, CancellationToken cancellationToken)
+    private async Task<bool> SendBytesAsync(Session session, byte[] payload, CancellationToken cancellationToken)
     {
         var lockTaken = false;
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(SendTimeout);
         try
         {
-            await session.SendLock.WaitAsync(cancellationToken);
+            await session.SendLock.WaitAsync(timeoutCts.Token);
             lockTaken = true;
             if (session.Socket.State != WebSocketState.Open)
             {
                 return false;
             }
 
-            await session.Socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellationToken);
+            await session.Socket.SendAsync(payload, WebSocketMessageType.Text, true, timeoutCts.Token);
             return true;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The 3-second send timeout tripped on a stalled client; close it so the receive loop ends.
+            session.SignalClose();
+            return false;
         }
         catch (Exception error) when (error is WebSocketException or OperationCanceledException or
             ObjectDisposedException or InvalidOperationException)

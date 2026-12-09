@@ -1,6 +1,7 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest as uploadRequest } from '../pairing/PairingConnection';
 import { isUploadIdentifier, readUploadChunk, UploadDraft, validTransferChunkSize } from './UploadFile';
@@ -97,64 +98,69 @@ async function openUpload(pairing: StoredPairing, draft: UploadDraft, remember?:
 
 export async function sendUpload(draft: UploadDraft, progress: (committedOffset: number) => void,
   remember: () => Promise<void>, traceChunks: boolean): Promise<string> {
-  const pairing = await uploadConnection(draft.deviceId);
-  let status = await openUpload(pairing, draft, remember);
-  const path = `${uploadsPath}/${draft.uploadId}`;
-  progress(status.committedOffset);
-  if (status.state === 'receiving' && status.committedOffset < draft.metadata.size) {
-    let file: fileIo.File;
-    try {
-      file = await fileIo.open(draft.uri, fileIo.OpenMode.READ_ONLY);
-    } catch (_) {
-      throw new Error('应用无法读取原文件，请重新选择原文件后继续。');
-    }
-    try {
-      const stat = await fileIo.stat(file.fd);
-      if (stat.size !== draft.metadata.size || stat.mtime !== draft.modifiedAt) {
-        throw new Error('所选文件已变化，请重新选择内容一致的原文件后继续。');
+  controlChannelManager().beginActiveTransfer();
+  try {
+    const pairing = await uploadConnection(draft.deviceId);
+    let status = await openUpload(pairing, draft, remember);
+    const path = `${uploadsPath}/${draft.uploadId}`;
+    progress(status.committedOffset);
+    if (status.state === 'receiving' && status.committedOffset < draft.metadata.size) {
+      let file: fileIo.File;
+      try {
+        file = await fileIo.open(draft.uri, fileIo.OpenMode.READ_ONLY);
+      } catch (_) {
+        throw new Error('应用无法读取原文件，请重新选择原文件后继续。');
       }
-      while (status.committedOffset < draft.metadata.size && status.state === 'receiving') {
-        const offset = status.committedOffset;
-        const length = Math.min(status.chunkSize, draft.metadata.size - offset);
-        const chunk = await readUploadChunk(file.fd, offset, length);
-        if (traceChunks) {
-          hilog.info(0x0000, 'LanUpload', 'upload_chunk_attempt id=%{public}s offset=%{public}s bytes=%{public}d',
-            draft.uploadId, offset.toString(), chunk.byteLength);
+      try {
+        const stat = await fileIo.stat(file.fd);
+        if (stat.size !== draft.metadata.size || stat.mtime !== draft.modifiedAt) {
+          throw new Error('所选文件已变化，请重新选择内容一致的原文件后继续。');
         }
-        let response: PairedResponse | undefined;
-        try {
-          response = await uploadRequest(pairing, http.RequestMethod.PUT, `${path}/chunks/${offset}`, chunk);
-        } catch (_) {
-          // The receiver may already have committed the block.
-        }
-        if (response === undefined || response.responseCode === http.ResponseCode.CONFLICT) {
-          status = readUploadStatus(await uploadRequest(pairing, http.RequestMethod.GET, path), draft);
-          if (status.state === 'receiving' && status.committedOffset === offset) {
-            throw new Error('Windows 尚未确认这个文件块。点「继续上传」可重试。');
+        while (status.committedOffset < draft.metadata.size && status.state === 'receiving') {
+          const offset = status.committedOffset;
+          const length = Math.min(status.chunkSize, draft.metadata.size - offset);
+          const chunk = await readUploadChunk(file.fd, offset, length);
+          if (traceChunks) {
+            hilog.info(0x0000, 'LanUpload', 'upload_chunk_attempt id=%{public}s offset=%{public}s bytes=%{public}d',
+              draft.uploadId, offset.toString(), chunk.byteLength);
           }
-        } else {
-          status = readUploadStatus(response, draft);
-          if (status.state !== 'receiving' || status.committedOffset !== offset + length) {
-            throw new Error('Windows 返回了意外的上传偏移。');
+          let response: PairedResponse | undefined;
+          try {
+            response = await uploadRequest(pairing, http.RequestMethod.PUT, `${path}/chunks/${offset}`, chunk);
+          } catch (_) {
+            // The receiver may already have committed the block.
           }
+          if (response === undefined || response.responseCode === http.ResponseCode.CONFLICT) {
+            status = readUploadStatus(await uploadRequest(pairing, http.RequestMethod.GET, path), draft);
+            if (status.state === 'receiving' && status.committedOffset === offset) {
+              throw new Error('Windows 尚未确认这个文件块。点「继续上传」可重试。');
+            }
+          } else {
+            status = readUploadStatus(response, draft);
+            if (status.state !== 'receiving' || status.committedOffset !== offset + length) {
+              throw new Error('Windows 返回了意外的上传偏移。');
+            }
+          }
+          progress(status.committedOffset);
         }
-        progress(status.committedOffset);
+      } finally {
+        await fileIo.close(file);
       }
-    } finally {
-      await fileIo.close(file);
     }
+    if (status.state === 'receiving') {
+      status = readUploadStatus(await uploadRequest(pairing, http.RequestMethod.POST, `${path}/complete`,
+        undefined, 120000), draft);
+    }
+    if (status.state === 'failed') {
+      throw new Error('Windows 无法恢复该上传。请取消这项任务，再重新选择文件。');
+    }
+    if (status.state !== 'completed' || status.fileName === undefined) {
+      throw new Error('该上传任务已停止。');
+    }
+    return status.fileName;
+  } finally {
+    controlChannelManager().endActiveTransfer();
   }
-  if (status.state === 'receiving') {
-    status = readUploadStatus(await uploadRequest(pairing, http.RequestMethod.POST, `${path}/complete`,
-      undefined, 120000), draft);
-  }
-  if (status.state === 'failed') {
-    throw new Error('Windows 无法恢复该上传。请取消这项任务，再重新选择文件。');
-  }
-  if (status.state !== 'completed' || status.fileName === undefined) {
-    throw new Error('该上传任务已停止。');
-  }
-  return status.fileName;
 }
 
 export async function cancelUpload(draft: UploadDraft): Promise<void> {

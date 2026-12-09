@@ -29,6 +29,7 @@ public sealed class HostContext
     public required ControlChannelHub Control { get; init; }
     public required ShareStore Shares { get; init; }
     public required string StorageRoot { get; init; }
+    public TimeSpan ControlIdleTimeout { get; init; } = TimeSpan.FromSeconds(45);
     public PairingSession? Pairing { get; init; }
 }
 
@@ -475,10 +476,29 @@ public static class ProbeHost
             while (!cts.IsCancellationRequested)
             {
                 WebSocketReceiveResult result;
+                using var idleCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                idleCts.CancelAfter(context.ControlIdleTimeout);
                 try
                 {
                     result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer, length, buffer.Length - length),
-                        cts.Token);
+                        idleCts.Token);
+                }
+                catch (OperationCanceledException) when (!cts.IsCancellationRequested)
+                {
+                    // Idle timeout: the peer sent nothing within the heartbeat window. Best-effort close so the
+                    // session unregisters and the device is marked offline.
+                    using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    try
+                    {
+                        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "heartbeat timeout",
+                            closeTimeout.Token);
+                    }
+                    catch (Exception error) when (error is WebSocketException or OperationCanceledException or
+                        ObjectDisposedException or InvalidOperationException)
+                    {
+                    }
+
+                    break;
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested)
                 {

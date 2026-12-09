@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { isUploadIdentifier, sha256File } from '../upload/UploadFile';
 import { downloadBlock, DownloadOffer, downloadPairing, validDownloadOffer, verifyDownloadOffer } from './DownloadConnection';
 
@@ -67,44 +68,49 @@ async function verifyDownloadedFile(file: fileIo.File, offer: DownloadOffer): Pr
 
 export async function receiveDownload(context: common.Context, draft: DownloadDraft, control: DownloadControl,
   progress: (offset: number) => void): Promise<void> {
-  const pairing = await downloadPairing(draft.deviceId);
-  await verifyDownloadOffer(pairing, draft.offer);
-  if (control.cancelled) {
-    return;
-  }
-  const file = await fileIo.open(partPath(context), fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+  controlChannelManager().beginActiveTransfer();
   try {
-    const info = await fileIo.stat(file.fd);
-    if (info.size < draft.offset) {
-      await recordDownload(context, draft, 0, false);
+    const pairing = await downloadPairing(draft.deviceId);
+    await verifyDownloadOffer(pairing, draft.offer);
+    if (control.cancelled) {
+      return;
     }
-    if (info.size !== draft.offset) {
-      await fileIo.truncate(file.fd, draft.offset);
-      await fileIo.fsync(file.fd);
-    }
-    progress(draft.offset);
-    while (draft.offset < draft.offer.size && !control.cancelled) {
-      const block = await downloadBlock(pairing, draft.offer, draft.offset);
-      if (control.cancelled) {
-        return;
+    const file = await fileIo.open(partPath(context), fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
+    try {
+      const info = await fileIo.stat(file.fd);
+      if (info.size < draft.offset) {
+        await recordDownload(context, draft, 0, false);
       }
-      fileIo.lseek(file.fd, draft.offset, fileIo.WhenceType.SEEK_SET);
-      const written = await fileIo.write(file.fd, block);
-      if (written !== block.byteLength) {
-        throw new Error('写入未完成，请检查手机剩余空间后继续。');
+      if (info.size !== draft.offset) {
+        await fileIo.truncate(file.fd, draft.offset);
+        await fileIo.fsync(file.fd);
       }
-      await fileIo.fsync(file.fd);
-      await recordDownload(context, draft, draft.offset + written, false);
       progress(draft.offset);
-    }
-    if (!control.cancelled) {
-      await verifyDownloadedFile(file, draft.offer);
-      if (!control.cancelled) {
-        await recordDownload(context, draft, draft.offset, true);
+      while (draft.offset < draft.offer.size && !control.cancelled) {
+        const block = await downloadBlock(pairing, draft.offer, draft.offset);
+        if (control.cancelled) {
+          return;
+        }
+        fileIo.lseek(file.fd, draft.offset, fileIo.WhenceType.SEEK_SET);
+        const written = await fileIo.write(file.fd, block);
+        if (written !== block.byteLength) {
+          throw new Error('写入未完成，请检查手机剩余空间后继续。');
+        }
+        await fileIo.fsync(file.fd);
+        await recordDownload(context, draft, draft.offset + written, false);
+        progress(draft.offset);
       }
+      if (!control.cancelled) {
+        await verifyDownloadedFile(file, draft.offer);
+        if (!control.cancelled) {
+          await recordDownload(context, draft, draft.offset, true);
+        }
+      }
+    } finally {
+      await fileIo.close(file);
     }
   } finally {
-    await fileIo.close(file);
+    controlChannelManager().endActiveTransfer();
   }
 }
 

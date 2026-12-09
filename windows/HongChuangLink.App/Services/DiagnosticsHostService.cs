@@ -450,34 +450,38 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public async Task UpdateConnectionPreferencesAsync(bool autoScanEnabled, string autoConnectMode,
         CancellationToken cancellationToken = default)
     {
+        ControlChannelHub? controlToNotify = null;
+        var normalizedMode = DeviceStore.NormalizeMode(autoConnectMode);
         await _gate.WaitAsync(cancellationToken);
         try
         {
             if (_deviceStore is not null)
             {
                 _deviceStore.UpdatePreferences(autoScanEnabled, autoConnectMode);
-                if (_control is not null)
-                {
-                    await _control.BroadcastAsync(new
-                    {
-                        type = "preferences",
-                        autoScanEnabled,
-                        autoConnectMode = DeviceStore.NormalizeMode(autoConnectMode)
-                    }, cancellationToken);
-                }
+                controlToNotify = _control;
             }
             else
             {
                 using var store = new DeviceStore(_stateDirectory);
                 store.UpdatePreferences(autoScanEnabled, autoConnectMode);
             }
-
-            RaiseDevicesStateChanged();
         }
         finally
         {
             _gate.Release();
         }
+
+        if (controlToNotify is not null)
+        {
+            await controlToNotify.BroadcastAsync(new
+            {
+                type = "preferences",
+                autoScanEnabled,
+                autoConnectMode = normalizedMode
+            }, cancellationToken);
+        }
+
+        RaiseDevicesStateChanged();
     }
 
     public async Task ScanNowAsync(CancellationToken cancellationToken = default)
