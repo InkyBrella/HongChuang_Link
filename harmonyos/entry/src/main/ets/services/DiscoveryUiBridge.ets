@@ -15,6 +15,7 @@ import {
   DiscoveredComputerInfo,
   discoverNearbyComputers,
   setConnectWakeHandler,
+  setEndpointHintHandler,
   stopPhoneDiscoveryResponder,
   syncPhoneDiscoveryResponder
 } from '../discovery/LanDiscoveryManager';
@@ -47,6 +48,7 @@ export interface PairedComputerItem {
   isDefault: boolean;
   isOnline: boolean;
   lastSeenText: string;
+  needsRepairing: boolean;
 }
 
 export interface OutgoingPairRequestState {
@@ -103,6 +105,9 @@ function ensureWakeHandlerBound(): void {
   setConnectWakeHandler((serverId: string, address: string, httpsPort: number) => {
     controlChannelManager().connectByServerWake(serverId, address, httpsPort).catch(() => {});
   });
+  setEndpointHintHandler((serverId: string, address: string, httpsPort: number) => {
+    controlChannelManager().handlePeerEndpointHint(serverId, address, httpsPort).catch(() => {});
+  });
 }
 
 const onlineTransitionListener = (deviceId: string, deviceName: string, online: boolean, isAuto: boolean): void => {
@@ -118,7 +123,7 @@ const onlineTransitionListener = (deviceId: string, deviceName: string, online: 
 };
 
 const revokedNoticeListener = (deviceId: string): void => {
-  dispatchConnectionNotice('revoked', '电脑端已撤销本机授权，失效配对已移除。');
+  dispatchConnectionNotice('revoked', '电脑端凭证已失效，记录已标记为「需重新配对」（可在列表中重新配对或手动删除）。');
 };
 
 function dispatchConnectionNotice(kind: ConnectionNoticeKind, message: string): void {
@@ -132,6 +137,9 @@ function syncCachedPairedSets(records: PairedComputerRecord[]): void {
   cachedPairedEndpoints.clear();
   for (let index = 0; index < records.length; index++) {
     const record = records[index];
+    if (record.needsRepairing === true) {
+      continue;
+    }
     if (record.serverId.length > 0) {
       cachedPairedServerIds.add(record.serverId);
     }
@@ -171,7 +179,8 @@ function recordToPairedItem(record: PairedComputerRecord): PairedComputerItem {
     endpoint: record.address + ':' + record.port,
     isDefault: record.isDefault,
     isOnline: online,
-    lastSeenText: online ? '当前已建立控制连接' : formatLastSeen(record.lastSeenMs)
+    lastSeenText: online ? '当前已建立控制连接' : formatLastSeen(record.lastSeenMs),
+    needsRepairing: record.needsRepairing === true
   };
 }
 
@@ -322,6 +331,9 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
     const record = records[index];
     if (record.address.length > 0 && knownIps.indexOf(record.address) < 0) {
       knownIps.push(record.address);
+    }
+    if (record.needsRepairing === true) {
+      continue;
     }
     if (record.serverId.length > 0 && pairedServerIds.indexOf(record.serverId) < 0) {
       pairedServerIds.push(record.serverId);
@@ -622,7 +634,7 @@ export async function connectComputer(context: common.Context, deviceId: string)
   if (outcome === 'revoked') {
     return {
       success: false,
-      statusText: '该电脑已撤销本机授权，已自动移除失效配对记录，请重新发起连接请求。',
+      statusText: '该电脑端凭证已失效，已标记为「需重新配对」，请在上方重新请求连接、扫码配对或手动删除。',
       isError: true,
       wasRevoked: true
     };
@@ -636,6 +648,35 @@ export async function connectComputer(context: common.Context, deviceId: string)
     };
   }
   return { success: true, statusText: '已建立与该电脑的安全控制连接。', isError: false, wasRevoked: false };
+}
+
+export async function updateComputerAddress(context: common.Context, deviceId: string,
+  rawEndpoint: string, fallbackPort: string = '8443'): Promise<DiscoveryActionResult> {
+  const trimmed = rawEndpoint.trim();
+  let host = trimmed;
+  let port = fallbackPort;
+  const colonIndex = trimmed.indexOf(':');
+  if (colonIndex >= 0) {
+    host = trimmed.substring(0, colonIndex).trim();
+    port = trimmed.substring(colonIndex + 1).trim();
+  }
+  if (host.length === 0 || port.length === 0) {
+    return {
+      success: false,
+      statusText: '请输入有效的 IPv4 地址与端口（如 192.168.1.20:8443）。',
+      isError: true
+    };
+  }
+  const ok: boolean = await controlChannelManager().tryUpdateComputerEndpoint(context, deviceId, host, port, true)
+    .catch((): boolean => false);
+  if (!ok) {
+    return {
+      success: false,
+      statusText: '新地址未能通过该电脑的证书与身份校验，请确认电脑端已启动且 IP:端口 正确。',
+      isError: true
+    };
+  }
+  return { success: true, statusText: '已验证电脑证书身份并更新连接地址。', isError: false };
 }
 
 export function disconnectComputer(deviceId: string): DiscoveryActionResult {
