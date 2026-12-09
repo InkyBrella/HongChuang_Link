@@ -162,7 +162,9 @@ code = (大端 uint32(digest) % 1_000_000) 补零到 6 位
 { "deviceId": "...", "serverId": "...", "deviceName": "我的电脑" }
 ```
 
-未携带凭证、凭证无效或设备已被撤销时返回 `401 { "code": "unauthorized" }`。手机据此在电脑撤销设备或更换身份时及时清理本地记录。
+未携带凭证、凭证无效或设备已被撤销时返回 `401 { "code": "unauthorized" }`。手机收到 `401` 或控制通道的 `revoked` 帧时，只把本地已配对电脑记录标记为 `needsRepairing = true` 并提示用户重新配对或检查，不自动静默删除该配对记录；由用户确认后再重新配对或清理，避免临时网络故障或身份切换造成配对信息丢失。
+
+已配对电脑的 IP 或端口变化时，手机在更新本地 `address` 与 `port` 之前必须先以已保存的 CA 与公钥 PIN 对新端点调用 `GET /v1/devices/self`，并核对返回的 `serverId` 与本地记录一致；只有验证通过才更新地址与端口。端点可来自局域网发现提示，也可由用户手动填写，两条路径都必须经过同样的 CA/PIN 与 `serverId` 校验，不得仅凭新地址自动更新。
 
 ## DELETE /v1/devices/{deviceId}
 
@@ -233,7 +235,7 @@ code = (大端 uint32(digest) % 1_000_000) 补零到 6 位
 
 ## 客户端本地存储
 
-手机端 `DeviceSettingsStore` 保存多台已配对电脑元数据（`deviceId`、`deviceName`、`address`、`port`、`serverId`、`isDefault`、`lastSeenMs`）、`autoScanEnabled`（默认 `true`）与 `autoConnectMode`（默认 `defaultOnly`）。`PairingAsset` 在保持既有单设备 `savePairing` / `loadStoredPairing` / `loadPairingSummary` / `canSavePairing` 兼容的前提下，按 `deviceId` 保存与删除多套凭证，并读取/切换默认电脑，确保上传与下载面板继续无缝使用默认或指定电脑。
+手机端 `DeviceSettingsStore` 保存多台已配对电脑元数据（`deviceId`、`deviceName`、`address`、`port`、`serverId`、`isDefault`、`lastSeenMs`、`needsRepairing`）、`autoScanEnabled`（默认 `true`）与 `autoConnectMode`（默认 `defaultOnly`）。收到 `401` 或 `revoked` 时把对应记录的 `needsRepairing` 置为 `true` 并提示用户，不自动删除；用户重新配对或确认后才清除该标记。地址或端口变化时，只有先用已保存的 CA 与公钥 PIN 验证新端点 `GET /v1/devices/self` 且 `serverId` 一致后才更新保存的 `address` 与 `port`。`PairingAsset` 在保持既有单设备 `savePairing` / `loadStoredPairing` / `loadPairingSummary` / `canSavePairing` 兼容的前提下，按 `deviceId` 保存与删除多套凭证，并读取/切换默认电脑，确保上传与下载面板继续无缝使用默认或指定电脑。
 
 ## 手工联调
 

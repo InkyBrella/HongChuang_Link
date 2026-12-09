@@ -1092,6 +1092,18 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
                 new Uri(restartedOrigin, "/v1/devices/self"), dedupCred2), token);
             Require(freshSelf.Status == HttpStatusCode.OK, "new credential for same clientInstanceId succeeds");
 
+            // 3A-C7: an offline legacy device without clientInstanceId at a given IP is NOT deleted when a
+            // different phone happens to reuse that same DHCP IP address.
+            var legacyAdded = restartedDevices.AddDevice("旧扫码手机", "harmonyos", "10.0.0.88", clientInstanceId: null)
+                ?? throw new InvalidOperationException("Failed: add legacy device without clientInstanceId");
+            var countWithLegacy = restartedDevices.GetDevices().Count;
+            var newAtSameIp = restartedDevices.AddDevice("新手机同IP", "harmonyos", "10.0.0.88", "hm-new-phone-0099")
+                ?? throw new InvalidOperationException("Failed: add new device at same IP");
+            Require(restartedDevices.GetDevices().Count == countWithLegacy + 1 &&
+                restartedDevices.FindDeviceIdByCredential(legacyAdded.Credential) == legacyAdded.DeviceId &&
+                restartedDevices.FindDeviceIdByCredential(newAtSameIp.Credential) == newAtSameIp.DeviceId,
+                "3A-C7 same IP address never deletes an unrelated offline device");
+
             await restartedApp.StopAsync(token);
         }
 

@@ -431,17 +431,18 @@ public sealed class DeviceStore : IDisposable
     }
 
     /// <summary>
-    /// Removes existing entries that represent the same physical phone (matching client instance id, or an
-    /// offline entry matching the same IP) and reports whether any of them was the default device.
+    /// Removes entries that represent the same physical phone, matched solely by the client instance id, and
+    /// reports whether any of them was the default device. The IP address is deliberately never used as device
+    /// identity, because DHCP can reassign an address to a different phone.
     /// </summary>
-    private (List<DeviceEntry> Removed, bool InheritDefault) DetachSupersededLocked(string cleanClient, string? normIp)
+    private (List<DeviceEntry> Removed, bool InheritDefault) DetachSupersededLocked(string cleanClient,
+        string? normIp)
     {
-        var oldItems = _state.Devices
-            .Where(device =>
-                string.Equals(device.ClientInstanceId, cleanClient, StringComparison.Ordinal) ||
-                (device.ClientInstanceId is null && normIp is not null &&
-                 string.Equals(device.LastKnownIp, normIp, StringComparison.Ordinal) && !device.IsOnline))
-            .ToList();
+        var oldItems = string.IsNullOrEmpty(cleanClient)
+            ? []
+            : _state.Devices
+                .Where(device => string.Equals(device.ClientInstanceId, cleanClient, StringComparison.Ordinal))
+                .ToList();
         var inheritDefault = oldItems.Any(device => device.IsDefault);
         foreach (var old in oldItems)
         {
