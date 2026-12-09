@@ -134,6 +134,9 @@ Console.WriteLine("PASS: A running persistent host reissues its server certifica
 await RunAsymmetricAuthAndTicketTestsAsync(token);
 Console.WriteLine("PASS: Asymmetric P-256 device authentication, challenge replay protection, single-use WS tickets, and server proof pinning.");
 
+await RunBatch5SecurityBoundaryTestsAsync(token);
+Console.WriteLine("PASS: TLS 1.3 enforcement, zero leaked key containers, MOTW Zone.Identifier, QR operator confirmation, and discovery bounds.");
+
 if (OperatingSystem.IsWindows())
 {
     H264DecoderTests.Run();
@@ -2023,6 +2026,198 @@ static async Task RunAsymmetricAuthAndTicketTestsAsync(CancellationToken token)
         Require(devices.Revoke(deviceId), "B-S1: revoke asymmetric device");
         var revokedSelf = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/devices/self"), sessionToken), token);
         Require(revokedSelf.Status == HttpStatusCode.Unauthorized, "B-S1: revoking device immediately invalidates active sessionToken");
+
+        await app.StopAsync(token);
+        devices.Dispose();
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
+
+static async Task RunBatch5SecurityBoundaryTestsAsync(CancellationToken token)
+{
+    Require(LanDiscoveryService.DiscoveredWindow == TimeSpan.FromSeconds(30),
+        "3A-N3: discovery window unified to 30 seconds");
+    Require(LanDiscoveryService.MaxDiscoveredEntries == 32 && LanDiscoveryService.MaxEntriesPerSourceIp == 4,
+        "3A-S5: discovery cache bounds configured");
+
+    // B-S6: verify creating & disposing server identities does not leak key container files in Crypto\Keys.
+    if (OperatingSystem.IsWindows())
+    {
+        var keysDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Microsoft", "Crypto", "Keys");
+        var beforeKeys = Directory.Exists(keysDir)
+            ? Directory.GetFiles(keysDir).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tempState = Directory.CreateTempSubdirectory("hcl-keyleak-").FullName;
+        try
+        {
+            var leakClock = new ShiftedClock();
+            for (var i = 0; i < 3; i++)
+            {
+                using var tempIdentity = ProbeIdentity.CreateForPairing(IPAddress.Loopback);
+                _ = tempIdentity.ServerCertificate;
+            }
+
+            using (var persistentIdentity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, tempState, leakClock))
+            {
+                _ = persistentIdentity.GetCurrentServerCertificate();
+                leakClock.Advance(TimeSpan.FromHours(12));
+                _ = persistentIdentity.GetCurrentServerCertificate();
+                leakClock.Advance(TimeSpan.FromHours(12));
+                _ = persistentIdentity.GetCurrentServerCertificate();
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempState, recursive: true);
+        }
+
+        var afterKeys = Directory.Exists(keysDir)
+            ? Directory.GetFiles(keysDir).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        afterKeys.ExceptWith(beforeKeys);
+        Require(afterKeys.Count == 0, $"B-S6: zero leaked key containers in Crypto\\Keys (leaked {afterKeys.Count})");
+    }
+
+    var root = Directory.CreateTempSubdirectory("hcl-batch5-").FullName;
+    try
+    {
+        var stateDir = Path.Combine(root, "state");
+        var clock = new ShiftedClock();
+        using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, clock);
+        var devices = new DeviceStore(stateDir, clock);
+        var pairRequests = new PairRequestStore(clock);
+        var control = new ControlChannelHub();
+        using var shares = new ShareStore();
+        var pairing = new PairingSession(clock) { RequireOperatorApproval = true };
+        pairing.ResetPairedForMultiDevice();
+        var sessions = new DeviceSessionAuth(clock);
+
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "批次5安全测试电脑",
+            Devices = devices,
+            PairRequests = pairRequests,
+            Control = control,
+            Shares = shares,
+            StorageRoot = root,
+            Pairing = pairing,
+            Sessions = sessions
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+
+        // B-S5: TLS 1.2 handshake MUST be rejected; TLS 1.3 succeeds.
+        using (var tls12Handler = CreateHandler(identity.Authority))
+        {
+            tls12Handler.SslOptions.EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls12;
+            using var tls12Client = new HttpClient(tls12Handler);
+            await RejectTlsAsync(() => tls12Client.GetStringAsync(new Uri(origin, "/v1/health"), token),
+                "B-S5: TLS 1.2 must be rejected when server enforces TLS 1.3");
+        }
+
+        using var client = new HttpClient(CreateHandler(identity.Authority));
+        var health = await client.GetStringAsync(new Uri(origin, "/v1/health"), token);
+        Require(Field(health, "status") == "ok", "B-S5: TLS 1.3 health check succeeds");
+
+        // B-S2: QR redemption with RequireOperatorApproval=true returns 202 pending and does NOT record device until approved.
+        var qrJson = pairing.Issue(origin.ToString().TrimEnd('/'), identity.CaDerBase64, identity.ServerPublicKeyPin)!;
+        var qrToken = Field(qrJson, "token")!;
+        using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var phoneSpki = Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo());
+        var redeemResp = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/pair"))
+        {
+            Content = JsonBody(new
+            {
+                token = qrToken,
+                clientName = "扫码待确认手机",
+                clientInstanceId = "qr-approval-1",
+                clientPublicKey = phoneSpki
+            })
+        }, token);
+        Require(redeemResp.Status == HttpStatusCode.Accepted && Field(redeemResp.Body, "status") == "pending",
+            "B-S2: QR redemption returns 202 pending when RequireOperatorApproval is enabled");
+        Require(devices.GetDevices().Count == 0,
+            "B-S2: unapproved QR scan must not enter durable DeviceStore");
+
+        var redemptionId = Field(redeemResp.Body, "redemptionId")!;
+        var rPollToken = Field(redeemResp.Body, "pollToken")!;
+        var pendingApproval = pairing.GetPendingApproval();
+        Require(pendingApproval is not null && pendingApproval.RedemptionId == redemptionId &&
+            pendingApproval.ClientName == "扫码待确认手机", "B-S2: host exposes pending QR approval info");
+
+        // Wrong poll token gets 403.
+        var wrongPollMsg = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/redemptions/{redemptionId}"));
+        wrongPollMsg.Headers.Add("X-Pair-Token", "wrong-token");
+        Require((await SendAsync(client, wrongPollMsg, token)).Status == HttpStatusCode.Forbidden,
+            "B-S2: QR redemption poll rejects wrong X-Pair-Token");
+
+        // Operator approves -> recorded in DeviceStore -> phone poll observes "approved".
+        var approved = pairing.ApprovePending(redemptionId);
+        Require(approved is not null, "B-S2: operator approves pending QR scan");
+        Require(devices.RecordDevice(approved!.Value.DeviceId, approved.Value.Credential, approved.Value.ClientName,
+            "harmonyos", approved.Value.RemoteIp, approved.Value.ClientInstanceId, approved.Value.ClientPublicKey),
+            "B-S2: approved QR device recorded in DeviceStore");
+        pairing.ResetPairedForMultiDevice();
+
+        var okPollMsg = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/redemptions/{redemptionId}"));
+        okPollMsg.Headers.Add("X-Pair-Token", rPollToken);
+        var okPoll = await SendAsync(client, okPollMsg, token);
+        Require(okPoll.Status == HttpStatusCode.OK && Field(okPoll.Body, "status") == "approved" &&
+            Field(okPoll.Body, "credential") is null, "B-S2: approved asymmetric QR poll returns approved without plaintext credential");
+
+        // Operator rejection path.
+        var qrJson2 = pairing.Issue(origin.ToString().TrimEnd('/'), identity.CaDerBase64, identity.ServerPublicKeyPin)!;
+        var redeem2 = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/pair"))
+        {
+            Content = JsonBody(new { token = Field(qrJson2, "token")!, clientName = "陌生偷拍手机" })
+        }, token);
+        var redId2 = Field(redeem2.Body, "redemptionId")!;
+        var pollTok2 = Field(redeem2.Body, "pollToken")!;
+        Require(pairing.RejectPending(redId2), "B-S2: operator rejects unknown QR scan");
+        var rejPollMsg = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/redemptions/{redId2}"));
+        rejPollMsg.Headers.Add("X-Pair-Token", pollTok2);
+        var rejPoll = await SendAsync(client, rejPollMsg, token);
+        Require(rejPoll.Status == HttpStatusCode.OK && Field(rejPoll.Body, "status") == "rejected" &&
+            devices.GetDevices().Count == 1, "B-S2: rejected QR scan stays out of DeviceStore");
+
+        // B-S8: upload file via asymmetric session and verify Windows NTFS :Zone.Identifier ADS is written on inbox file.
+        var cNonce = RandomNumberGenerator.GetBytes(32);
+        var chal = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/challenge"))
+        {
+            Content = JsonBody(new { deviceId = approved.Value.DeviceId, clientNonce = Convert.ToHexString(cNonce).ToLowerInvariant() })
+        }, token);
+        var sNonce = Convert.FromHexString(Field(chal.Body, "serverNonce")!);
+        var cliTrans = DeviceSessionAuth.BuildClientChallengeTranscript(approved.Value.DeviceId, cNonce, sNonce,
+            Convert.FromBase64String(identity.ServerPublicKeyPin));
+        var sig = Convert.ToBase64String(phoneKey.SignData(cliTrans, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence));
+        var sess = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+        {
+            Content = JsonBody(new { challengeId = Field(chal.Body, "challengeId")!, deviceId = approved.Value.DeviceId, signature = sig })
+        }, token);
+        var bearer = Field(sess.Body, "sessionToken")!;
+
+        var payloadBytes = "motw-test-payload"u8.ToArray();
+        var createUp = await SendAsync(client, Authorized(HttpMethod.Post, new Uri(origin, "/v1/uploads"), bearer,
+            JsonBody(new { requestId = RequestId(), fileName = "motw.txt", size = payloadBytes.Length, sha256 = Sha256(payloadBytes) })), token);
+        Require(createUp.Status == HttpStatusCode.Created, "B-S8: upload created");
+        var upId = Field(createUp.Body, "uploadId")!;
+        var putUp = await PutChunkAsync(client, origin, bearer, upId, 0, payloadBytes, 0, payloadBytes.Length, token);
+        Require(putUp.Status == HttpStatusCode.OK, "B-S8: chunk uploaded");
+        var doneUp = await SendAsync(client, Authorized(HttpMethod.Post, new Uri(origin, $"/v1/uploads/{upId}/complete"), bearer), token);
+        Require(doneUp.Status == HttpStatusCode.OK, "B-S8: upload completed");
+
+        if (OperatingSystem.IsWindows())
+        {
+            var adsPath = Path.Combine(root, "inbox", "motw.txt") + ":Zone.Identifier";
+            Require(File.Exists(Path.Combine(root, "inbox", "motw.txt")), "B-S8: inbox file exists");
+            var adsText = await File.ReadAllTextAsync(adsPath, token);
+            Require(adsText.Contains("ZoneId=3", StringComparison.Ordinal), "B-S8: Mark-of-the-Web ZoneId=3 present on inbox file");
+        }
 
         await app.StopAsync(token);
         devices.Dispose();

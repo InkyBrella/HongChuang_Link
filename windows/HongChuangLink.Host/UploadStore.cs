@@ -306,6 +306,7 @@ public sealed class UploadStore : IDisposable
                 {
                     File.Move(dataPath, destination);
                     moved = true;
+                    TryWriteMarkOfTheWeb(destination);
                 }
                 catch (IOException) when (File.Exists(destination))
                 {
@@ -566,6 +567,24 @@ public sealed class UploadStore : IDisposable
             File.Delete(path);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private static void TryWriteMarkOfTheWeb(string destinationPath)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            var content = "[ZoneTransfer]\r\nZoneId=3\r\n"u8.ToArray();
+            File.WriteAllBytes(destinationPath + ":Zone.Identifier", content);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or NotSupportedException
+                                       or ArgumentException)
         {
         }
     }

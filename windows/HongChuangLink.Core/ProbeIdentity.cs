@@ -141,7 +141,7 @@ public sealed class ProbeIdentity : IDisposable
                 var renewed = IssueServerCertificate(Authority, _serverKey, _address, now);
 
                 // A handshake in flight may still hold the outgoing certificate, so it is released one renewal later.
-                _previousServerCertificate?.Dispose();
+                DisposeServerCertificate(_previousServerCertificate);
                 _previousServerCertificate = _serverCertificate;
                 _serverCertificate = renewed;
             }
@@ -256,7 +256,8 @@ public sealed class ProbeIdentity : IDisposable
                 var pfx = Dpapi.Unprotect(protectedBytes);
                 try
                 {
-                    return X509CertificateLoader.LoadPkcs12(pfx, string.Empty, X509KeyStorageFlags.Exportable);
+                    return X509CertificateLoader.LoadPkcs12(pfx, string.Empty,
+                        X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
                 }
                 finally
                 {
@@ -288,7 +289,8 @@ public sealed class ProbeIdentity : IDisposable
             var encrypted = Dpapi.Protect(plainPfx);
             StateFile.WriteAtomically(path, encrypted);
             CryptographicOperations.ZeroMemory(encrypted);
-            return X509CertificateLoader.LoadPkcs12(plainPfx, string.Empty, X509KeyStorageFlags.Exportable);
+            return X509CertificateLoader.LoadPkcs12(plainPfx, string.Empty,
+                X509KeyStorageFlags.Exportable | X509KeyStorageFlags.EphemeralKeySet);
         }
         finally
         {
@@ -389,7 +391,8 @@ public sealed class ProbeIdentity : IDisposable
                 serverEc is not null ? server.CopyWithPrivateKey(serverEc) : server.CopyWithPrivateKey(serverRsa!), serverId);
         }
 
-        // Schannel needs a key container during the handshake. The imported key is tied to certificate disposal.
+        // Schannel requires a CNG key container handle during the TLS handshake; the temporary container is
+        // explicitly deleted when the certificate is rotated or the identity is disposed.
         using var withKey = serverEc is not null ? server.CopyWithPrivateKey(serverEc) : server.CopyWithPrivateKey(serverRsa!);
         var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var pfx = withKey.Export(X509ContentType.Pfx, password);
@@ -404,6 +407,46 @@ public sealed class ProbeIdentity : IDisposable
         }
     }
 
+    private static void DisposeServerCertificate(X509Certificate2? certificate)
+    {
+        if (certificate is null)
+        {
+            return;
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                if (certificate.GetECDsaPrivateKey() is ECDsaCng ecCng)
+                {
+                    using (ecCng)
+                    {
+                        if (!ecCng.Key.IsEphemeral)
+                        {
+                            ecCng.Key.Delete();
+                        }
+                    }
+                }
+                else if (certificate.GetRSAPrivateKey() is RSACng rsaCng)
+                {
+                    using (rsaCng)
+                    {
+                        if (!rsaCng.Key.IsEphemeral)
+                        {
+                            rsaCng.Key.Delete();
+                        }
+                    }
+                }
+            }
+            catch (CryptographicException)
+            {
+            }
+        }
+
+        certificate.Dispose();
+    }
+
     public void Dispose()
     {
         lock (_certificateGate)
@@ -414,8 +457,8 @@ public sealed class ProbeIdentity : IDisposable
             }
 
             _disposed = true;
-            _previousServerCertificate?.Dispose();
-            _serverCertificate.Dispose();
+            DisposeServerCertificate(_previousServerCertificate);
+            DisposeServerCertificate(_serverCertificate);
             _serverKey?.Dispose();
         }
 

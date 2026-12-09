@@ -31,6 +31,10 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public string StatusMessage { get; private set; } = "M0 诊断宿主未运行。可按需启动以供手机开发诊断页联调。";
     public PairingSession? Pairing { get; private set; }
 
+    public bool IsPublicNetwork { get; private set; }
+
+    public string LastApprovedQrDeviceNotice { get; private set; } = string.Empty;
+
     /// <summary>
     /// Not empty when the last start found an identity file or the paired-device table unreadable. Existing
     /// pairings are lost in that case, so the text tells the user to pair again. It is also appended to
@@ -151,6 +155,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 {
                     var storageRoot = Path.GetFullPath(receiveRoot!);
                     Directory.CreateDirectory(storageRoot);
+                    pairing.RequireOperatorApproval = true;
+                    var isPublic = NetworkCategoryDetector.IsBoundInterfacePublic(address);
+                    IsPublicNetwork = isPublic;
                     identity = ProbeIdentity.CreateOrLoadPersistent(address, _stateDirectory);
                     deviceStore = new DeviceStore(_stateDirectory);
                     pairRequests = new PairRequestStore();
@@ -171,7 +178,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                         () => deviceStore?.AutoScanEnabled ?? false,
                         () => deviceStore?.GetDevices().Where(d => !string.IsNullOrEmpty(d.LastKnownIp))
                             .Select(d => d.LastKnownIp!).Distinct().ToArray() ?? [],
-                        () => deviceStore?.GetPairedIdentifiers() ?? []);
+                        () => deviceStore?.GetPairedIdentifiers() ?? [],
+                        boundAddress: address, allowActiveBroadcast: () => !IsPublicNetwork);
                     control.StateChanged += RaiseDevicesStateChanged;
                     deviceStore.StateChanged += RaiseDevicesStateChanged;
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;
@@ -197,7 +205,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     HasAuthorizedPairedDevice
                         ? $"文件接收会话：{EndpointText}（已恢复已配对设备）"
                         : $"文件接收会话：{EndpointText}（等待配对）";
-                StateWarning = DescribeStateWarning(identity, deviceStore);
+                StateWarning = DescribeStateWarning(identity, deviceStore, IsPublicNetwork);
                 if (StateWarning.Length > 0)
                 {
                     StatusMessage = $"{StatusMessage} {StateWarning}";
@@ -286,6 +294,50 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public IReadOnlyList<PendingPairRequestInfo> GetPendingPairRequests() =>
         _pairRequests?.GetPending() ?? [];
+
+    public PairingSession.PendingQrApprovalInfo? GetPendingQrApproval() => Pairing?.GetPendingApproval();
+
+    public async Task<bool> ApproveQrPairingAsync(string redemptionId, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (Pairing is null || _deviceStore is null)
+            {
+                return false;
+            }
+
+            var approved = Pairing.ApprovePending(redemptionId);
+            if (approved is not { } info)
+            {
+                return false;
+            }
+
+            _deviceStore.RecordDevice(info.DeviceId, info.Credential, info.ClientName, "harmonyos", info.RemoteIp,
+                info.ClientInstanceId, info.ClientPublicKey);
+            Pairing.ResetPairedForMultiDevice();
+            LastApprovedQrDeviceNotice = $"已确认新增扫码设备：{info.ClientName}（{info.RemoteIp}）";
+            StatusMessage = $"文件接收会话：{EndpointText}（{LastApprovedQrDeviceNotice}）";
+            _control?.NotifyDevicesChanged();
+            RaiseDevicesStateChanged();
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public bool RejectQrPairing(string redemptionId)
+    {
+        if (Pairing?.RejectPending(redemptionId) == true)
+        {
+            RaiseDevicesStateChanged();
+            return true;
+        }
+
+        return false;
+    }
 
     public async Task<bool> ApprovePairRequestAsync(string requestId, CancellationToken cancellationToken = default)
     {
@@ -538,7 +590,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         }
     }
 
-    private static string DescribeStateWarning(ProbeIdentity identity, DeviceStore? deviceStore)
+    private static string DescribeStateWarning(ProbeIdentity identity, DeviceStore? deviceStore, bool isPublicNetwork)
     {
         var parts = new List<string>();
         if (identity.ReplacedIdentityFiles.Count > 0)
@@ -549,6 +601,11 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         if (deviceStore is { StateWasUnreadable: true })
         {
             parts.Add("已配对设备表无法读取，已从空表开始，原文件会另存保留");
+        }
+
+        if (isPublicNetwork)
+        {
+            parts.Add("当前网络在\"Windows\"中被识别为「公用网络」：已自动抑制周期局域网广播，建议仅在受信任的「专用网络」中开放防火墙与配对");
         }
 
         return parts.Count == 0
@@ -607,6 +664,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         _boundPort = 0;
         EndpointText = "未启动";
         StateWarning = string.Empty;
+        IsPublicNetwork = false;
+        LastApprovedQrDeviceNotice = string.Empty;
         CaDerBase64 = string.Empty;
         ServerPublicKeyPin = string.Empty;
 

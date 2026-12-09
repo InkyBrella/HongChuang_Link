@@ -16,8 +16,13 @@ namespace HongChuangLink.Host;
 public sealed class LanDiscoveryService : IDisposable
 {
     public const int DiscoveryPort = 45876;
-    public static TimeSpan DiscoveredWindow { get; } = TimeSpan.FromSeconds(12);
+    public const int MaxDiscoveredEntries = 32;
+    public const int MaxEntriesPerSourceIp = 4;
+    public static TimeSpan DiscoveredWindow { get; } = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan BroadcastInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ProbeReplyInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan NotifyInterval = TimeSpan.FromMilliseconds(500);
+    private const int MaxProbeReplySources = 64;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly object _gate = new();
@@ -26,20 +31,26 @@ public sealed class LanDiscoveryService : IDisposable
     private readonly Func<bool> _autoScanEnabled;
     private readonly Func<IReadOnlyList<string>> _knownIpAddresses;
     private readonly Func<IReadOnlyList<string>> _pairedDeviceIds;
+    private readonly IPAddress? _boundAddress;
+    private readonly Func<bool>? _allowActiveBroadcast;
     private readonly string _instanceId;
     private readonly string _deviceName;
     private readonly int _httpsPort;
     private readonly ConcurrentDictionary<string, BeaconEntry> _received = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<IPAddress, DateTimeOffset> _lastProbeReplyUtc = new();
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     private UdpClient? _listener;
     private UdpClient? _broadcaster;
+    private int _notifyScheduled;
+    private long _lastNotifyTicks;
 
     public event Action? DiscoveredChanged;
 
     public LanDiscoveryService(string instanceId, string deviceName, int httpsPort, Func<bool> autoScanEnabled,
         Func<IReadOnlyList<string>> knownIpAddresses, Func<IReadOnlyList<string>> pairedDeviceIds,
-        TimeProvider? clock = null, ILogger? logger = null)
+        TimeProvider? clock = null, ILogger? logger = null, IPAddress? boundAddress = null,
+        Func<bool>? allowActiveBroadcast = null)
     {
         _instanceId = instanceId;
         _deviceName = deviceName;
@@ -49,7 +60,12 @@ public sealed class LanDiscoveryService : IDisposable
         _pairedDeviceIds = pairedDeviceIds;
         _clock = clock ?? TimeProvider.System;
         _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+        _boundAddress = boundAddress;
+        _allowActiveBroadcast = allowActiveBroadcast;
     }
+
+    private bool HasBoundAddress =>
+        _boundAddress is not null && !IPAddress.Any.Equals(_boundAddress) && !IPAddress.IsLoopback(_boundAddress);
 
     public bool IsRunning => _listener is not null;
 
@@ -73,6 +89,11 @@ public sealed class LanDiscoveryService : IDisposable
                 var broadcaster = new UdpClient(AddressFamily.InterNetwork);
                 broadcaster.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 broadcaster.EnableBroadcast = true;
+                if (HasBoundAddress)
+                {
+                    broadcaster.Client.Bind(new IPEndPoint(_boundAddress!, 0));
+                }
+
                 _broadcaster = broadcaster;
             }
             catch (Exception error) when (error is SocketException or IOException)
@@ -113,6 +134,9 @@ public sealed class LanDiscoveryService : IDisposable
         _broadcaster = null;
         cts?.Dispose();
         _received.Clear();
+        _lastProbeReplyUtc.Clear();
+        Interlocked.Exchange(ref _notifyScheduled, 0);
+        Interlocked.Exchange(ref _lastNotifyTicks, 0);
     }
 
     public IReadOnlyList<DiscoveredLanDevice> GetDiscoveredDevices()
@@ -139,7 +163,8 @@ public sealed class LanDiscoveryService : IDisposable
     /// <summary>
     /// Immediately broadcasts a beacon and sends unicast probes to known device addresses.
     /// </summary>
-    public Task ScanNowAsync(CancellationToken cancellationToken = default) => BroadcastAsync(cancellationToken);
+    public Task ScanNowAsync(CancellationToken cancellationToken = default) =>
+        BroadcastAsync(cancellationToken, manualScan: true);
 
     /// <summary>
     /// Sends connect-wake frames (unicast to the target and broadcast to the LAN) to prompt the device to open
@@ -210,7 +235,7 @@ public sealed class LanDiscoveryService : IDisposable
             {
                 if (_autoScanEnabled())
                 {
-                    await BroadcastAsync(cancellationToken);
+                    await BroadcastAsync(cancellationToken, manualScan: false);
                 }
 
                 await ReceiveLoopAsync(cancellationToken);
@@ -234,7 +259,7 @@ public sealed class LanDiscoveryService : IDisposable
         }
     }
 
-    private async Task BroadcastAsync(CancellationToken cancellationToken)
+    private async Task BroadcastAsync(CancellationToken cancellationToken, bool manualScan = false)
     {
         var broadcaster = _broadcaster;
         if (broadcaster is null)
@@ -242,15 +267,19 @@ public sealed class LanDiscoveryService : IDisposable
             return;
         }
 
-        var beacon = BuildBeaconBytes();
-        foreach (var endpoint in GetBroadcastEndpoints())
+        var allowBroadcast = manualScan || _allowActiveBroadcast is null || _allowActiveBroadcast();
+        if (allowBroadcast)
         {
-            try
+            var beacon = BuildBeaconBytes();
+            foreach (var endpoint in GetBroadcastEndpoints())
             {
-                await broadcaster.SendAsync(beacon, endpoint, cancellationToken);
-            }
-            catch (Exception error) when (error is SocketException or IOException or ObjectDisposedException)
-            {
+                try
+                {
+                    await broadcaster.SendAsync(beacon, endpoint, cancellationToken);
+                }
+                catch (Exception error) when (error is SocketException or IOException or ObjectDisposedException)
+                {
+                }
             }
         }
 
@@ -329,25 +358,26 @@ public sealed class LanDiscoveryService : IDisposable
             return;
         }
 
+        if (HasBoundAddress && !IsSameSubnetOrKnown(result.RemoteEndPoint.Address))
+        {
+            return;
+        }
+
         if (string.Equals(frame.Type, "hcl_bye", StringComparison.Ordinal))
         {
-            if (_received.TryRemove(frame.InstanceId!, out _))
-            {
-                NotifyDiscoveredChanged();
-            }
-
+            // A bye from an unauthenticated peer must not hide real devices; entries expire on their own.
             return;
         }
 
         if (string.Equals(frame.Type, "hcl_probe", StringComparison.Ordinal))
         {
-            _ = ReplyBeaconAsync(result.RemoteEndPoint, cancellationToken);
+            ReplyBeaconIfDue(result.RemoteEndPoint, cancellationToken);
 
             // A probe that also carries the sender's identity describes a HarmonyOS phone client with no
             // HTTPS server of its own, so record it for the UI without requiring a reachable port.
             if (!string.IsNullOrWhiteSpace(frame.DeviceName))
             {
-                _received[frame.InstanceId!] = new BeaconEntry
+                RecordBeacon(new BeaconEntry
                 {
                     InstanceId = frame.InstanceId!,
                     DeviceName = CleanName(frame.DeviceName),
@@ -357,8 +387,7 @@ public sealed class LanDiscoveryService : IDisposable
                     IpAddress = result.RemoteEndPoint.Address.ToString(),
                     HttpsPort = frame.HttpsPort is >= 1 and <= 65535 ? frame.HttpsPort : 0,
                     LastSeenUtc = _clock.GetUtcNow()
-                };
-                NotifyDiscoveredChanged();
+                });
             }
 
             return;
@@ -375,7 +404,7 @@ public sealed class LanDiscoveryService : IDisposable
             return;
         }
 
-        _received[frame.InstanceId!] = new BeaconEntry
+        RecordBeacon(new BeaconEntry
         {
             InstanceId = frame.InstanceId!,
             DeviceName = CleanName(frame.DeviceName),
@@ -383,11 +412,216 @@ public sealed class LanDiscoveryService : IDisposable
             IpAddress = result.RemoteEndPoint.Address.ToString(),
             HttpsPort = frame.HttpsPort,
             LastSeenUtc = _clock.GetUtcNow()
-        };
+        });
+    }
+
+    private void RecordBeacon(BeaconEntry entry)
+    {
+        var now = entry.LastSeenUtc;
+
+        if (!_received.ContainsKey(entry.InstanceId))
+        {
+            var fromSameIp = _received.Values.Count(existing => existing.IpAddress == entry.IpAddress);
+            if (fromSameIp >= MaxEntriesPerSourceIp)
+            {
+                var oldestFromIp = _received.Values
+                    .Where(existing => existing.IpAddress == entry.IpAddress)
+                    .OrderBy(existing => existing.LastSeenUtc)
+                    .FirstOrDefault();
+                if (oldestFromIp is not null)
+                {
+                    _received.TryRemove(oldestFromIp.InstanceId, out _);
+                }
+            }
+
+            if (_received.Count >= MaxDiscoveredEntries)
+            {
+                foreach (var stale in _received.Values.Where(existing => now - existing.LastSeenUtc > DiscoveredWindow))
+                {
+                    _received.TryRemove(stale.InstanceId, out _);
+                }
+
+                while (_received.Count >= MaxDiscoveredEntries)
+                {
+                    var oldest = _received.Values.OrderBy(existing => existing.LastSeenUtc).FirstOrDefault();
+                    if (oldest is null || !_received.TryRemove(oldest.InstanceId, out _))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        _received[entry.InstanceId] = entry;
         NotifyDiscoveredChanged();
     }
 
+    private void ReplyBeaconIfDue(IPEndPoint remote, CancellationToken cancellationToken)
+    {
+        var now = _clock.GetUtcNow();
+        var address = remote.Address;
+
+        if (_lastProbeReplyUtc.TryGetValue(address, out var last) && now - last < ProbeReplyInterval)
+        {
+            return;
+        }
+
+        _lastProbeReplyUtc[address] = now;
+
+        if (_lastProbeReplyUtc.Count > MaxProbeReplySources)
+        {
+            foreach (var pair in _lastProbeReplyUtc)
+            {
+                if (now - pair.Value >= ProbeReplyInterval)
+                {
+                    _lastProbeReplyUtc.TryRemove(pair.Key, out _);
+                }
+            }
+
+            while (_lastProbeReplyUtc.Count > MaxProbeReplySources)
+            {
+                var oldest = _lastProbeReplyUtc.OrderBy(pair => pair.Value).Select(pair => pair.Key).FirstOrDefault();
+                if (oldest is null || !_lastProbeReplyUtc.TryRemove(oldest, out _))
+                {
+                    break;
+                }
+            }
+        }
+
+        _ = ReplyBeaconAsync(remote, cancellationToken);
+    }
+
+    private bool IsSameSubnetOrKnown(IPAddress remote)
+    {
+        if (_knownIpAddresses().Any(ip => IPAddress.TryParse(ip, out var known) && known.Equals(remote)))
+        {
+            return true;
+        }
+
+        if (_boundAddress is null)
+        {
+            return false;
+        }
+
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (nic.OperationalStatus != OperationalStatus.Up)
+            {
+                continue;
+            }
+
+            var properties = nic.GetIPProperties();
+            var ownsBound = properties.UnicastAddresses.Any(unicast => unicast.Address.Equals(_boundAddress));
+            if (!ownsBound)
+            {
+                continue;
+            }
+
+            foreach (var unicast in properties.UnicastAddresses)
+            {
+                if (unicast.Address.AddressFamily != AddressFamily.InterNetwork ||
+                    unicast.PrefixLength is < 0 or > 32)
+                {
+                    continue;
+                }
+
+                if (InSameSubnet(unicast.Address, remote, unicast.PrefixLength))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return false;
+    }
+
+    private static bool InSameSubnet(IPAddress local, IPAddress remote, int prefixLength)
+    {
+        if (local.AddressFamily != AddressFamily.InterNetwork ||
+            remote.AddressFamily != AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
+        var mask = PrefixToMask(prefixLength);
+        if (mask is null)
+        {
+            return false;
+        }
+
+        var localBytes = local.GetAddressBytes();
+        var remoteBytes = remote.GetAddressBytes();
+        for (var i = 0; i < 4; i++)
+        {
+            if ((localBytes[i] & mask[i]) != (remoteBytes[i] & mask[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private void NotifyDiscoveredChanged()
+    {
+        var now = _clock.GetUtcNow();
+        var nowTicks = now.UtcDateTime.Ticks;
+        var lastTicks = Interlocked.Read(ref _lastNotifyTicks);
+        var elapsed = nowTicks - lastTicks;
+        if (lastTicks == 0 || elapsed >= NotifyInterval.Ticks)
+        {
+            Interlocked.Exchange(ref _lastNotifyTicks, nowTicks);
+            Interlocked.Exchange(ref _notifyScheduled, 0);
+            RaiseDiscoveredChanged();
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _notifyScheduled, 1, 0) == 0)
+        {
+            _ = NotifyTrailingAsync(SafeNotifyToken());
+        }
+    }
+
+    private CancellationToken SafeNotifyToken()
+    {
+        try
+        {
+            return _loopCts?.Token ?? CancellationToken.None;
+        }
+        catch (ObjectDisposedException)
+        {
+            return CancellationToken.None;
+        }
+    }
+
+    private async Task NotifyTrailingAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(NotifyInterval, cancellationToken);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        if (Interlocked.Exchange(ref _notifyScheduled, 0) == 0)
+        {
+            return;
+        }
+
+        if (_loopCts is null)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _lastNotifyTicks, _clock.GetUtcNow().UtcDateTime.Ticks);
+        RaiseDiscoveredChanged();
+    }
+
+    private void RaiseDiscoveredChanged()
     {
         try
         {
@@ -431,8 +665,71 @@ public sealed class LanDiscoveryService : IDisposable
         version = 1
     }, JsonOptions);
 
-    private static IEnumerable<IPEndPoint> GetBroadcastEndpoints()
+    private IEnumerable<IPEndPoint> GetBroadcastEndpoints()
     {
+        if (HasBoundAddress)
+        {
+            var bound = _boundAddress!;
+            var matched = false;
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up)
+                {
+                    continue;
+                }
+
+                var properties = nic.GetIPProperties();
+                if (!properties.UnicastAddresses.Any(unicast => unicast.Address.Equals(bound)))
+                {
+                    continue;
+                }
+
+                matched = true;
+                var emitted = false;
+                foreach (var unicast in properties.UnicastAddresses)
+                {
+                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork ||
+                        unicast.PrefixLength is < 0 or > 32)
+                    {
+                        continue;
+                    }
+
+                    var mask = PrefixToMask(unicast.PrefixLength);
+                    if (mask is null)
+                    {
+                        continue;
+                    }
+
+                    var ipBytes = unicast.Address.GetAddressBytes();
+                    var broadcast = new byte[4];
+                    for (var i = 0; i < 4; i++)
+                    {
+                        broadcast[i] = (byte)(ipBytes[i] | ~mask[i]);
+                    }
+
+                    if (broadcast[0] == 255 && broadcast[1] == 255 && broadcast[2] == 255 && broadcast[3] == 255)
+                    {
+                        continue;
+                    }
+
+                    emitted = true;
+                    yield return new IPEndPoint(new IPAddress(broadcast), DiscoveryPort);
+                }
+
+                if (!emitted)
+                {
+                    yield return new IPEndPoint(IPAddress.Broadcast, DiscoveryPort);
+                }
+            }
+
+            if (!matched)
+            {
+                yield return new IPEndPoint(IPAddress.Broadcast, DiscoveryPort);
+            }
+
+            yield break;
+        }
+
         yield return new IPEndPoint(IPAddress.Broadcast, DiscoveryPort);
         foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
         {

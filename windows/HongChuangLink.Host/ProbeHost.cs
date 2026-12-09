@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -208,13 +209,33 @@ public static class ProbeHost
                 return Results.StatusCode(413);
             }
 
-            var result = context.Pairing?.Redeem(request?.Token, request?.ClientPublicKey);
-            if (result is not { } paired)
+            if (!string.IsNullOrEmpty(request?.ClientPublicKey) &&
+                !DeviceSessionAuth.TryNormalizeP256Spki(request.ClientPublicKey, out _))
+            {
+                return Results.Json(new { code = "invalid_public_key" }, UploadJson, statusCode: 400);
+            }
+
+            var begun = context.Pairing?.BeginRedeem(request?.Token, request?.ClientName, request?.ClientInstanceId,
+                request?.ClientPublicKey, http.Connection.RemoteIpAddress?.ToString());
+            if (begun is null)
             {
                 return Results.Json(new { code = "invalid_invitation" }, statusCode: 403);
             }
 
-            if (!devices.RecordDevice(paired.DeviceId, paired.Credential, request?.ClientName, "harmonyos",
+            if (begun.IsPendingApproval)
+            {
+                control.NotifyDevicesChanged();
+                return Results.Json(new
+                {
+                    status = "pending",
+                    redemptionId = begun.RedemptionId,
+                    pollToken = begun.PollToken,
+                    deviceId = begun.DeviceId,
+                    expiresInSeconds = begun.ExpiresInSeconds
+                }, UploadJson, statusCode: 202);
+            }
+
+            if (!devices.RecordDevice(begun.DeviceId, begun.Credential, request?.ClientName, "harmonyos",
                     http.Connection.RemoteIpAddress?.ToString(), request?.ClientInstanceId, request?.ClientPublicKey))
             {
                 return Results.Json(new { code = "invalid_public_key" }, UploadJson, statusCode: 400);
@@ -222,8 +243,27 @@ public static class ProbeHost
 
             context.Pairing?.ResetPairedForMultiDevice();
             control.NotifyDevicesChanged();
-            return Results.Json(new { deviceId = paired.DeviceId, credential = paired.Credential }, UploadJson,
+            return Results.Json(new { deviceId = begun.DeviceId, credential = begun.Credential }, UploadJson,
                 statusCode: 201);
+        });
+
+        app.MapGet("/v1/pair/redemptions/{redemptionId}", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var redemptionId = http.Request.RouteValues["redemptionId"] as string;
+            var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
+            var (httpStatus, state, deviceId, credential) = context.Pairing!.PollRedemption(redemptionId, pollToken);
+            if (httpStatus == 404)
+            {
+                return Results.Json(new { code = "redemption_not_found" }, statusCode: 404);
+            }
+
+            if (httpStatus == 403)
+            {
+                return Results.Json(new { code = "forbidden" }, statusCode: 403);
+            }
+
+            return Results.Json(new { redemptionId, status = state, deviceId, credential }, UploadJson);
         });
 
         app.MapGet("/v1/discover/info", () => Results.Json(new
@@ -792,7 +832,11 @@ public static class ProbeHost
                 listener.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1;
                 if (currentCertificate is null)
                 {
-                    listener.UseHttps(serverCertificate);
+                    listener.UseHttps(options =>
+                    {
+                        options.ServerCertificate = serverCertificate;
+                        options.SslProtocols = SslProtocols.Tls13;
+                    });
                     return;
                 }
 
@@ -801,7 +845,8 @@ public static class ProbeHost
                 {
                     OnConnection = _ => ValueTask.FromResult(new SslServerAuthenticationOptions
                     {
-                        ServerCertificateContext = certificates.Current()
+                        ServerCertificateContext = certificates.Current(),
+                        EnabledSslProtocols = SslProtocols.Tls13
                     })
                 });
             }));
