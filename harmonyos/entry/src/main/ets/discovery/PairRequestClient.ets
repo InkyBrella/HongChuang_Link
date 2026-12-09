@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { util } from '@kit.ArkTS';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { savePairingForDevice } from '../pairing/PairingAsset';
@@ -24,6 +25,7 @@ export interface DiscoverHostInfo {
 
 export interface PairRequestTicket {
   requestId: string;
+  pollToken: string;
   status: string;
   verificationCode: string;
   expiresInSeconds: number;
@@ -33,6 +35,7 @@ export interface PairRequestPollResult {
   requestId: string;
   status: string;
   deviceId: string;
+  credential: string;
   serverId: string;
   serverName: string;
 }
@@ -62,19 +65,24 @@ interface PairRequestBody {
   clientName: string;
   platform: string;
   clientInstanceId: string;
+  commit: string;
+  clientPublicKey: string;
+}
+
+interface PairRevealBody {
+  np: string;
 }
 
 interface PairRequestTicketPayload {
   requestId: string;
-  status: string;
-  verificationCode: string;
+  ns: string;
+  pollToken: string;
   expiresInSeconds: number;
 }
 
 interface PairRequestStatusPayload {
   requestId: string;
   status: string;
-  verificationCode: string;
   deviceId: string | null;
   credential: string | null;
   serverId: string;
@@ -85,6 +93,67 @@ function derToPem(caDer: string): string {
   const normalized = caDer.replace(/\s/g, '');
   const lines = normalized.match(/.{1,64}/g) ?? [];
   return '-----BEGIN CERTIFICATE-----\n' + lines.join('\n') + '\n-----END CERTIFICATE-----\n';
+}
+
+async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
+  const md = cryptoFramework.createMd('SHA256');
+  const input: cryptoFramework.DataBlob = { data: data };
+  await md.update(input);
+  const digest = await md.digest();
+  return digest.data;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  if (hex.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(hex)) {
+    throw new Error('配对盐值无效。');
+  }
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    out[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export async function computeSasCode(caDerBase64: string, spkiSha256Base64: string, clientInstanceId: string,
+  clientPublicKeyBase64: string, nsBytes: Uint8Array, npBytes: Uint8Array): Promise<string> {
+  const base64 = new util.Base64Helper();
+  const caDerBytes = base64.decodeSync(caDerBase64.replace(/\s/g, ''));
+  const caHash = await sha256Bytes(caDerBytes);
+  const spkiBytes = base64.decodeSync(spkiSha256Base64.replace(/\s/g, ''));
+  const encoder = new util.TextEncoder();
+  const parts: Uint8Array[] = [
+    encoder.encodeInto('hcl-sas-v1'),
+    caHash,
+    spkiBytes,
+    encoder.encodeInto(clientInstanceId),
+    new Uint8Array([0]),
+    encoder.encodeInto(clientPublicKeyBase64),
+    new Uint8Array([0]),
+    nsBytes,
+    npBytes
+  ];
+  let total = 0;
+  for (let i = 0; i < parts.length; i++) {
+    total += parts[i].length;
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (let i = 0; i < parts.length; i++) {
+    combined.set(parts[i], offset);
+    offset += parts[i].length;
+  }
+  const digest = await sha256Bytes(combined);
+  const value = (((digest[0] << 24) >>> 0) + (digest[1] << 16) + (digest[2] << 8) + digest[3]) >>> 0;
+  const codeNum = value % 1000000;
+  return String(codeNum).padStart(6, '0');
 }
 
 async function performRequest(url: string, method: rcp.HttpMethod, headers: rcp.RequestHeaders,
@@ -196,35 +265,59 @@ export async function submitPairRequest(info: DiscoverHostInfo, clientName: stri
   const url = 'https://' + info.address + ':' + String(info.httpsPort) + '/v1/pair/requests';
   const headers: rcp.RequestHeaders = { 'Content-Type': 'application/json' };
   const id = clientInstanceId.length > 0 ? clientInstanceId : peekClientInstanceId();
+  if (id.length === 0) {
+    throw new Error('缺少本机实例标识');
+  }
   let resolvedName = clientName.length === 0 || clientName === 'HarmonyOS 手机' ?
     localPhoneDisplayName(id) : clientName;
   if (resolvedName !== localPhoneDisplayName(id) && id.length >= 4) {
     resolvedName = resolvedName + ' · ' + shortInstanceSuffix(id);
   }
-  const body: PairRequestBody = { clientName: resolvedName, platform: 'harmonyos', clientInstanceId: id };
+  const npBytes = (await cryptoFramework.createRandom().generateRandom(32)).data;
+  const commitHex = bytesToHex(await sha256Bytes(npBytes));
+  const npHex = bytesToHex(npBytes);
+  const body: PairRequestBody = {
+    clientName: resolvedName,
+    platform: 'harmonyos',
+    clientInstanceId: id,
+    commit: commitHex,
+    clientPublicKey: ''
+  };
   const response = await performRequest(url, 'POST', headers, JSON.stringify(body), caPem, info.spkiSha256, true);
   if (response.statusCode !== 201) {
     throw new Error('电脑拒绝了配对请求。');
   }
   const payload = JSON.parse(response.body) as PairRequestTicketPayload | null;
-  if (payload === null || typeof payload.requestId !== 'string' || typeof payload.status !== 'string' ||
-    typeof payload.verificationCode !== 'string') {
+  if (payload === null || typeof payload.requestId !== 'string' || typeof payload.ns !== 'string' ||
+    typeof payload.pollToken !== 'string' || payload.pollToken.length === 0) {
     throw new Error('电脑返回的配对请求无效。');
   }
+  const nsBytes = hexToBytes(payload.ns);
+  const revealUrl = 'https://' + info.address + ':' + String(info.httpsPort) + '/v1/pair/requests/' +
+    payload.requestId + '/reveal';
+  const revealHeaders: rcp.RequestHeaders = { 'Content-Type': 'application/json', 'X-Pair-Token': payload.pollToken };
+  const revealBody: PairRevealBody = { np: npHex };
+  const revealResponse = await performRequest(revealUrl, 'POST', revealHeaders, JSON.stringify(revealBody),
+    caPem, info.spkiSha256, true);
+  if (revealResponse.statusCode !== 200) {
+    throw new Error('电脑拒绝了配对校验。');
+  }
+  const verificationCode = await computeSasCode(info.caDer, info.spkiSha256, id, '', nsBytes, npBytes);
   const ticket: PairRequestTicket = {
     requestId: payload.requestId,
-    status: payload.status,
-    verificationCode: payload.verificationCode,
+    pollToken: payload.pollToken,
+    status: 'pending',
+    verificationCode,
     expiresInSeconds: typeof payload.expiresInSeconds === 'number' ? payload.expiresInSeconds : 120
   };
   return ticket;
 }
 
-export async function pollPairRequestOnce(context: common.Context, info: DiscoverHostInfo,
-  requestId: string): Promise<PairRequestPollResult> {
+export async function pollPairRequestOnce(_context: common.Context, info: DiscoverHostInfo,
+  requestId: string, pollToken: string = ''): Promise<PairRequestPollResult> {
   const caPem = derToPem(info.caDer);
   const url = 'https://' + info.address + ':' + String(info.httpsPort) + '/v1/pair/requests/' + requestId;
-  const headers: rcp.RequestHeaders = {};
+  const headers: rcp.RequestHeaders = { 'X-Pair-Token': pollToken };
   const response = await performRequest(url, 'GET', headers, undefined, caPem, info.spkiSha256, true);
   if (response.statusCode !== 200) {
     throw new Error('电脑未返回配对状态。');
@@ -235,34 +328,45 @@ export async function pollPairRequestOnce(context: common.Context, info: Discove
   }
   const deviceId = typeof payload.deviceId === 'string' ? payload.deviceId : '';
   const credential = typeof payload.credential === 'string' ? payload.credential : '';
-  if (payload.status === 'approved' && deviceId.length > 0 && credential.length > 0) {
-    const preview: PairingPreview = {
-      address: info.address,
-      port: String(info.httpsPort),
-      caDer: info.caDer,
-      pin: info.spkiSha256
-    };
-    const credentialPair: PairingCredential = { deviceId, credential };
-    await savePairingForDevice(preview, credentialPair, true);
-    const record: PairedComputerRecord = {
-      deviceId,
-      deviceName: info.deviceName,
-      address: info.address,
-      port: String(info.httpsPort),
-      serverId: info.serverId,
-      caDer: info.caDer,
-      pin: info.spkiSha256,
-      isDefault: true,
-      lastSeenMs: Date.now()
-    };
-    await upsertPairedComputerRecord(context, record);
-  }
   const result: PairRequestPollResult = {
     requestId: typeof payload.requestId === 'string' ? payload.requestId : requestId,
     status: payload.status,
     deviceId,
+    credential,
     serverId: typeof payload.serverId === 'string' ? payload.serverId : info.serverId,
     serverName: typeof payload.serverName === 'string' ? payload.serverName : info.deviceName
   };
   return result;
+}
+
+export async function finalizeConfirmedPairRequest(context: common.Context, info: DiscoverHostInfo,
+  requestId: string, pollToken: string, deviceId: string, credential: string): Promise<void> {
+  const preview: PairingPreview = {
+    address: info.address,
+    port: String(info.httpsPort),
+    caDer: info.caDer,
+    pin: info.spkiSha256
+  };
+  const credentialPair: PairingCredential = { deviceId, credential };
+  await savePairingForDevice(preview, credentialPair, true);
+  const record: PairedComputerRecord = {
+    deviceId,
+    deviceName: info.deviceName,
+    address: info.address,
+    port: String(info.httpsPort),
+    serverId: info.serverId,
+    caDer: info.caDer,
+    pin: info.spkiSha256,
+    isDefault: true,
+    lastSeenMs: Date.now()
+  };
+  await upsertPairedComputerRecord(context, record);
+  const caPem = derToPem(info.caDer);
+  const ackUrl = 'https://' + info.address + ':' + String(info.httpsPort) + '/v1/pair/requests/' + requestId + '/ack';
+  const ackHeaders: rcp.RequestHeaders = { 'X-Pair-Token': pollToken };
+  try {
+    await performRequest(ackUrl, 'POST', ackHeaders, undefined, caPem, info.spkiSha256, true);
+  } catch (_error) {
+    return;
+  }
 }

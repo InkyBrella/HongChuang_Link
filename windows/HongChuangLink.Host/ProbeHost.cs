@@ -246,29 +246,81 @@ public static class ProbeHost
             }
 
             var remoteIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-            var created = pairs.Create(body?.ClientName, body?.Platform, remoteIp, body?.ClientInstanceId);
-            if (created is not { } request)
+            var (outcome, ticket) = pairs.Create(body?.ClientName, body?.Platform, remoteIp,
+                body?.ClientInstanceId, body?.Commit, body?.ClientPublicKey);
+            switch (outcome)
             {
-                return Results.Json(new { code = "too_many_requests" }, statusCode: 429);
+                case PairCreateOutcome.InvalidCommit:
+                    return Results.Json(new { code = "invalid_commit" }, statusCode: 400);
+                case PairCreateOutcome.InvalidInstanceId:
+                    return Results.Json(new { code = "invalid_instance_id" }, statusCode: 400);
+                case PairCreateOutcome.TooManyRequests:
+                    return Results.Json(new { code = "too_many_requests" }, statusCode: 429);
+            }
+
+            // The operator is not prompted until the phone reveals its nonce and the request reaches "pending".
+            return Results.Json(new
+            {
+                requestId = ticket!.RequestId,
+                status = PairRequestStore.StatusAwaitingReveal,
+                ns = ticket.NsHex,
+                pollToken = ticket.PollToken,
+                expiresInSeconds = (int)PairRequestStore.Lifetime.TotalSeconds
+            }, UploadJson, statusCode: 201);
+        });
+
+        app.MapPost("/v1/pair/requests/{requestId}/reveal", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var bodyLimit = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (bodyLimit is { IsReadOnly: false })
+            {
+                bodyLimit.MaxRequestBodySize = 1024;
+            }
+
+            PairRevealBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<PairRevealBody>(
+                    http.Request.Body, UploadJson, http.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { code = "invalid_json" }, statusCode: 400);
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == 413)
+            {
+                return Results.StatusCode(413);
+            }
+
+            var requestId = http.Request.RouteValues["requestId"] as string;
+            var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
+            var outcome = pairs.Reveal(requestId, pollToken, body?.Np, context.Identity.CaDerBase64,
+                context.Identity.ServerPublicKeyPin);
+            switch (outcome)
+            {
+                case PairRevealOutcome.NotFound:
+                    return Results.Json(new { code = "request_not_found" }, statusCode: 404);
+                case PairRevealOutcome.Forbidden:
+                    return Results.Json(new { code = "forbidden" }, statusCode: 403);
+                case PairRevealOutcome.InvalidState:
+                    return Results.Json(new { code = "invalid_state" }, statusCode: 409);
+                case PairRevealOutcome.CommitMismatch:
+                    return Results.Json(new { code = "commit_mismatch" }, statusCode: 400);
             }
 
             control.NotifyDevicesChanged();
-            return Results.Json(new
-            {
-                requestId = request.RequestId,
-                status = PairRequestStore.StatusPending,
-                verificationCode = request.VerificationCode,
-                expiresInSeconds = (int)PairRequestStore.Lifetime.TotalSeconds
-            }, UploadJson, statusCode: 201);
+            return Results.Json(new { requestId, status = PairRequestStore.StatusPending }, UploadJson);
         });
 
         app.MapGet("/v1/pair/requests/{requestId}", (HttpContext http) =>
         {
             http.Response.Headers.CacheControl = "no-store";
             var requestId = http.Request.RouteValues["requestId"] as string;
+            var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
             var name = pairs.GetDeviceName(requestId);
             var clientInstanceId = pairs.GetClientInstanceId(requestId);
-            var response = pairs.Poll(requestId, () =>
+            var (outcome, response) = pairs.Poll(requestId, pollToken, () =>
             {
                 var added = devices.AddDevice(name ?? "HarmonyOS 手机", "harmonyos",
                     http.Connection.RemoteIpAddress?.ToString(), clientInstanceId)
@@ -276,12 +328,15 @@ public static class ProbeHost
                 return added;
             }, context.Identity.ServerId, context.DeviceName);
 
-            if (response is null)
+            switch (outcome)
             {
-                return Results.Json(new { code = "request_not_found" }, statusCode: 404);
+                case PairPollOutcome.NotFound:
+                    return Results.Json(new { code = "request_not_found" }, statusCode: 404);
+                case PairPollOutcome.Forbidden:
+                    return Results.Json(new { code = "forbidden" }, statusCode: 403);
             }
 
-            if (response.Status == PairRequestStore.StatusApproved)
+            if (response!.Status == PairRequestStore.StatusApproved)
             {
                 control.NotifyDevicesChanged();
             }
@@ -290,12 +345,24 @@ public static class ProbeHost
             {
                 requestId = response.RequestId,
                 status = response.Status,
-                verificationCode = response.VerificationCode,
                 deviceId = response.DeviceId,
                 credential = response.Credential,
                 serverId = response.ServerId,
                 serverName = response.ServerName
             }, UploadJson);
+        });
+
+        app.MapPost("/v1/pair/requests/{requestId}/ack", (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var requestId = http.Request.RouteValues["requestId"] as string;
+            var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
+            if (!pairs.Acknowledge(requestId, pollToken))
+            {
+                return Results.Json(new { code = "request_not_found" }, statusCode: 404);
+            }
+
+            return Results.Json(new { requestId, status = PairRequestStore.StatusRedeemed }, UploadJson);
         });
 
         app.MapDelete("/v1/devices/{deviceId}", async (HttpContext http) =>
@@ -753,7 +820,10 @@ public static class ProbeHost
 
     private sealed record UploadError(string Code);
     private sealed record PairRequest(string? Token, string? ClientName, string? ClientInstanceId);
-    private sealed record PairRequestBody(string? ClientName, string? Platform, string? ClientInstanceId);
+    private sealed record PairRequestBody(string? ClientName, string? Platform, string? ClientInstanceId,
+        string? Commit, string? ClientPublicKey);
+
+    private sealed record PairRevealBody(string? Np);
     private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId);
 
     private static async Task EchoAsync(HttpContext context, CancellationToken stoppingToken,

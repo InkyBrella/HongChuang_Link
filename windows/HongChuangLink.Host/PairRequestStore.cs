@@ -3,13 +3,41 @@ using System.Text;
 
 namespace HongChuangLink.Host;
 
-public sealed record PairRequestResponse(string RequestId, string Status, string? VerificationCode, string? DeviceId,
-    string? Credential, string ServerId, string ServerName);
+public sealed record PairRequestResponse(string RequestId, string Status, string? DeviceId, string? Credential,
+    string ServerId, string ServerName);
+
+public enum PairCreateOutcome
+{
+    Created,
+    InvalidCommit,
+    InvalidInstanceId,
+    TooManyRequests
+}
+
+public sealed record PairCreateTicket(string RequestId, string NsHex, string PollToken);
+
+public enum PairRevealOutcome
+{
+    Revealed,
+    NotFound,
+    Forbidden,
+    InvalidState,
+    CommitMismatch
+}
+
+public enum PairPollOutcome
+{
+    Ok,
+    NotFound,
+    Forbidden
+}
 
 /// <summary>
-/// In-memory registry of verification-code pairing requests. Each request is one-shot: the plaintext credential
-/// is handed out exactly once on the first poll after approval, then scrubbed and reported as redeemed.
-/// Requests arrive unauthenticated, so the store bounds what one sender can hold and forgets finished requests.
+/// In-memory registry of verification-code pairing requests using a Commit-Reveal short authentication string
+/// (SAS). The phone first commits to a nonce, the host answers with its own nonce, the phone reveals its nonce,
+/// and both ends derive and compare the same 6-digit code. Each approved credential is claimable for a short
+/// window by the holder of the poll token until acknowledged, then scrubbed. Requests arrive unauthenticated,
+/// so the store bounds what one sender can hold and forgets finished requests.
 /// </summary>
 public sealed class PairRequestStore
 {
@@ -22,6 +50,12 @@ public sealed class PairRequestStore
     public const int MaxPendingPerSource = 2;
 
     public static TimeSpan Lifetime { get; } = TimeSpan.FromSeconds(120);
+
+    /// <summary>
+    /// Window during which an approved credential remains re-readable by the holder of the poll token before it is
+    /// auto-scrubbed to <see cref="StatusRedeemed"/> if no acknowledgement was received.
+    /// </summary>
+    public static TimeSpan ClaimWindow { get; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// How long a request stays answerable after its expiry time, so a slow poller still learns the outcome.
@@ -38,24 +72,39 @@ public sealed class PairRequestStore
         _clock = clock ?? TimeProvider.System;
     }
 
-    public (string RequestId, string VerificationCode)? Create(string? clientName, string? platform, string remoteIp,
-        string? clientInstanceId = null)
+    public (PairCreateOutcome Outcome, PairCreateTicket? Ticket) Create(string? clientName, string? platform,
+        string remoteIp, string? clientInstanceId, string? commitHex, string? clientPublicKeyBase64 = null)
     {
         lock (_gate)
         {
             PruneLocked();
-            var instanceId = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
-            if (instanceId is not null)
+
+            var instanceId = clientInstanceId?.Trim();
+            if (string.IsNullOrEmpty(instanceId) || instanceId.Length > 128 || instanceId.Contains('\0'))
             {
-                // A phone that asks again replaces its own earlier request instead of stacking up prompts.
-                foreach (var entry in _byId.Values)
+                return (PairCreateOutcome.InvalidInstanceId, null);
+            }
+
+            if (!TryParseHex32(commitHex, out var commitBytes))
+            {
+                return (PairCreateOutcome.InvalidCommit, null);
+            }
+
+            var publicKey = clientPublicKeyBase64 ?? string.Empty;
+            if (publicKey.Length > 512 || publicKey.Contains('\0'))
+            {
+                return (PairCreateOutcome.InvalidCommit, null);
+            }
+
+            // A phone that asks again (same source and instance) replaces its own earlier request instead of
+            // stacking up prompts.
+            foreach (var entry in _byId.Values)
+            {
+                if ((entry.Status == StatusPending || entry.Status == StatusAwaitingReveal) &&
+                    string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal) &&
+                    string.Equals(entry.ClientInstanceId, instanceId, StringComparison.Ordinal))
                 {
-                    if (entry.Status == StatusPending &&
-                        string.Equals(entry.RemoteIp, remoteIp, StringComparison.Ordinal) &&
-                        string.Equals(entry.ClientInstanceId, instanceId, StringComparison.Ordinal))
-                    {
-                        entry.Status = StatusExpired;
-                    }
+                    entry.Status = StatusExpired;
                 }
             }
 
@@ -63,7 +112,7 @@ public sealed class PairRequestStore
             var pendingFromSource = 0;
             foreach (var entry in _byId.Values)
             {
-                if (entry.Status != StatusPending)
+                if (entry.Status != StatusPending && entry.Status != StatusAwaitingReveal)
                 {
                     continue;
                 }
@@ -77,23 +126,91 @@ public sealed class PairRequestStore
 
             if (pendingTotal >= MaxPending || pendingFromSource >= MaxPendingPerSource)
             {
-                return null;
+                return (PairCreateOutcome.TooManyRequests, null);
             }
 
             var requestId = NewSecret(16);
-            var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
+            var pollToken = NewSecret(24);
+            var nsBytes = RandomNumberGenerator.GetBytes(32);
+            var nsHex = Convert.ToHexString(nsBytes).ToLowerInvariant();
             _byId[requestId] = new Entry
             {
                 RequestId = requestId,
                 ClientName = CleanName(clientName, platform),
                 Platform = NormalizePlatform(platform),
                 ClientInstanceId = instanceId,
+                ClientPublicKeyBase64 = publicKey,
                 RemoteIp = remoteIp,
-                VerificationCode = code,
+                VerificationCode = string.Empty,
+                CommitBytes = commitBytes,
+                NsBytes = nsBytes,
+                PollToken = pollToken,
                 ExpiresAtUtc = _clock.GetUtcNow() + Lifetime,
-                Status = StatusPending
+                Status = StatusAwaitingReveal
             };
-            return (requestId, code);
+            return (PairCreateOutcome.Created, new PairCreateTicket(requestId, nsHex, pollToken));
+        }
+    }
+
+    /// <summary>
+    /// Derives the 6-digit Short Authentication String both ends display. It binds the CA, the server's
+    /// public-key pin, the client instance and public key, and the two nonces so that a man-in-the-middle
+    /// cannot make the two sides agree on the same code.
+    /// </summary>
+    public static string ComputeSasCode(string caDerBase64, string spkiSha256Base64, string clientInstanceId,
+        string clientPublicKeyBase64, ReadOnlySpan<byte> nsBytes, ReadOnlySpan<byte> npBytes)
+    {
+        var caHash = SHA256.HashData(Convert.FromBase64String(caDerBase64));
+        var spkiBytes = Convert.FromBase64String(spkiSha256Base64);
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(Encoding.UTF8.GetBytes("hcl-sas-v1"));
+        hash.AppendData(caHash);
+        hash.AppendData(spkiBytes);
+        hash.AppendData(Encoding.UTF8.GetBytes(clientInstanceId));
+        hash.AppendData(new byte[] { 0 });
+        hash.AppendData(Encoding.UTF8.GetBytes(clientPublicKeyBase64));
+        hash.AppendData(new byte[] { 0 });
+        hash.AppendData(nsBytes);
+        hash.AppendData(npBytes);
+        var digest = hash.GetHashAndReset();
+
+        var value = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(digest);
+        return (value % 1_000_000u).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    public PairRevealOutcome Reveal(string? requestId, string? pollToken, string? npHex, string caDerBase64,
+        string spkiSha256Base64)
+    {
+        lock (_gate)
+        {
+            PruneLocked();
+            if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+            {
+                return PairRevealOutcome.NotFound;
+            }
+
+            if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
+            {
+                return PairRevealOutcome.Forbidden;
+            }
+
+            if (entry.Status != StatusAwaitingReveal)
+            {
+                return PairRevealOutcome.InvalidState;
+            }
+
+            if (!TryParseHex32(npHex, out var npBytes) ||
+                !CryptographicOperations.FixedTimeEquals(SHA256.HashData(npBytes), entry.CommitBytes))
+            {
+                entry.Status = StatusRejected;
+                return PairRevealOutcome.CommitMismatch;
+            }
+
+            entry.VerificationCode = ComputeSasCode(caDerBase64, spkiSha256Base64, entry.ClientInstanceId!,
+                entry.ClientPublicKeyBase64 ?? string.Empty, entry.NsBytes, npBytes);
+            entry.Status = StatusPending;
+            return PairRevealOutcome.Revealed;
         }
     }
 
@@ -142,42 +259,75 @@ public sealed class PairRequestStore
     }
 
     /// <summary>
-    /// Resolves the current status. When approved and unclaimed, invokes <paramref name="issue"/> to mint the
-    /// device credential, returns it once, and scrubs the plaintext. Subsequent polls return "redeemed".
+    /// Resolves the current status for the poll-token holder. When approved and unclaimed, invokes
+    /// <paramref name="issue"/> to mint the device credential once, keeps it re-readable for
+    /// <see cref="ClaimWindow"/>, and returns it until the phone acknowledges.
     /// </summary>
-    public PairRequestResponse? Poll(string? requestId, Func<(string DeviceId, string Credential)> issue,
-        string serverId, string serverName)
+    public (PairPollOutcome Outcome, PairRequestResponse? Response) Poll(string? requestId, string? pollToken,
+        Func<(string DeviceId, string Credential)> issue, string serverId, string serverName)
     {
         lock (_gate)
         {
             PruneLocked();
             if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
             {
-                return null;
+                return (PairPollOutcome.NotFound, null);
             }
 
-            var status = entry.Status switch
+            if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
             {
-                StatusApproved when entry.Redeemed => StatusRedeemed,
-                StatusApproved => StatusApproved,
-                StatusRedeemed => StatusRedeemed,
-                StatusRejected => StatusRejected,
-                StatusExpired => StatusExpired,
-                _ => StatusPending
-            };
-
-            if (status != StatusApproved)
-            {
-                return new PairRequestResponse(entry.RequestId, status, entry.VerificationCode, entry.DeviceId,
-                    null, serverId, serverName);
+                return (PairPollOutcome.Forbidden, null);
             }
 
-            var issued = issue();
-            entry.Redeemed = true;
-            entry.DeviceId = issued.DeviceId;
-            entry.Status = StatusRedeemed;
-            return new PairRequestResponse(entry.RequestId, StatusApproved, entry.VerificationCode, issued.DeviceId,
-                issued.Credential, serverId, serverName);
+            if (entry.Status == StatusApproved)
+            {
+                if (!entry.Issued)
+                {
+                    var issued = issue();
+                    entry.Issued = true;
+                    entry.DeviceId = issued.DeviceId;
+                    entry.ClaimableCredential = issued.Credential;
+                    entry.ClaimExpiresAtUtc = _clock.GetUtcNow() + ClaimWindow;
+                }
+
+                if (entry.ClaimableCredential is not null)
+                {
+                    return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusApproved,
+                        entry.DeviceId, entry.ClaimableCredential, serverId, serverName));
+                }
+
+                return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusRedeemed,
+                    entry.DeviceId, null, serverId, serverName));
+            }
+
+            return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, entry.Status, entry.DeviceId,
+                null, serverId, serverName));
+        }
+    }
+
+    public bool Acknowledge(string? requestId, string? pollToken)
+    {
+        lock (_gate)
+        {
+            PruneLocked();
+            if (requestId is null || !_byId.TryGetValue(requestId, out var entry))
+            {
+                return false;
+            }
+
+            if (!FixedTimeEqualsUtf8(pollToken, entry.PollToken))
+            {
+                return false;
+            }
+
+            if (entry.Issued)
+            {
+                entry.ClaimableCredential = null;
+                entry.Status = StatusRedeemed;
+                return true;
+            }
+
+            return false;
         }
     }
 
@@ -203,9 +353,15 @@ public sealed class PairRequestStore
         List<string>? forgotten = null;
         foreach (var entry in _byId.Values)
         {
-            if (entry.Status == StatusPending && now >= entry.ExpiresAtUtc)
+            if ((entry.Status == StatusPending || entry.Status == StatusAwaitingReveal) && now >= entry.ExpiresAtUtc)
             {
                 entry.Status = StatusExpired;
+            }
+
+            if (entry.ClaimableCredential is not null && now >= entry.ClaimExpiresAtUtc)
+            {
+                entry.ClaimableCredential = null;
+                entry.Status = StatusRedeemed;
             }
 
             if (now >= entry.ExpiresAtUtc + Retention)
@@ -221,6 +377,37 @@ public sealed class PairRequestStore
                 _byId.Remove(requestId);
             }
         }
+    }
+
+    private static bool TryParseHex32(string? hex, out byte[] bytes)
+    {
+        bytes = Array.Empty<byte>();
+        if (hex is null || hex.Length != 64)
+        {
+            return false;
+        }
+
+        try
+        {
+            bytes = Convert.FromHexString(hex);
+            return bytes.Length == 32;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+
+    private static bool FixedTimeEqualsUtf8(string? supplied, string? expected)
+    {
+        if (supplied is null || expected is null)
+        {
+            return false;
+        }
+
+        var a = SHA256.HashData(Encoding.UTF8.GetBytes(supplied));
+        var b = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
+        return CryptographicOperations.FixedTimeEquals(a, b);
     }
 
     private static string NormalizePlatform(string? platform) =>
@@ -240,6 +427,7 @@ public sealed class PairRequestStore
     private static string NewSecret(int size) => Convert.ToBase64String(RandomNumberGenerator.GetBytes(size))
         .TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
+    public const string StatusAwaitingReveal = "awaiting_reveal";
     public const string StatusPending = "pending";
     public const string StatusApproved = "approved";
     public const string StatusRejected = "rejected";
@@ -252,11 +440,17 @@ public sealed class PairRequestStore
         public string ClientName { get; init; } = string.Empty;
         public string Platform { get; init; } = "harmonyos";
         public string? ClientInstanceId { get; init; }
+        public string? ClientPublicKeyBase64 { get; init; }
         public string RemoteIp { get; init; } = string.Empty;
-        public string VerificationCode { get; init; } = string.Empty;
+        public string VerificationCode { get; set; } = string.Empty;
+        public string PollToken { get; init; } = string.Empty;
+        public byte[] CommitBytes { get; init; } = Array.Empty<byte>();
+        public byte[] NsBytes { get; init; } = Array.Empty<byte>();
         public DateTimeOffset ExpiresAtUtc { get; init; }
-        public string Status { get; set; } = StatusPending;
-        public bool Redeemed { get; set; }
+        public string Status { get; set; } = StatusAwaitingReveal;
+        public bool Issued { get; set; }
         public string? DeviceId { get; set; }
+        public string? ClaimableCredential { get; set; }
+        public DateTimeOffset ClaimExpiresAtUtc { get; set; }
     }
 }
