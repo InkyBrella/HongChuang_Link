@@ -69,6 +69,50 @@ public sealed class ProbeIdentity : IDisposable
     public string ServerPublicKeyPin =>
         Convert.ToBase64String(SHA256.HashData(ServerCertificate.PublicKey.ExportSubjectPublicKeyInfo()));
 
+    /// <summary>
+    /// Signs <paramref name="message"/> with the key behind the current server certificate and returns the
+    /// algorithm name, the subject public key info (base64) that verifies it, and the signature (base64).
+    /// Persistent identities sign with the long-lived server key; one-shot identities sign with the
+    /// private key held by the certificate.
+    /// </summary>
+    public (string Algorithm, string PublicKeySpkiBase64, string SignatureBase64) SignServerAuth(
+        ReadOnlySpan<byte> message)
+    {
+        lock (_certificateGate)
+        {
+            var cert = _serverCertificate;
+            var spkiBase64 = Convert.ToBase64String(cert.PublicKey.ExportSubjectPublicKeyInfo());
+
+            if (_serverKey is not null)
+            {
+                var signature = _serverKey.SignData(message, HashAlgorithmName.SHA256,
+                    DSASignatureFormat.Rfc3279DerSequence);
+                return ("ECDSA_P256_SHA256", spkiBase64, Convert.ToBase64String(signature));
+            }
+
+            if (cert.GetECDsaPrivateKey() is { } ecdsa)
+            {
+                using (ecdsa)
+                {
+                    var signature = ecdsa.SignData(message, HashAlgorithmName.SHA256,
+                        DSASignatureFormat.Rfc3279DerSequence);
+                    return ("ECDSA_P256_SHA256", spkiBase64, Convert.ToBase64String(signature));
+                }
+            }
+
+            if (cert.GetRSAPrivateKey() is { } rsa)
+            {
+                using (rsa)
+                {
+                    var signature = rsa.SignData(message, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+                    return ("RSA_PKCS1_SHA256", spkiBase64, Convert.ToBase64String(signature));
+                }
+            }
+
+            throw new InvalidOperationException("Server identity does not hold a signing key.");
+        }
+    }
+
     public static ProbeIdentity Create(IPAddress certificateAddress) =>
         Create(certificateAddress, compact: false);
 

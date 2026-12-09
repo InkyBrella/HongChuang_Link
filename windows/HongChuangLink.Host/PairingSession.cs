@@ -11,13 +11,14 @@ public sealed class PairingSession(TimeProvider? clock = null)
     private byte[]? _invitationHash;
     private long _issuedAt;
     private byte[]? _credentialHash;
+    private bool _hasPairedDevice;
     private bool _allowReissue;
 
     public static TimeSpan InvitationLifetime { get; } = TimeSpan.FromMinutes(2);
 
     public bool IsPaired
     {
-        get { lock (_gate) return _credentialHash is not null; }
+        get { lock (_gate) return _hasPairedDevice || _credentialHash is not null; }
     }
 
     public bool AllowsMultipleDevices
@@ -59,9 +60,15 @@ public sealed class PairingSession(TimeProvider? clock = null)
         lock (_gate) _invitationHash = null;
     }
 
-    internal (string DeviceId, string Credential)? Redeem(string? token)
+    internal (string DeviceId, string? Credential)? Redeem(string? token, string? clientPublicKey = null)
     {
         if (token is not { Length: 22 })
+        {
+            return null;
+        }
+
+        var asymmetric = !string.IsNullOrEmpty(clientPublicKey);
+        if (asymmetric && !DeviceSessionAuth.TryNormalizeP256Spki(clientPublicKey, out _))
         {
             return null;
         }
@@ -75,6 +82,14 @@ public sealed class PairingSession(TimeProvider? clock = null)
             }
 
             _invitationHash = null;
+            _hasPairedDevice = true;
+            if (asymmetric)
+            {
+                // The device already proved possession of its private key with the public key it registered;
+                // no long-lived shared secret needs to cross the wire.
+                return (NewSecret(16), null);
+            }
+
             var credential = NewSecret(32);
             _credentialHash = Hash(credential);
             return (NewSecret(16), credential);

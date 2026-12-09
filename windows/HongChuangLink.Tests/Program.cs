@@ -131,6 +131,9 @@ Console.WriteLine("PASS: Device table write frequency, self-only revocation, cli
 await RunCertificateRenewalTestsAsync(token);
 Console.WriteLine("PASS: A running persistent host reissues its server certificate before expiry and keeps its public-key pin.");
 
+await RunAsymmetricAuthAndTicketTestsAsync(token);
+Console.WriteLine("PASS: Asymmetric P-256 device authentication, challenge replay protection, single-use WS tickets, and server proof pinning.");
+
 if (OperatingSystem.IsWindows())
 {
     H264DecoderTests.Run();
@@ -1777,6 +1780,258 @@ static Task<(HttpStatusCode Status, string Body)> CreateAsync(HttpClient client,
     string requestId, string fileName, long size, string sha256, CancellationToken token) =>
     SendAsync(client, Authorized(HttpMethod.Post, new Uri(origin, "/v1/uploads"), bearer,
         JsonBody(new { requestId, fileName, size, sha256 })), token);
+
+static async Task RunAsymmetricAuthAndTicketTestsAsync(CancellationToken token)
+{
+    var root = Directory.CreateTempSubdirectory("hcl-asym-").FullName;
+    try
+    {
+        var stateDir = Path.Combine(root, "state");
+        var clock = new ShiftedClock();
+        using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, clock);
+        var devices = new DeviceStore(stateDir, clock);
+        var pairRequests = new PairRequestStore(clock);
+        var control = new ControlChannelHub();
+        using var shares = new ShareStore();
+        var pairing = new PairingSession(clock);
+        pairing.ResetPairedForMultiDevice();
+        var sessions = new DeviceSessionAuth(clock);
+
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "非对称鉴权电脑",
+            Devices = devices,
+            PairRequests = pairRequests,
+            Control = control,
+            Shares = shares,
+            StorageRoot = root,
+            Pairing = pairing,
+            Sessions = sessions
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+        using var client = new HttpClient(CreateHandler(identity.Authority));
+        using var invoker = new HttpMessageInvoker(CreateHandler(identity.Authority));
+
+        // 1. Invalid public key (e.g. RSA or garbage) is rejected on pair request.
+        var badNp = RandomNumberGenerator.GetBytes(32);
+        var badCreate = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/pair/requests"))
+        {
+            Content = JsonBody(new
+            {
+                clientName = "坏公钥手机",
+                platform = "harmonyos",
+                clientInstanceId = "asym-bad",
+                commit = Sha256(badNp),
+                clientPublicKey = "not-a-valid-spki"
+            })
+        }, token);
+        Require(badCreate.Status == HttpStatusCode.BadRequest && Code(badCreate.Body) == "invalid_public_key",
+            "B-S1: malformed clientPublicKey rejected");
+
+        // 2. SAS Commit-Reveal pairing with P-256 public key never returns a plaintext credential over the network.
+        using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var phoneSpkiBase64 = Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo());
+        var np = RandomNumberGenerator.GetBytes(32);
+        var npHex = Convert.ToHexString(np).ToLowerInvariant();
+        var created = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/pair/requests"))
+        {
+            Content = JsonBody(new
+            {
+                clientName = "公钥手机",
+                platform = "harmonyos",
+                clientInstanceId = "asym-inst-1",
+                commit = Sha256(np),
+                clientPublicKey = phoneSpkiBase64
+            })
+        }, token);
+        Require(created.Status == HttpStatusCode.Created, "B-S1: asymmetric pair request created");
+        var reqId = Field(created.Body, "requestId")!;
+        var nsHex = Field(created.Body, "ns")!;
+        var pollToken = Field(created.Body, "pollToken")!;
+
+        var revealMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{reqId}/reveal"))
+        {
+            Content = JsonBody(new { np = npHex })
+        };
+        revealMsg.Headers.Add("X-Pair-Token", pollToken);
+        var revealed = await SendAsync(client, revealMsg, token);
+        Require(revealed.Status == HttpStatusCode.OK, "B-S1: asymmetric reveal accepted");
+
+        var expectedSas = PairRequestStore.ComputeSasCode(identity.CaDerBase64, identity.ServerPublicKeyPin,
+            "asym-inst-1", phoneSpkiBase64, Convert.FromHexString(nsHex), np);
+        Require(pairRequests.GetPending().Single(p => p.RequestId == reqId).VerificationCode == expectedSas,
+            "B-S1: SAS code binds clientPublicKey");
+        Require(pairRequests.Approve(reqId), "B-S1: approve asymmetric pair request");
+
+        var pollMsg = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/requests/{reqId}"));
+        pollMsg.Headers.Add("X-Pair-Token", pollToken);
+        var polled = await SendAsync(client, pollMsg, token);
+        var deviceId = Field(polled.Body, "deviceId")!;
+        Require(polled.Status == HttpStatusCode.OK && Field(polled.Body, "status") == "approved" &&
+            !string.IsNullOrEmpty(deviceId) && Field(polled.Body, "credential") is null,
+            "B-S1: approved asymmetric poll response emits null credential");
+
+        var ackMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{reqId}/ack"));
+        ackMsg.Headers.Add("X-Pair-Token", pollToken);
+        Require((await SendAsync(client, ackMsg, token)).Status == HttpStatusCode.OK, "B-S1: ack asymmetric pair");
+
+        // 3. Challenge-response exchange: verify server pinned signature (B-S3) and client P-256 signature (B-S1).
+        var clientNonce = RandomNumberGenerator.GetBytes(32);
+        var clientNonceHex = Convert.ToHexString(clientNonce).ToLowerInvariant();
+        var chalResp = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/challenge"))
+        {
+            Content = JsonBody(new { deviceId, clientNonce = clientNonceHex })
+        }, token);
+        Require(chalResp.Status == HttpStatusCode.OK, "B-S1: challenge issued");
+        var challengeId = Field(chalResp.Body, "challengeId")!;
+        var serverNonceBytes = Convert.FromHexString(Field(chalResp.Body, "serverNonce")!);
+        var serverPubSpki = Convert.FromBase64String(Field(chalResp.Body, "serverPublicKey")!);
+        var serverSig = Convert.FromBase64String(Field(chalResp.Body, "serverSignature")!);
+        Require(Convert.ToBase64String(SHA256.HashData(serverPubSpki)) == identity.ServerPublicKeyPin,
+            "B-S3: challenge serverPublicKey matches pinned SPKI SHA-256");
+        using (var serverVerifyKey = ECDsa.Create())
+        {
+            serverVerifyKey.ImportSubjectPublicKeyInfo(serverPubSpki, out _);
+            var srvTranscript = DeviceSessionAuth.BuildServerChallengeTranscript(deviceId, clientNonce, serverNonceBytes);
+            Require(serverVerifyKey.VerifyData(srvTranscript, serverSig, HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence), "B-S3: challenge serverSignature verified");
+        }
+
+        // Wrong private key signature consumes the single-use challenge and returns 401.
+        using (var wrongKey = ECDsa.Create(ECCurve.NamedCurves.nistP256))
+        {
+            var cliTranscript = DeviceSessionAuth.BuildClientChallengeTranscript(deviceId, clientNonce,
+                serverNonceBytes, Convert.FromBase64String(identity.ServerPublicKeyPin));
+            var badSig = Convert.ToBase64String(wrongKey.SignData(cliTranscript, HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence));
+            var badSess = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+            {
+                Content = JsonBody(new { challengeId, deviceId, signature = badSig })
+            }, token);
+            Require(badSess.Status == HttpStatusCode.Unauthorized, "B-S1: wrong private key signature rejected");
+
+            // Replaying the consumed challenge with the real key must also fail (single-use challenge).
+            var realSigOnConsumed = Convert.ToBase64String(phoneKey.SignData(cliTranscript, HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence));
+            var replaySess = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+            {
+                Content = JsonBody(new { challengeId, deviceId, signature = realSigOnConsumed })
+            }, token);
+            Require(replaySess.Status == HttpStatusCode.Unauthorized, "B-S1: consumed challenge cannot be replayed");
+        }
+
+        // Fresh challenge signed with the real device key mints sessionToken + single-use wsTicket.
+        var chal2 = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/challenge"))
+        {
+            Content = JsonBody(new { deviceId, clientNonce = clientNonceHex })
+        }, token);
+        var challengeId2 = Field(chal2.Body, "challengeId")!;
+        var serverNonce2 = Convert.FromHexString(Field(chal2.Body, "serverNonce")!);
+        var realTranscript = DeviceSessionAuth.BuildClientChallengeTranscript(deviceId, clientNonce,
+            serverNonce2, Convert.FromBase64String(identity.ServerPublicKeyPin));
+        var realSig = Convert.ToBase64String(phoneKey.SignData(realTranscript, HashAlgorithmName.SHA256,
+            DSASignatureFormat.Rfc3279DerSequence));
+        var sessResp = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+        {
+            Content = JsonBody(new { challengeId = challengeId2, deviceId, signature = realSig })
+        }, token);
+        Require(sessResp.Status == HttpStatusCode.OK, "B-S1: valid device signature mints session");
+        var sessionToken = Field(sessResp.Body, "sessionToken")!;
+        var wsTicket = Field(sessResp.Body, "wsTicket")!;
+
+        // Replaying the same valid signature + challengeId a second time is rejected.
+        var replayValid = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+        {
+            Content = JsonBody(new { challengeId = challengeId2, deviceId, signature = realSig })
+        }, token);
+        Require(replayValid.Status == HttpStatusCode.Unauthorized, "B-S1: challenge replay after success rejected");
+
+        // Short-lived sessionToken authenticates /v1/devices/self.
+        var selfResp = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/devices/self"), sessionToken), token);
+        Require(selfResp.Status == HttpStatusCode.OK && Field(selfResp.Body, "deviceId") == deviceId,
+            "B-S1: short-lived sessionToken authenticates /v1/devices/self");
+
+        // 4. Control WebSocket: ?token= query string MUST be rejected (3A-S6), ?ticket= succeeds once with serverProof (B-S3) and fails on replay.
+        using (var legacyTokenQueryWs = new ClientWebSocket())
+        {
+            var forbiddenPassed = false;
+            try
+            {
+                await legacyTokenQueryWs.ConnectAsync(new UriBuilder(origin)
+                {
+                    Scheme = "wss",
+                    Path = "/v1/control",
+                    Query = "token=" + Uri.EscapeDataString(sessionToken)
+                }.Uri, invoker, token);
+                forbiddenPassed = true;
+            }
+            catch (WebSocketException)
+            {
+            }
+            Require(!forbiddenPassed, "3A-S6: /v1/control?token= query parameter is rejected");
+        }
+
+        var ticketUri = new UriBuilder(origin)
+        {
+            Scheme = "wss",
+            Path = "/v1/control",
+            Query = "ticket=" + Uri.EscapeDataString(wsTicket)
+        }.Uri;
+        using (var ticketWs = new ClientWebSocket())
+        {
+            await ticketWs.ConnectAsync(ticketUri, invoker, token);
+            using var bufferOwner = System.Buffers.MemoryPool<byte>.Shared.Rent(4096);
+            var recv = await ticketWs.ReceiveAsync(bufferOwner.Memory, token);
+            using var helloDoc = JsonDocument.Parse(bufferOwner.Memory[..recv.Count]);
+            var helloRoot = helloDoc.RootElement;
+            var helloPubKey = Convert.FromBase64String(helloRoot.GetProperty("serverPublicKey").GetString()!);
+            var helloProof = Convert.FromBase64String(helloRoot.GetProperty("serverProof").GetString()!);
+            Require(Convert.ToBase64String(SHA256.HashData(helloPubKey)) == identity.ServerPublicKeyPin,
+                "B-S3: WS hello serverPublicKey matches pinned SPKI");
+            using var wsVerifyKey = ECDsa.Create();
+            wsVerifyKey.ImportSubjectPublicKeyInfo(helloPubKey, out _);
+            var wsTranscript = DeviceSessionAuth.BuildWsHelloTranscript(deviceId, clientNonce, serverNonce2);
+            Require(wsVerifyKey.VerifyData(wsTranscript, helloProof, HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence), "B-S3: WS hello serverProof verified");
+            await ticketWs.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", token);
+        }
+
+        // Reusing the single-use wsTicket a second time MUST fail with 401.
+        using (var replayWs = new ClientWebSocket())
+        {
+            var replayed = false;
+            try
+            {
+                await replayWs.ConnectAsync(ticketUri, invoker, token);
+                replayed = true;
+            }
+            catch (WebSocketException)
+            {
+            }
+            Require(!replayed, "3A-S6: single-use wsTicket cannot be replayed");
+        }
+
+        // 5. Persistence across DeviceStore reload & immediate revocation of active sessions.
+        using (var reloaded = new DeviceStore(stateDir, clock))
+        {
+            Require(reloaded.VerifyDeviceSignature(deviceId, realTranscript, Convert.FromBase64String(realSig)),
+                "B-S1: device public key persisted and reloaded from DPAPI store");
+        }
+
+        Require(devices.Revoke(deviceId), "B-S1: revoke asymmetric device");
+        var revokedSelf = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/devices/self"), sessionToken), token);
+        Require(revokedSelf.Status == HttpStatusCode.Unauthorized, "B-S1: revoking device immediately invalidates active sessionToken");
+
+        await app.StopAsync(token);
+        devices.Dispose();
+    }
+    finally
+    {
+        Directory.Delete(root, recursive: true);
+    }
+}
 
 static Task<(HttpStatusCode Status, string Body)> PutChunkAsync(HttpClient client, Uri origin, string bearer,
     string uploadId, long offset, byte[] data, int start, int length, CancellationToken token)

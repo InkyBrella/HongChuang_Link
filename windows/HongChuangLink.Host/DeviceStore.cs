@@ -48,6 +48,12 @@ public sealed class DeviceStore : IDisposable
     /// </summary>
     public event Action<string>? DeviceReplaced;
 
+    /// <summary>
+    /// Raised after a device is removed through <see cref="Revoke"/>, so live sessions and tickets for it
+    /// can be dropped at once.
+    /// </summary>
+    public event Action<string>? DeviceRevoked;
+
     public DeviceStore(string stateDirectory, TimeProvider? clock = null)
     {
         if (string.IsNullOrWhiteSpace(stateDirectory))
@@ -121,6 +127,11 @@ public sealed class DeviceStore : IDisposable
         {
             foreach (var device in _state.Devices)
             {
+                if (string.IsNullOrEmpty(device.CredentialHash) || device.CredentialHash.Length != 64)
+                {
+                    continue;
+                }
+
                 if (CryptographicOperations.FixedTimeEquals(Convert.FromHexString(device.CredentialHash), hash))
                 {
                     return device.DeviceId;
@@ -131,9 +142,50 @@ public sealed class DeviceStore : IDisposable
         return null;
     }
 
-    public (string DeviceId, string Credential)? AddDevice(string deviceName, string platform, string? lastKnownIp,
-        string? clientInstanceId = null)
+    /// <summary>
+    /// Verifies a DER ECDSA P-256/SHA-256 signature against the stored public key of a device. Returns
+    /// false for unknown devices, devices without an asymmetric key, or malformed input.
+    /// </summary>
+    public bool VerifyDeviceSignature(string? deviceId, ReadOnlySpan<byte> message, ReadOnlySpan<byte> derSignature)
     {
+        string? spki;
+        lock (_gate)
+        {
+            spki = FindLocked(deviceId)?.PublicKeySpki;
+        }
+
+        if (string.IsNullOrEmpty(spki))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var ecdsa = ECDsa.Create();
+            ecdsa.ImportSubjectPublicKeyInfo(Convert.FromBase64String(spki), out _);
+            return ecdsa.VerifyData(message, derSignature, HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence);
+        }
+        catch (Exception error) when (error is CryptographicException or FormatException)
+        {
+            return false;
+        }
+    }
+
+    public (string DeviceId, string Credential)? AddDevice(string deviceName, string platform, string? lastKnownIp,
+        string? clientInstanceId = null, string? publicKeySpki = null)
+    {
+        string? normalizedKey = null;
+        if (!string.IsNullOrEmpty(publicKeySpki))
+        {
+            if (!DeviceSessionAuth.TryNormalizeP256Spki(publicKeySpki, out var normKey))
+            {
+                return null;
+            }
+
+            normalizedKey = normKey;
+        }
+
         lock (_gate)
         {
             if (_disposed)
@@ -150,9 +202,15 @@ public sealed class DeviceStore : IDisposable
                 (removed, inheritDefault) = DetachSupersededLocked(cleanClient, normIp);
             }
 
-            var credential = NewSecret(32);
+            var credential = normalizedKey is null ? NewSecret(32) : string.Empty;
             var deviceId = NewSecret(16);
             var device = CreateEntry(deviceId, credential, deviceName, platform, lastKnownIp);
+            if (normalizedKey is not null)
+            {
+                device.PublicKeySpki = normalizedKey;
+                device.CredentialHash = string.Empty;
+            }
+
             if (cleanClient is not null)
             {
                 device.ClientInstanceId = cleanClient;
@@ -189,10 +247,25 @@ public sealed class DeviceStore : IDisposable
     /// Persists a device credential that was minted elsewhere (for example the QR invitation flow).
     /// The credential is stored only as a hash.
     /// </summary>
-    public bool RecordDevice(string deviceId, string credential, string? deviceName, string? platform,
-        string? lastKnownIp, string? clientInstanceId = null)
+    public bool RecordDevice(string deviceId, string? credential, string? deviceName, string? platform,
+        string? lastKnownIp, string? clientInstanceId = null, string? publicKeySpki = null)
     {
-        if (string.IsNullOrEmpty(deviceId) || string.IsNullOrEmpty(credential))
+        string? normalizedKey = null;
+        if (!string.IsNullOrEmpty(publicKeySpki))
+        {
+            if (!DeviceSessionAuth.TryNormalizeP256Spki(publicKeySpki, out var normKey))
+            {
+                return false;
+            }
+
+            normalizedKey = normKey;
+        }
+        else if (string.IsNullOrEmpty(credential))
+        {
+            return false;
+        }
+
+        if (string.IsNullOrEmpty(deviceId))
         {
             return false;
         }
@@ -218,7 +291,13 @@ public sealed class DeviceStore : IDisposable
                 (removed, inheritDefault) = DetachSupersededLocked(cleanClient, normIp);
             }
 
-            var device = CreateEntry(deviceId, credential, deviceName, platform, lastKnownIp);
+            var device = CreateEntry(deviceId, credential ?? string.Empty, deviceName, platform, lastKnownIp);
+            if (normalizedKey is not null)
+            {
+                device.PublicKeySpki = normalizedKey;
+                device.CredentialHash = string.Empty;
+            }
+
             if (cleanClient is not null)
             {
                 device.ClientInstanceId = cleanClient;
@@ -307,6 +386,14 @@ public sealed class DeviceStore : IDisposable
             }
 
             SaveLocked();
+            try
+            {
+                DeviceRevoked?.Invoke(target.DeviceId);
+            }
+            catch (Exception)
+            {
+            }
+
             return true;
         }
     }
@@ -560,10 +647,27 @@ public sealed class DeviceStore : IDisposable
                     };
                     foreach (var device in parsed.Devices ?? [])
                     {
-                        if (string.IsNullOrEmpty(device.DeviceId) || string.IsNullOrEmpty(device.CredentialHash) ||
-                            device.CredentialHash.Length != 64)
+                        var hasCredential = !string.IsNullOrEmpty(device.CredentialHash) &&
+                                            device.CredentialHash.Length == 64;
+                        var hasPublicKey = DeviceSessionAuth.TryNormalizeP256Spki(device.PublicKeySpki, out var normSpki);
+                        if (string.IsNullOrEmpty(device.DeviceId) || (!hasCredential && !hasPublicKey))
                         {
                             continue;
+                        }
+
+                        if (hasPublicKey)
+                        {
+                            device.PublicKeySpki = normSpki;
+                        }
+                        else
+                        {
+                            device.PublicKeySpki = null;
+                        }
+
+                        if (!hasCredential)
+                        {
+                            // A malformed hash would otherwise look like a real one; only asymmetric auth applies.
+                            device.CredentialHash = string.Empty;
                         }
 
                         device.Platform = NormalizePlatform(device.Platform);
@@ -723,6 +827,7 @@ public sealed class DeviceStore : IDisposable
         public string Platform { get; set; } = "harmonyos";
         public string? ClientInstanceId { get; set; }
         public string CredentialHash { get; set; } = string.Empty;
+        public string? PublicKeySpki { get; set; }
         public string? LastKnownIp { get; set; }
         public bool IsDefault { get; set; }
         public DateTimeOffset PairedAtUtc { get; set; }

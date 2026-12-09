@@ -29,6 +29,7 @@ public sealed class HostContext
     public required ControlChannelHub Control { get; init; }
     public required ShareStore Shares { get; init; }
     public required string StorageRoot { get; init; }
+    public DeviceSessionAuth Sessions { get; init; } = new();
     public TimeSpan ControlIdleTimeout { get; init; } = TimeSpan.FromSeconds(45);
     public PairingSession? Pairing { get; init; }
 }
@@ -116,12 +117,41 @@ public static class ProbeHost
         var pairs = context.PairRequests;
         var control = context.Control;
         var shares = context.Shares;
+        var sessions = context.Sessions;
 
-        devices.DeviceReplaced += replacedId => { _ = control.RevokeAsync(replacedId); };
+        devices.DeviceReplaced += replacedId =>
+        {
+            sessions.RevokeDevice(replacedId);
+            _ = control.RevokeAsync(replacedId);
+        };
+        devices.DeviceRevoked += revokedId => { sessions.RevokeDevice(revokedId); };
+
+        string? ResolveBearerDeviceId(string? token)
+        {
+            if (string.IsNullOrEmpty(token))
+            {
+                return null;
+            }
+
+            var sessionDeviceId = sessions.ResolveSessionDeviceId(token);
+            if (sessionDeviceId is not null)
+            {
+                if (devices.GetDevice(sessionDeviceId) is not null)
+                {
+                    return sessionDeviceId;
+                }
+
+                sessions.RevokeDevice(sessionDeviceId);
+                return null;
+            }
+
+            // Legacy symmetric devices authenticate by their long-lived credential.
+            return devices.FindDeviceIdByCredential(token);
+        }
 
         bool Authorize(string credential)
         {
-            var deviceId = devices.FindDeviceIdByCredential(credential);
+            var deviceId = ResolveBearerDeviceId(credential);
             if (deviceId is not null)
             {
                 devices.MarkSeen(deviceId, null);
@@ -142,7 +172,13 @@ public static class ProbeHost
             }
 
             var credential = authorization[7..];
-            return Authorize(credential) ? devices.FindDeviceIdByCredential(credential) : null;
+            var deviceId = ResolveBearerDeviceId(credential);
+            if (deviceId is not null)
+            {
+                devices.MarkSeen(deviceId, null);
+            }
+
+            return deviceId;
         }
 
         EnableUploads(app, new UploadStore(context.StorageRoot), Authorize);
@@ -172,17 +208,22 @@ public static class ProbeHost
                 return Results.StatusCode(413);
             }
 
-            var result = context.Pairing?.Redeem(request?.Token);
+            var result = context.Pairing?.Redeem(request?.Token, request?.ClientPublicKey);
             if (result is not { } paired)
             {
                 return Results.Json(new { code = "invalid_invitation" }, statusCode: 403);
             }
 
-            devices.RecordDevice(paired.DeviceId, paired.Credential, request?.ClientName, "harmonyos",
-                http.Connection.RemoteIpAddress?.ToString(), request?.ClientInstanceId);
+            if (!devices.RecordDevice(paired.DeviceId, paired.Credential, request?.ClientName, "harmonyos",
+                    http.Connection.RemoteIpAddress?.ToString(), request?.ClientInstanceId, request?.ClientPublicKey))
+            {
+                return Results.Json(new { code = "invalid_public_key" }, UploadJson, statusCode: 400);
+            }
+
             context.Pairing?.ResetPairedForMultiDevice();
             control.NotifyDevicesChanged();
-            return Results.Json(new { paired.DeviceId, paired.Credential }, UploadJson, statusCode: 201);
+            return Results.Json(new { deviceId = paired.DeviceId, credential = paired.Credential }, UploadJson,
+                statusCode: 201);
         });
 
         app.MapGet("/v1/discover/info", () => Results.Json(new
@@ -199,16 +240,8 @@ public static class ProbeHost
         app.MapGet("/v1/devices/self", (HttpContext http) =>
         {
             http.Response.Headers.CacheControl = "no-store";
-            string? credential = null;
-            var authorization = http.Request.Headers.Authorization;
-            if (authorization is { Count: > 0 } && authorization.ToString() is { Length: > 7 } header &&
-                header.AsSpan(0, 7).Equals("Bearer ", StringComparison.OrdinalIgnoreCase))
-            {
-                credential = header[7..];
-            }
-
-            if (credential is null || !Authorize(credential) ||
-                devices.FindDeviceIdByCredential(credential) is not { } deviceId)
+            var deviceId = AuthenticatedDeviceId(http.Request.Headers.Authorization);
+            if (deviceId is null)
             {
                 return Results.Json(new { code = "unauthorized" }, UploadJson, statusCode: 401);
             }
@@ -255,6 +288,8 @@ public static class ProbeHost
                     return Results.Json(new { code = "invalid_commit" }, statusCode: 400);
                 case PairCreateOutcome.InvalidInstanceId:
                     return Results.Json(new { code = "invalid_instance_id" }, statusCode: 400);
+                case PairCreateOutcome.InvalidPublicKey:
+                    return Results.Json(new { code = "invalid_public_key" }, statusCode: 400);
                 case PairCreateOutcome.TooManyRequests:
                     return Results.Json(new { code = "too_many_requests" }, statusCode: 429);
             }
@@ -321,12 +356,13 @@ public static class ProbeHost
             var pollToken = http.Request.Headers["X-Pair-Token"].ToString();
             var name = pairs.GetDeviceName(requestId);
             var clientInstanceId = pairs.GetClientInstanceId(requestId);
+            var clientPublicKey = pairs.GetClientPublicKey(requestId);
             var (outcome, response) = pairs.Poll(requestId, pollToken, () =>
             {
                 var added = devices.AddDevice(name ?? "HarmonyOS 手机", "harmonyos",
-                    http.Connection.RemoteIpAddress?.ToString(), clientInstanceId)
+                    http.Connection.RemoteIpAddress?.ToString(), clientInstanceId, clientPublicKey)
                     ?? throw new InvalidOperationException("Device store is unavailable.");
-                return added;
+                return (added.DeviceId, string.IsNullOrEmpty(added.Credential) ? null : added.Credential);
             }, context.Identity.ServerId, context.DeviceName);
 
             switch (outcome)
@@ -366,6 +402,150 @@ public static class ProbeHost
             return Results.Json(new { requestId, status = PairRequestStore.StatusRedeemed }, UploadJson);
         });
 
+        app.MapPost("/v1/auth/challenge", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var bodyLimit = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (bodyLimit is { IsReadOnly: false })
+            {
+                bodyLimit.MaxRequestBodySize = 1024;
+            }
+
+            AuthChallengeBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<AuthChallengeBody>(
+                    http.Request.Body, UploadJson, http.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { code = "invalid_json" }, statusCode: 400);
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == 413)
+            {
+                return Results.StatusCode(413);
+            }
+
+            var remoteIp = http.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+            var result = sessions.IssueChallenge(body?.DeviceId, body?.ClientNonce, remoteIp, context.Identity);
+            if (result is null)
+            {
+                return Results.Json(new { code = "invalid_challenge_request" }, statusCode: 400);
+            }
+
+            if (result.RateLimited)
+            {
+                return Results.Json(new { code = "too_many_requests" }, statusCode: 429);
+            }
+
+            return Results.Json(new
+            {
+                challengeId = result.ChallengeId,
+                serverNonce = result.ServerNonceHex,
+                algorithm = result.ServerAlgorithm,
+                serverPublicKey = result.ServerPublicKey,
+                serverSignature = result.ServerSignature,
+                expiresInSeconds = result.ExpiresInSeconds
+            }, UploadJson);
+        });
+
+        app.MapPost("/v1/auth/session", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var bodyLimit = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (bodyLimit is { IsReadOnly: false })
+            {
+                bodyLimit.MaxRequestBodySize = 1024;
+            }
+
+            AuthSessionBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<AuthSessionBody>(
+                    http.Request.Body, UploadJson, http.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { code = "invalid_json" }, statusCode: 400);
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == 413)
+            {
+                return Results.StatusCode(413);
+            }
+
+            var session = sessions.ExchangeSession(body?.ChallengeId, body?.DeviceId, body?.Signature,
+                context.Identity, devices.VerifyDeviceSignature);
+            if (session is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, statusCode: 401);
+            }
+
+            devices.MarkSeen(body!.DeviceId!, http.Connection.RemoteIpAddress?.ToString());
+            return Results.Json(new
+            {
+                sessionToken = session.SessionToken,
+                expiresInSeconds = session.ExpiresInSeconds,
+                wsTicket = session.WsTicket,
+                wsTicketExpiresInSeconds = session.WsTicketExpiresInSeconds
+            }, UploadJson);
+        });
+
+        app.MapPost("/v1/auth/ws-ticket", async (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            var bodyLimit = http.Features.Get<IHttpMaxRequestBodySizeFeature>();
+            if (bodyLimit is { IsReadOnly: false })
+            {
+                bodyLimit.MaxRequestBodySize = 1024;
+            }
+
+            string? bearerToken = null;
+            var authorization = http.Request.Headers.Authorization;
+            if (authorization is { Count: > 0 } && authorization.ToString() is { Length: > 7 } header &&
+                header.AsSpan(0, 7).Equals("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                bearerToken = header[7..];
+            }
+
+            if (string.IsNullOrEmpty(bearerToken))
+            {
+                return Results.Json(new { code = "unauthorized" }, statusCode: 401);
+            }
+
+            AuthWsTicketBody? body;
+            try
+            {
+                body = await JsonSerializer.DeserializeAsync<AuthWsTicketBody>(
+                    http.Request.Body, UploadJson, http.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.Json(new { code = "invalid_json" }, statusCode: 400);
+            }
+            catch (BadHttpRequestException error) when (error.StatusCode == 413)
+            {
+                return Results.StatusCode(413);
+            }
+
+            var ticket = sessions.IssueWsTicketFromSession(bearerToken, body?.ClientNonce);
+            if (ticket is null && devices.FindDeviceIdByCredential(bearerToken) is { } legacyDeviceId)
+            {
+                ticket = sessions.IssueWsTicketForDevice(legacyDeviceId, body?.ClientNonce);
+            }
+
+            if (ticket is null)
+            {
+                return Results.Json(new { code = "unauthorized" }, statusCode: 401);
+            }
+
+            return Results.Json(new
+            {
+                wsTicket = ticket.WsTicket,
+                serverNonce = ticket.ServerNonceHex,
+                expiresInSeconds = ticket.ExpiresInSeconds
+            }, UploadJson);
+        });
+
         app.MapDelete("/v1/devices/{deviceId}", async (HttpContext http) =>
         {
             http.Response.Headers.CacheControl = "no-store";
@@ -393,7 +573,7 @@ public static class ProbeHost
         });
 
         app.MapGet("/v1/control", async (HttpContext http) =>
-            await HandleControlAsync(http, context, Authorize));
+            await HandleControlAsync(http, context, ResolveBearerDeviceId));
 
         shares.Changed += status =>
         {
@@ -410,32 +590,33 @@ public static class ProbeHost
         return app;
     }
 
-    private static async Task HandleControlAsync(HttpContext http, HostContext context, Func<string, bool> authorize)
+    private static async Task HandleControlAsync(HttpContext http, HostContext context,
+        Func<string?, string?> resolveDeviceId)
     {
         http.Response.Headers.CacheControl = "no-store";
-        var authorization = http.Request.Headers.Authorization;
-        string? credential = null;
-        if (authorization is { Count: > 0 } && authorization.ToString() is { Length: > 7 } header &&
-            header.AsSpan(0, 7).Equals("Bearer ", StringComparison.OrdinalIgnoreCase))
-        {
-            credential = header[7..];
-        }
-
-        // The control WebSocket always runs inside the persistent CA TLS channel; accepting the credential
-        // from the query string covers real-device NetworkKit builds that drop custom request headers.
-        if (string.IsNullOrEmpty(credential))
-        {
-            var queryToken = http.Request.Query["token"].ToString();
-            if (!string.IsNullOrEmpty(queryToken))
-            {
-                credential = queryToken;
-            }
-        }
 
         string? deviceId = null;
-        if (!string.IsNullOrEmpty(credential) && authorize(credential))
+        string? helloServerPubKey = null;
+        string? helloServerProof = null;
+
+        var queryTicket = http.Request.Query["ticket"].ToString();
+        if (!string.IsNullOrEmpty(queryTicket))
         {
-            deviceId = context.Devices.FindDeviceIdByCredential(credential);
+            if (context.Sessions.TryConsumeWsTicket(queryTicket, context.Identity, out var ticketDeviceId,
+                    out helloServerPubKey, out helloServerProof) &&
+                context.Devices.GetDevice(ticketDeviceId!) is not null)
+            {
+                deviceId = ticketDeviceId;
+            }
+        }
+        else
+        {
+            var authorization = http.Request.Headers.Authorization;
+            if (authorization is { Count: > 0 } && authorization.ToString() is { Length: > 7 } header &&
+                header.AsSpan(0, 7).Equals("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                deviceId = resolveDeviceId(header[7..]);
+            }
         }
 
         if (deviceId is null || !http.WebSockets.IsWebSocketRequest)
@@ -467,7 +648,9 @@ public static class ProbeHost
                 deviceName = context.DeviceName,
                 deviceId,
                 autoConnectMode = context.Devices.AutoConnectMode,
-                hasActiveOffer = string.Equals(context.Shares.GetStatus().State, "active", StringComparison.Ordinal)
+                hasActiveOffer = string.Equals(context.Shares.GetStatus().State, "active", StringComparison.Ordinal),
+                serverPublicKey = helloServerPubKey,
+                serverProof = helloServerProof
             };
             await context.Control.SendOnAsync(deviceId, socket, hello, cts.Token);
 
@@ -839,11 +1022,15 @@ public static class ProbeHost
     private sealed record UploadCreateRequest(string? RequestId, string? FileName, long? Size, string? Sha256);
 
     private sealed record UploadError(string Code);
-    private sealed record PairRequest(string? Token, string? ClientName, string? ClientInstanceId);
+    private sealed record PairRequest(string? Token, string? ClientName, string? ClientInstanceId,
+        string? ClientPublicKey);
     private sealed record PairRequestBody(string? ClientName, string? Platform, string? ClientInstanceId,
         string? Commit, string? ClientPublicKey);
 
     private sealed record PairRevealBody(string? Np);
+    private sealed record AuthChallengeBody(string? DeviceId, string? ClientNonce);
+    private sealed record AuthSessionBody(string? ChallengeId, string? DeviceId, string? Signature);
+    private sealed record AuthWsTicketBody(string? ClientNonce);
     private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId);
 
     private static async Task EchoAsync(HttpContext context, CancellationToken stoppingToken,

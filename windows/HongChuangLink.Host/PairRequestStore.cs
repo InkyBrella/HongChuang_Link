@@ -11,6 +11,7 @@ public enum PairCreateOutcome
     Created,
     InvalidCommit,
     InvalidInstanceId,
+    InvalidPublicKey,
     TooManyRequests
 }
 
@@ -94,6 +95,16 @@ public sealed class PairRequestStore
             if (publicKey.Length > 512 || publicKey.Contains('\0'))
             {
                 return (PairCreateOutcome.InvalidCommit, null);
+            }
+
+            if (!string.IsNullOrEmpty(publicKey))
+            {
+                if (!DeviceSessionAuth.TryNormalizeP256Spki(publicKey, out var normalizedKey))
+                {
+                    return (PairCreateOutcome.InvalidPublicKey, null);
+                }
+
+                publicKey = normalizedKey;
             }
 
             // A phone that asks again (same source and instance) replaces its own earlier request instead of
@@ -264,7 +275,7 @@ public sealed class PairRequestStore
     /// <see cref="ClaimWindow"/>, and returns it until the phone acknowledges.
     /// </summary>
     public (PairPollOutcome Outcome, PairRequestResponse? Response) Poll(string? requestId, string? pollToken,
-        Func<(string DeviceId, string Credential)> issue, string serverId, string serverName)
+        Func<(string DeviceId, string? Credential)> issue, string serverId, string serverName)
     {
         lock (_gate)
         {
@@ -285,12 +296,13 @@ public sealed class PairRequestStore
                 {
                     var issued = issue();
                     entry.Issued = true;
+                    entry.Claimable = true;
                     entry.DeviceId = issued.DeviceId;
-                    entry.ClaimableCredential = issued.Credential;
+                    entry.ClaimableCredential = string.IsNullOrEmpty(issued.Credential) ? null : issued.Credential;
                     entry.ClaimExpiresAtUtc = _clock.GetUtcNow() + ClaimWindow;
                 }
 
-                if (entry.ClaimableCredential is not null)
+                if (entry.Claimable)
                 {
                     return (PairPollOutcome.Ok, new PairRequestResponse(entry.RequestId, StatusApproved,
                         entry.DeviceId, entry.ClaimableCredential, serverId, serverName));
@@ -322,6 +334,7 @@ public sealed class PairRequestStore
 
             if (entry.Issued)
             {
+                entry.Claimable = false;
                 entry.ClaimableCredential = null;
                 entry.Status = StatusRedeemed;
                 return true;
@@ -347,6 +360,20 @@ public sealed class PairRequestStore
         }
     }
 
+    public string? GetClientPublicKey(string? requestId)
+    {
+        lock (_gate)
+        {
+            if (requestId is null || !_byId.TryGetValue(requestId, out var entry) ||
+                string.IsNullOrEmpty(entry.ClientPublicKeyBase64))
+            {
+                return null;
+            }
+
+            return entry.ClientPublicKeyBase64;
+        }
+    }
+
     private void PruneLocked()
     {
         var now = _clock.GetUtcNow();
@@ -358,8 +385,9 @@ public sealed class PairRequestStore
                 entry.Status = StatusExpired;
             }
 
-            if (entry.ClaimableCredential is not null && now >= entry.ClaimExpiresAtUtc)
+            if (entry.Claimable && now >= entry.ClaimExpiresAtUtc)
             {
+                entry.Claimable = false;
                 entry.ClaimableCredential = null;
                 entry.Status = StatusRedeemed;
             }
@@ -449,6 +477,7 @@ public sealed class PairRequestStore
         public DateTimeOffset ExpiresAtUtc { get; init; }
         public string Status { get; set; } = StatusAwaitingReveal;
         public bool Issued { get; set; }
+        public bool Claimable { get; set; }
         public string? DeviceId { get; set; }
         public string? ClaimableCredential { get; set; }
         public DateTimeOffset ClaimExpiresAtUtc { get; set; }
