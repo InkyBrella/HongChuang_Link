@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "description": "Cross-platform deterministic test vectors shared by Windows (.NET xUnit) and HarmonyOS (ArkTS) protocol suites. Ephemeral keys below are generated solely for unit testing.",
+  "sasCommitReveal": {
+    "caDerBase64": "SG9uZ0NodWFuZy1MaW5rLVRlc3RWZWN0b3ItUm9vdENBLURFUi12MQ==",
+    "serverSpkiSha256Base64": "nYLSHoibYL+SsiZfAbEc0J3zy5MzV/4ddl0+hi9voTU=",
+    "clientInstanceId": "hm-inst-2026-cscc-vector-01",
+    "clientPublicKeyBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcPigvacF6xByKvaMSXLvL/ipxQLEVfwwkGu3iq8sOuSOP06KfxpSuf1J1CfTYQymcx9JQ8RtAyRhVuBB6lb+bw==",
+    "nsHex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "npHex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+    "expectedCommitHex": "cbc32f41bbb1b704b200067859a90d4c4376e0e34b4669d4120617e555e01e20",
+    "expectedSasCode": "244703"
+  },
+  "asymmetricAuth": {
+    "deviceId": "Fsj_bYiLv_s3eZI43uKJIw",
+    "clientNonceHex": "102030405060708090a0b0c0d0e0f00102030405060708090a0b0c0d0e0f0011",
+    "serverNonceHex": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "serverPublicKeySpkiBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+nJPx5LcpGqvKQmz+zK8YaQs8Gf/QvlRArvHdEhG3im3JMIr2Shbb9vUv0hBnZ8sgAU17fg9WMzhJgIIGx+MQQ==",
+    "serverSpkiSha256Base64": "nYLSHoibYL+SsiZfAbEc0J3zy5MzV/4ddl0+hi9voTU=",
+    "clientPublicKeySpkiBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcPigvacF6xByKvaMSXLvL/ipxQLEVfwwkGu3iq8sOuSOP06KfxpSuf1J1CfTYQymcx9JQ8RtAyRhVuBB6lb+bw==",
+    "serverChallengeTranscriptHex": "68636c2d7372762d617574682d76310046736a5f6259694c765f7333655a493433754b4a497700102030405060708090a0b0c0d0e0f00102030405060708090a0b0c0d0e0f0011fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "serverChallengeSignatureDerBase64": "MEUCIFZqhNpILlbtzWi5wO0I1LzBs3qJ2ItaPDbPxb6oPBFcAiEAu2xhw3LlZXGdugWww1Et5VkMylvhIVmn3TihuQXghvk=",
+    "clientChallengeTranscriptHex": "68636c2d636c692d617574682d76310046736a5f6259694c765f7333655a493433754b4a497700102030405060708090a0b0c0d0e0f00102030405060708090a0b0c0d0e0f0011fedcba9876543210fedcba9876543210fedcba9876543210fedcba98765432109d82d21e889b60bf92b2265f01b11cd09df3cb933357fe1d765d3e862f6fa135",
+    "clientChallengeSignatureDerBase64": "MEUCIQCQqA06Bv0PEWfZDsZDPx8d6C56t6R+VUqKeXFvXi2ECgIgNpNUUW4bMvDhUDfPYYKMOg1pSyaG2jzFUaBrigUdIlQ=",
+    "wsHelloTranscriptHex": "68636c2d77732d68656c6c6f2d76310046736a5f6259694c765f7333655a493433754b4a497700102030405060708090a0b0c0d0e0f00102030405060708090a0b0c0d0e0f0011fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "wsHelloSignatureDerBase64": "MEQCIEM6WUs7EgKpko4X0cIhKedkYN7Rc4kP4xgMLSXq64IrAiAL1JChMXfoMJb4ChvqC3iSFoYii1M+hFdCUDu0nxVh1w=="
+  },
+  "mediaFrameHeader": {
+    "version": 1,
+    "flags": 3,
+    "seq": 42,
+    "captureTsUs": 1734220000123456,
+    "encodeDoneTsUs": 1734220000128900,
+    "width": 720,
+    "height": 1280,
+    "rotation": 90,
+    "temporalLayer": 0,
+    "degradationLevel": 1,
+    "expectedWireHex": "484c01030000002a000629438f11da40000629438f11ef8402d00500005a0001"
+  }
+}
