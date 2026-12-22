@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../HongChuangLink.Core/HongChuangLink.Core.csproj" />
     <ProjectReference Include="../HongChuangLink.Host/HongChuangLink.Host.csproj" />
+    <ProjectReference Include="../HongChuangLink.Media/HongChuangLink.Media.csproj" />
   </ItemGroup>
 </Project>
