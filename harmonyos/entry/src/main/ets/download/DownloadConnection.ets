@@ -1,5 +1,11 @@
+/**
+ * @file 反向分享下载连接模块。
+ * 封装向 Windows 端查询反向分享元数据与分块流式拉取文件数据的
+ * HTTPS 请求，包含分享字段合法性校验、分享失效与凭证失效的
+ * 错误映射，以及按偏移量分块拉取下载流。
+ */
 import { http } from '@kit.NetworkKit';
-import { loadStoredPairing, StoredPairing } from '../pairing/PairingAsset';
+import { loadStoredPairing, loadStoredPairingByDevice, StoredPairing } from '../pairing/PairingAsset';
 import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnection';
 import { isUploadIdentifier, maxUploadSize, validTransferChunkSize } from '../upload/UploadFile';
 
@@ -24,6 +30,9 @@ export class OfferChangedError extends Error {
   }
 }
 
+/**
+ * 校验分享元数据的标识、文件名、大小、哈希与分块参数合法性。
+ */
 export function validDownloadOffer(offer: DownloadOffer | null): boolean {
   if (offer === null || !isUploadIdentifier(offer.offerId) || typeof offer.fileName !== 'string' ||
     !(offer.fileName.length > 0 && offer.fileName.length <= 1020) || offer.fileName === '.' || offer.fileName === '..' ||
@@ -46,8 +55,14 @@ export function validDownloadOffer(offer: DownloadOffer | null): boolean {
   return true;
 }
 
+/**
+ * 加载与设备匹配的配对信息，配对已变化时抛出错误。
+ */
 export async function downloadPairing(deviceId: string): Promise<StoredPairing> {
-  const pairing = await loadStoredPairing();
+  let pairing = await loadStoredPairingByDevice(deviceId);
+  if (pairing === undefined) {
+    pairing = await loadStoredPairing();
+  }
   if (pairing === undefined || pairing.deviceId !== deviceId) {
     throw new Error('配对已变化，请从当前设备重新查找分享。');
   }
@@ -67,6 +82,9 @@ function checkDownloadResponse(response: PairedResponse): void {
   throw new Error(`Windows 返回 HTTP ${response.responseCode}。`);
 }
 
+/**
+ * 查询 Windows 端当前生效的唯一反向分享元数据。
+ */
 export async function findDownloadOffer(deviceId: string): Promise<DownloadOffer | undefined> {
   const pairing = await downloadPairing(deviceId);
   const response = await pairedTransferRequest(pairing, http.RequestMethod.GET, offersPath);
@@ -88,6 +106,9 @@ export async function findDownloadOffer(deviceId: string): Promise<DownloadOffer
   throw new Error('Windows 返回了无效的分享列表。');
 }
 
+/**
+ * 向 Windows 端复核分享未变更，并补充分块哈希列表。
+ */
 export async function verifyDownloadOffer(pairing: StoredPairing, offer: DownloadOffer): Promise<void> {
   const response = await pairedTransferRequest(pairing, http.RequestMethod.GET, `${offersPath}/${offer.offerId}`);
   checkDownloadResponse(response);
@@ -104,6 +125,9 @@ export async function verifyDownloadOffer(pairing: StoredPairing, offer: Downloa
   throw new OfferChangedError();
 }
 
+/**
+ * 按偏移量拉取一块下载数据，并校验返回长度与期望一致。
+ */
 export async function downloadBlock(pairing: StoredPairing, offer: DownloadOffer, offset: number): Promise<ArrayBuffer> {
   const response = await pairedTransferRequest(pairing, http.RequestMethod.GET,
     `${offersPath}/${offer.offerId}/chunks/${offset}`, undefined, 15000, offer.chunkSize);
