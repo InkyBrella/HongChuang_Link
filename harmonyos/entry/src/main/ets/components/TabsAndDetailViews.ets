@@ -1,5 +1,22 @@
+/**
+ * @file 底部导航页签、统一目标电脑状态头部卡片、文件收发历史列表、独立发送/接收专页与设备列表视图。
+ */
 import { common } from '@kit.AbilityKit';
 import { DownloadPanel } from '../download/DownloadPanel';
+import { UploadPanel } from '../upload/UploadPanel';
+import { ScreenShareStatus } from '../model/FrontendModels';
+import {
+  clearFileTransferHistory,
+  FileTransferDirection,
+  FileTransferHistoryItem,
+  formatTransferBytes,
+  formatTransferTime,
+  loadFileTransferHistory,
+  removeFileTransferHistoryItem,
+  subscribeTransferHistoryChanged,
+  TransferHistoryChangedListener,
+  unsubscribeTransferHistoryChanged
+} from '../services/TransferHistoryStore';
 import {
   cancelOutgoingRequest,
   confirmOutgoingPairCode,
@@ -38,71 +55,369 @@ function emptyOutgoingState(): OutgoingPairRequestState {
   };
 }
 
+/**
+ * 4 个业务子页面与传输首页共用的统一目标电脑头部卡片：
+ * 醒目展示电脑名称与实时在线状态（替代原始 IP:端口），仅在尚未配对时引导去配对。
+ */
+@Component
+export struct TargetComputerHeaderCard {
+  @Prop hasPairing: boolean = false;
+  @Prop computerName: string = '';
+  @Prop isOnline: boolean = false;
+  @Prop needsRepairing: boolean = false;
+  @Prop showManageAction: boolean = false;
+  onGoManageDevices: () => void = () => {};
+  onGoQrPair: () => void = () => {};
+
+  build() {
+    Column({ space: 8 }) {
+      if (!this.hasPairing) {
+        Row({ space: 8 }) {
+          Text('目标电脑')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+          Text('未配对')
+            .fontSize(11)
+            .fontColor('#FFFFFF')
+            .backgroundColor('#6B7280')
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .borderRadius(4)
+          Blank()
+        }
+        .width('100%')
+
+        Text('当前尚未配对 Windows 电脑')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+
+        Text('请先在「设备」页扫描附近电脑发起连接请求，或扫描电脑端配对二维码完成绑定。')
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+
+        Row({ space: 10 }) {
+          Button('去设备页连接')
+            .id('target-go-devices')
+            .layoutWeight(1)
+            .height(36)
+            .fontSize(13)
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
+            .onClick(() => this.onGoManageDevices())
+          Button('扫码配对')
+            .id('target-go-qr-pair')
+            .layoutWeight(1)
+            .height(36)
+            .fontSize(13)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .onClick(() => this.onGoQrPair())
+        }
+        .width('100%')
+      } else {
+        Row({ space: 8 }) {
+          Text('目标电脑')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+          if (this.needsRepairing && !this.isOnline) {
+            Text('⚠ 需重新配对')
+              .fontSize(11)
+              .fontColor('#FFFFFF')
+              .backgroundColor('#D97706')
+              .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+              .borderRadius(4)
+          } else {
+            Text(this.isOnline ? '● 在线' : '○ 离线')
+              .fontSize(11)
+              .fontColor('#FFFFFF')
+              .backgroundColor(this.isOnline ? '#1E8E3E' : '#6B7280')
+              .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+              .borderRadius(4)
+          }
+          Blank()
+          if (this.showManageAction) {
+            Button('管理设备')
+              .fontSize(12)
+              .height(26)
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
+              .onClick(() => this.onGoManageDevices())
+          }
+        }
+        .width('100%')
+
+        Text(this.computerName.length > 0 ? this.computerName : 'Windows 电脑')
+          .id('target-computer-name')
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+
+        if (this.needsRepairing && !this.isOnline) {
+          Text('电脑端凭证已失效，请前往「设备」页重新配对。')
+            .fontSize(12)
+            .fontColor($r('app.color.status_warning_fg'))
+            .width('100%')
+        }
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor($r('app.color.card_bg'))
+    .borderRadius(12)
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+/**
+ * 已发送 / 已接收文件持久化历史记录卡片。
+ */
+@Component
+export struct FileTransferHistoryCard {
+  @Prop transferDirection: FileTransferDirection = 'received';
+  @State private items: FileTransferHistoryItem[] = [];
+  private historyListener: TransferHistoryChangedListener = () => {};
+
+  aboutToAppear(): void {
+    this.historyListener = () => {
+      this.reloadHistory();
+    };
+    subscribeTransferHistoryChanged(this.historyListener);
+    this.reloadHistory();
+  }
+
+  aboutToDisappear(): void {
+    unsubscribeTransferHistoryChanged(this.historyListener);
+  }
+
+  private hostContext(): common.Context | undefined {
+    return this.getUIContext().getHostContext();
+  }
+
+  private async reloadHistory(): Promise<void> {
+    const ctx = this.hostContext();
+    if (ctx === undefined) {
+      return;
+    }
+    try {
+      this.items = await loadFileTransferHistory(ctx, this.transferDirection);
+    } catch (_) {
+    }
+  }
+
+  private async removeItem(id: string): Promise<void> {
+    const ctx = this.hostContext();
+    if (ctx === undefined) {
+      return;
+    }
+    await removeFileTransferHistoryItem(ctx, this.transferDirection, id).catch(() => {});
+  }
+
+  private async clearAll(): Promise<void> {
+    const ctx = this.hostContext();
+    if (ctx === undefined || this.items.length === 0) {
+      return;
+    }
+    const label = this.transferDirection === 'sent' ? '已发送文件记录' : '已接收文件记录';
+    const res = await this.getUIContext().getPromptAction().showDialog({
+      title: '确认清空' + label,
+      message: '仅清空应用内的传输历史列表，不会删除已保存在磁盘上的实际文件。',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '确认清空', color: '#D93026' }
+      ]
+    });
+    if (res.index !== 1) {
+      return;
+    }
+    await clearFileTransferHistory(ctx, this.transferDirection).catch(() => {});
+  }
+
+  build() {
+    Column({ space: 10 }) {
+      Row() {
+        Text(this.transferDirection === 'sent' ? '已发送文件列表' : '已接收文件列表')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .layoutWeight(1)
+        if (this.items.length > 0) {
+          Button('清空记录')
+            .id(`history-clear-${this.transferDirection}`)
+            .fontSize(12)
+            .height(28)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .onClick(() => { this.clearAll(); })
+        }
+      }
+      .width('100%')
+
+      if (this.items.length === 0) {
+        Text(this.transferDirection === 'sent'
+          ? '暂无已发送文件记录。成功发送到电脑收件箱的文件将自动记录在此处。'
+          : '暂无已接收文件记录。从电脑下载校验并保存到手机的文件将自动记录在此处。')
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+          .width('100%')
+      } else {
+        ForEach(this.items, (item: FileTransferHistoryItem) => {
+          Column({ space: 6 }) {
+            Row({ space: 8 }) {
+              Text(this.transferDirection === 'sent' ? '已发送' : '已接收')
+                .fontSize(10)
+                .fontColor($r('app.color.status_success_fg'))
+                .backgroundColor($r('app.color.status_success_bg'))
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(4)
+              Text(item.fileName)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+              Button('移除')
+                .fontSize(11)
+                .height(24)
+                .backgroundColor($r('app.color.btn_secondary_bg'))
+                .fontColor($r('app.color.btn_secondary_text'))
+                .onClick(() => { this.removeItem(item.id); })
+            }
+            .width('100%')
+
+            Text(`${formatTransferBytes(item.size)} · ${this.transferDirection === 'sent' ? '发往 ' : '来自 '}${item.deviceName} · ${formatTransferTime(item.completedAtMs)}`)
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
+
+            if (item.detailText.length > 0) {
+              Text(item.detailText)
+                .fontSize(11)
+                .fontColor($r('app.color.text_muted'))
+                .width('100%')
+            }
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(8)
+          .backgroundColor($r('app.color.card_subtle_bg'))
+          .alignItems(HorizontalAlign.Start)
+        }, (item: FileTransferHistoryItem) => item.id)
+      }
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor($r('app.color.card_bg'))
+    .borderRadius(12)
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+/**
+ * 子页面 1：接收电脑分享专页（统一三段式模板：目标电脑头部 -> 接收与下载进度 -> 已接收文件列表）。
+ */
 @Component
 export struct ReceiveShareView {
   @Prop hasPairing: boolean = false;
-  @Prop pairedEndpoint: string = '';
+  @Prop targetComputerName: string = '';
+  @Prop isTargetOnline: boolean = false;
+  @Prop needsRepairing: boolean = false;
   @Prop pairedDeviceId: string = '';
-  onOpenPair: () => void = () => {};
-  onRefreshPairing: () => void = () => {};
+  onGoManageDevices: () => void = () => {};
+  onGoQrPair: () => void = () => {};
   @State private isDownloading: boolean = false;
 
   build() {
     Column({ space: 12 }) {
-      if (!this.hasPairing) {
-        Column({ space: 12 }) {
-          Text('当前尚未配对 Windows 电脑')
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-          Text('请先扫描电脑端生成的配对二维码完成连接，配对后即可在此查找并下载电脑分享的文件。')
-            .fontSize(13)
-            .fontColor('#666666')
-          Row({ space: 8 }) {
-            Button('去扫码配对')
-              .id('receive-go-pair')
-              .onClick(() => this.onOpenPair())
-            Button('刷新配对状态')
-              .id('receive-refresh-pair')
-              .backgroundColor('#E6E8EB')
-              .fontColor('#182431')
-              .onClick(() => this.onRefreshPairing())
-          }
-        }
-        .width('100%')
-        .padding(16)
-        .backgroundColor('#FFFFFF')
-        .borderRadius(12)
-        .alignItems(HorizontalAlign.Start)
-      } else {
-        Column({ space: 10 }) {
-          Text(`已配对电脑：${this.pairedEndpoint}`)
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
-          Text(`设备 ID：${this.pairedDeviceId}`)
-            .fontSize(13)
-            .fontColor('#666666')
-          Button('扫码更换 / 发送文件')
-            .enabled(!this.isDownloading)
-            .onClick(() => this.onOpenPair())
-        }
-        .width('100%')
-        .padding(16)
-        .backgroundColor('#FFFFFF')
-        .borderRadius(12)
-        .alignItems(HorizontalAlign.Start)
+      TargetComputerHeaderCard({
+        hasPairing: this.hasPairing,
+        computerName: this.targetComputerName,
+        isOnline: this.isTargetOnline,
+        needsRepairing: this.needsRepairing,
+        onGoManageDevices: () => this.onGoManageDevices(),
+        onGoQrPair: () => this.onGoQrPair()
+      })
 
+      if (this.hasPairing) {
         Column({ space: 10 }) {
-          Text('接收电脑分享（Windows → 鸿蒙）')
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-          DownloadPanel({ deviceId: this.pairedDeviceId, blocked: false, working: $isDownloading })
+          Text('接收电脑当前分享')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Text('电脑端点击「确认分享」后，可在此一键下载并校验 SHA-256 完整性后保存至手机。')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+          DownloadPanel({
+            deviceId: this.pairedDeviceId,
+            blocked: false,
+            autoFindOnAppear: true,
+            working: this.isDownloading
+          })
         }
         .width('100%')
         .padding(16)
-        .backgroundColor('#FFFFFF')
+        .backgroundColor($r('app.color.card_bg'))
         .borderRadius(12)
         .alignItems(HorizontalAlign.Start)
       }
+
+      FileTransferHistoryCard({ transferDirection: 'received' })
+    }
+    .width('100%')
+    .padding(16)
+    .alignItems(HorizontalAlign.Start)
+  }
+}
+
+/**
+ * 子页面 2：发送文件到电脑独立专页（统一三段式模板：目标电脑头部 -> 选择与上传进度 -> 已发送文件列表）。
+ */
+@Component
+export struct SendFileView {
+  @Prop hasPairing: boolean = false;
+  @Prop targetComputerName: string = '';
+  @Prop isTargetOnline: boolean = false;
+  @Prop needsRepairing: boolean = false;
+  @Prop pairedDeviceId: string = '';
+  onGoManageDevices: () => void = () => {};
+  onGoQrPair: () => void = () => {};
+  @State private isUploading: boolean = false;
+
+  build() {
+    Column({ space: 12 }) {
+      TargetComputerHeaderCard({
+        hasPairing: this.hasPairing,
+        computerName: this.targetComputerName,
+        isOnline: this.isTargetOnline,
+        needsRepairing: this.needsRepairing,
+        onGoManageDevices: () => this.onGoManageDevices(),
+        onGoQrPair: () => this.onGoQrPair()
+      })
+
+      if (this.hasPairing) {
+        Column({ space: 10 }) {
+          Text('发送文件到电脑收件箱')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Text('选择本地文件分块上传至目标电脑，支持断点续传与双端实时进度同步。')
+            .fontSize(13)
+            .fontColor($r('app.color.text_secondary'))
+          UploadPanel({
+            deviceId: this.pairedDeviceId,
+            pairingBusy: false,
+            working: this.isUploading
+          })
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_bg'))
+        .borderRadius(12)
+        .alignItems(HorizontalAlign.Start)
+      }
+
+      FileTransferHistoryCard({ transferDirection: 'sent' })
     }
     .width('100%')
     .padding(16)
@@ -126,14 +441,19 @@ export struct DevicesTabView {
   @State private scanFailed: boolean = false;
   @State private actionStatus: string = '';
   @State private actionFailed: boolean = false;
+  @State private nearbyActionStatus: string = '';
+  @State private nearbyActionFailed: boolean = false;
   @State private autoScanEnabled: boolean = true;
   @State private connectingDeviceId: string = '';
   @State private editingEndpointDeviceId: string = '';
   @State private editingEndpointInput: string = '';
   @State private savingEndpointDeviceId: string = '';
+  @State private confirmingCode: boolean = false;
+  private requestSeq: number = 0;
   private pollTimer: number = -1;
   private pollingInFlight: boolean = false;
   private actionStatusTimer: number = -1;
+  private nearbyActionStatusTimer: number = -1;
   private controlHandler: () => void = () => {};
 
   aboutToAppear(): void {
@@ -147,6 +467,7 @@ export struct DevicesTabView {
   aboutToDisappear(): void {
     this.stopPolling();
     this.clearActionStatusTimer();
+    this.clearNearbyActionStatusTimer();
     unsubscribeControlEvents(this.controlHandler);
   }
 
@@ -178,23 +499,33 @@ export struct DevicesTabView {
   }
 
   private prunePairedFromNearby(): void {
-    const pairedEndpoints: Set<string> = new Set<string>();
+    const pairedServerIds: Set<string> = new Set<string>();
+    const pairedEndpointsWithoutServerId: Set<string> = new Set<string>();
     for (let index = 0; index < this.pairedComputers.length; index++) {
-      if (!this.pairedComputers[index].needsRepairing) {
-        pairedEndpoints.add(this.pairedComputers[index].endpoint);
+      const pc = this.pairedComputers[index];
+      if (!pc.needsRepairing) {
+        if (pc.serverId !== undefined && pc.serverId.length > 0) {
+          pairedServerIds.add(pc.serverId);
+        } else {
+          pairedEndpointsWithoutServerId.add(pc.endpoint);
+        }
       }
     }
-    if (this.pairedEndpoint.length > 0) {
+    if (this.pairedEndpoint.length > 0 && pairedServerIds.size === 0) {
       const endpointNeedsRepairing = this.pairedComputers.some((c: PairedComputerItem) =>
         c.endpoint === this.pairedEndpoint && c.needsRepairing);
       if (!endpointNeedsRepairing) {
-        pairedEndpoints.add(this.pairedEndpoint);
+        pairedEndpointsWithoutServerId.add(this.pairedEndpoint);
       }
     }
     const filtered: NearbyComputerItem[] = [];
     for (let index = 0; index < this.nearbyComputers.length; index++) {
       const item = this.nearbyComputers[index];
-      if (!item.isPaired && !pairedEndpoints.has(item.address + ':' + String(item.port))) {
+      const itemServerId = item.serverId !== undefined ? item.serverId : '';
+      const matchedByIdentity =
+        (itemServerId.length > 0 && pairedServerIds.has(itemServerId)) ||
+        pairedEndpointsWithoutServerId.has(item.address + ':' + String(item.port));
+      if (!item.isPaired && !matchedByIdentity) {
         filtered.push(item);
       }
     }
@@ -217,6 +548,7 @@ export struct DevicesTabView {
     this.scanning = true;
     this.scanFailed = false;
     this.scanStatus = '正在扫描同一局域网内的电脑…';
+    this.showNearbyActionStatus('', false, false);
     const result = await scanNearbyComputers(context);
     this.nearbyComputers = result.computers;
     this.scanStatus = result.statusText;
@@ -252,6 +584,26 @@ export struct DevicesTabView {
     }
   }
 
+  private clearNearbyActionStatusTimer(): void {
+    if (this.nearbyActionStatusTimer >= 0) {
+      clearTimeout(this.nearbyActionStatusTimer);
+      this.nearbyActionStatusTimer = -1;
+    }
+  }
+
+  private showNearbyActionStatus(text: string, failed: boolean, autoDismiss: boolean = true): void {
+    this.clearNearbyActionStatusTimer();
+    this.nearbyActionStatus = text;
+    this.nearbyActionFailed = failed;
+    if (autoDismiss && text.length > 0) {
+      this.nearbyActionStatusTimer = setTimeout(() => {
+        this.nearbyActionStatus = '';
+        this.nearbyActionFailed = false;
+        this.nearbyActionStatusTimer = -1;
+      }, 4500);
+    }
+  }
+
   private startPolling(): void {
     this.stopPolling();
     this.scheduleNextPoll();
@@ -269,7 +621,10 @@ export struct DevicesTabView {
   }
 
   private async tickOutgoing(): Promise<void> {
-    if (this.pollingInFlight) {
+    if (this.pollingInFlight || this.confirmingCode) {
+      if (this.confirmingCode && this.outgoing.active) {
+        this.scheduleNextPoll();
+      }
       return;
     }
     this.pollingInFlight = true;
@@ -281,18 +636,39 @@ export struct DevicesTabView {
         return;
       }
       const current = this.outgoing;
-      const next = await pollOutgoingRequest(context, current);
+      let next = await pollOutgoingRequest(context, current);
+      if (this.confirmingCode) {
+        return;
+      }
       if (!this.outgoing.active || this.outgoing.requestId !== current.requestId) {
         continuePolling = false;
         return;
+      }
+      if (next.active && !current.userConfirmedCode && this.outgoing.userConfirmedCode && !next.userConfirmedCode) {
+        next.userConfirmedCode = true;
+      }
+      if (next.active && next.peerApproved && next.userConfirmedCode) {
+        this.confirmingCode = true;
+        this.stopPolling();
+        try {
+          next = await confirmOutgoingPairCode(context, next);
+        } finally {
+          this.confirmingCode = false;
+        }
+        if (!this.outgoing.active || this.outgoing.requestId !== current.requestId) {
+          continuePolling = false;
+          return;
+        }
       }
       this.outgoing = next;
       if (!next.active) {
         continuePolling = false;
         if (!next.isError) {
-          this.showActionStatus(next.statusText, false, true);
+          this.showNearbyActionStatus(next.statusText, false, true);
           await this.reloadPaired();
           this.onRefreshPairing();
+        } else {
+          this.showNearbyActionStatus(next.statusText, true, false);
         }
       }
     } finally {
@@ -311,7 +687,9 @@ export struct DevicesTabView {
     if (context === undefined) {
       return;
     }
-    this.showActionStatus('', false, false);
+    this.requestSeq += 1;
+    const seq = this.requestSeq;
+    this.showNearbyActionStatus('', false, false);
     this.outgoing = {
       active: true,
       targetName: target.deviceName,
@@ -328,7 +706,10 @@ export struct DevicesTabView {
       approvedCredential: ''
     };
     const next = await requestConnection(context, target);
-    if (this.outgoing.targetEndpoint !== next.targetEndpoint) {
+    if (this.requestSeq !== seq || !this.outgoing.active) {
+      if (next.active && next.requestId.length > 0) {
+        cancelOutgoingRequest(next);
+      }
       return;
     }
     if (next.active) {
@@ -337,27 +718,50 @@ export struct DevicesTabView {
       return;
     }
     this.outgoing = emptyOutgoingState();
-    this.showActionStatus(next.statusText.length > 0 ? next.statusText : '未能发起连接请求，请稍后重试。',
+    this.showNearbyActionStatus(next.statusText.length > 0 ? next.statusText : '未能发起连接请求，请稍后重试。',
       next.isError, true);
   }
 
   private cancelWaiting(): void {
+    if (this.confirmingCode) {
+      return;
+    }
+    this.requestSeq += 1;
     this.stopPolling();
-    this.outgoing = cancelOutgoingRequest(this.outgoing);
+    const cancelled = cancelOutgoingRequest(this.outgoing);
+    this.outgoing = cancelled;
+    this.showNearbyActionStatus(cancelled.statusText, false, true);
   }
 
   private async confirmCodeMatch(): Promise<void> {
+    if (this.confirmingCode || !this.outgoing.active || this.outgoing.userConfirmedCode) {
+      return;
+    }
     const context = this.hostContext();
     if (context === undefined) {
       return;
     }
-    const next = await confirmOutgoingPairCode(context, this.outgoing);
-    this.outgoing = next;
-    if (!next.active) {
+    const requestId = this.outgoing.requestId;
+    this.confirmingCode = true;
+    if (this.outgoing.peerApproved) {
       this.stopPolling();
-      this.showActionStatus(next.statusText, next.isError, true);
-      await this.reloadPaired();
-      this.onRefreshPairing();
+    }
+    try {
+      const next = await confirmOutgoingPairCode(context, this.outgoing);
+      if (!this.outgoing.active || this.outgoing.requestId !== requestId) {
+        return;
+      }
+      this.outgoing = next;
+      if (!next.active) {
+        this.stopPolling();
+        this.showNearbyActionStatus(next.statusText, next.isError, !next.isError);
+        await this.reloadPaired();
+        this.onRefreshPairing();
+      } else if (this.pollTimer < 0 && !this.pollingInFlight) {
+        this.scheduleNextPoll();
+      }
+    } finally {
+      this.confirmingCode = false;
     }
   }
 
@@ -375,6 +779,17 @@ export struct DevicesTabView {
   private async deletePairing(deviceId: string): Promise<void> {
     const context = this.hostContext();
     if (context === undefined) {
+      return;
+    }
+    const confirm = await this.getUIContext().getPromptAction().showDialog({
+      title: '删除配对并撤销授权',
+      message: '确认删除该电脑配对并撤销本机授权？删除后需重新扫码或核验配对。',
+      buttons: [
+        { text: '取消', color: '#666666' },
+        { text: '确认删除', color: '#D93026' }
+      ]
+    });
+    if (confirm.index !== 1) {
       return;
     }
     const result = await removePairedComputer(context, deviceId);
@@ -450,13 +865,13 @@ export struct DevicesTabView {
   NearbyRow(item: NearbyComputerItem) {
     Row({ space: 10 }) {
       Column({ space: 3 }) {
-        Text(item.deviceName.length > 0 ? item.deviceName : '鸿蒙电脑')
+        Text(item.deviceName.length > 0 ? item.deviceName : 'Windows 电脑')
           .fontSize(14)
-          .fontColor('#182431')
+          .fontColor($r('app.color.text_primary'))
           .fontWeight(FontWeight.Medium)
         Text(`${item.address}:${item.port}`)
           .fontSize(12)
-          .fontColor('#666666')
+          .fontColor($r('app.color.text_secondary'))
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
@@ -464,8 +879,8 @@ export struct DevicesTabView {
       if (item.isPaired) {
         Text('已配对')
           .fontSize(11)
-          .fontColor('#15803D')
-          .backgroundColor('#F0FDF4')
+          .fontColor($r('app.color.status_success_fg'))
+          .backgroundColor($r('app.color.status_success_bg'))
           .padding({ left: 8, right: 8, top: 3, bottom: 3 })
           .borderRadius(4)
       } else {
@@ -473,6 +888,8 @@ export struct DevicesTabView {
           .id(`nearby-request-${item.instanceId}`)
           .fontSize(12)
           .height(30)
+          .backgroundColor($r('app.color.brand_primary'))
+          .fontColor('#FFFFFF')
           .enabled(!this.outgoing.active)
           .onClick(() => { this.beginRequest(item); })
       }
@@ -486,8 +903,8 @@ export struct DevicesTabView {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
         Text(item.deviceName)
-          .fontSize(14)
-          .fontColor('#182431')
+          .fontSize(15)
+          .fontColor($r('app.color.text_primary'))
           .fontWeight(FontWeight.Medium)
         if (item.needsRepairing && !item.isOnline) {
           Text('⚠ 需重新配对')
@@ -501,16 +918,16 @@ export struct DevicesTabView {
             .fontSize(11)
             .fontColor('#FFFFFF')
             .backgroundColor(this.connectingDeviceId === item.deviceId
-              ? '#0A59F7'
+              ? $r('app.color.brand_primary')
               : (item.isOnline ? '#1E8E3E' : '#6B7280'))
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
             .borderRadius(4)
         }
         if (item.isDefault) {
-          Text('★ 默认电脑')
+          Text('★ 默认连接设备')
             .fontSize(11)
-            .fontColor('#8A5A00')
-            .backgroundColor('#FFF4D6')
+            .fontColor($r('app.color.status_default_badge_fg'))
+            .backgroundColor($r('app.color.status_default_badge_bg'))
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
             .borderRadius(4)
         }
@@ -520,57 +937,75 @@ export struct DevicesTabView {
 
       Text(`端点：${item.endpoint}`)
         .fontSize(12)
-        .fontColor('#666666')
+        .fontColor($r('app.color.text_secondary'))
         .width('100%')
       if (item.needsRepairing && !item.isOnline) {
         Text('电脑端凭证已失效，可重新发起配对或手动删除')
           .fontSize(11)
-          .fontColor('#D97706')
+          .fontColor($r('app.color.status_warning_fg'))
           .width('100%')
       } else {
         Text(item.isOnline ? '安全控制通道已连接' : item.lastSeenText)
           .fontSize(11)
-          .fontColor('#999999')
+          .fontColor($r('app.color.text_secondary'))
           .width('100%')
       }
 
-      Row({ space: 8 }) {
+      Flex({ wrap: FlexWrap.Wrap }) {
         if (this.pairedComputers.length > 1 && !item.isDefault) {
-          Button('设为默认')
+          Button('设为默认连接设备')
             .id(`paired-default-${item.deviceId}`)
             .fontSize(12)
             .height(30)
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
+            .margin({ right: 8, bottom: 6 })
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.makeDefault(item.deviceId); })
         }
         Button(this.editingEndpointDeviceId === item.deviceId ? '收起地址' : '修改地址')
           .id('paired-edit-addr-' + item.deviceId)
           .fontSize(12)
           .height(30)
-          .backgroundColor('#E6E8EB')
-          .fontColor('#182431')
+          .margin({ right: 8, bottom: 6 })
+          .backgroundColor($r('app.color.btn_secondary_bg'))
+          .fontColor($r('app.color.btn_secondary_text'))
           .onClick(() => { this.toggleEditEndpoint(item); })
+
         Button(this.connectingDeviceId === item.deviceId ? '连接中…' : '连接')
           .id('paired-connect-' + item.deviceId)
           .fontSize(12)
           .height(30)
+          .margin({ right: 8, bottom: 6 })
+          .backgroundColor((!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
+            ? $r('app.color.brand_primary')
+            : $r('app.color.btn_disabled_bg'))
+          .fontColor((!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
+            ? '#FFFFFF'
+            : $r('app.color.btn_disabled_text'))
           .enabled(!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
           .onClick(() => { this.connectPaired(item.deviceId); })
+
         Button('断开连接')
           .id('paired-disconnect-' + item.deviceId)
           .fontSize(12)
           .height(30)
-          .backgroundColor('#E6E8EB')
-          .fontColor('#182431')
+          .margin({ right: 8, bottom: 6 })
+          .backgroundColor((item.isOnline && this.connectingDeviceId.length === 0)
+            ? $r('app.color.btn_secondary_bg')
+            : $r('app.color.btn_disabled_bg'))
+          .fontColor((item.isOnline && this.connectingDeviceId.length === 0)
+            ? $r('app.color.btn_secondary_text')
+            : $r('app.color.btn_disabled_text'))
           .enabled(item.isOnline && this.connectingDeviceId.length === 0)
           .onClick(() => { this.disconnectPaired(item.deviceId); })
+
         Button('删除配对并撤销授权')
           .id('paired-delete-' + item.deviceId)
           .fontSize(12)
           .height(30)
-          .backgroundColor('#FDE8E4')
-          .fontColor('#D93026')
+          .margin({ right: 8, bottom: 6 })
+          .backgroundColor($r('app.color.status_danger_bg'))
+          .fontColor($r('app.color.status_danger_fg'))
           .onClick(() => { this.deletePairing(item.deviceId); })
       }
       .width('100%')
@@ -581,12 +1016,16 @@ export struct DevicesTabView {
             .id('paired-addr-input-' + item.deviceId)
             .fontSize(12)
             .height(34)
+            .fontColor($r('app.color.text_primary'))
+            .backgroundColor($r('app.color.card_subtle_bg'))
             .layoutWeight(1)
             .onChange((val: string) => { this.editingEndpointInput = val; })
           Button(this.savingEndpointDeviceId === item.deviceId ? '验证中…' : '验证保存')
             .id('paired-addr-save-' + item.deviceId)
             .fontSize(12)
             .height(34)
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
             .enabled(this.savingEndpointDeviceId.length === 0)
             .onClick(() => { this.submitEndpointUpdate(item); })
         }
@@ -604,15 +1043,15 @@ export struct DevicesTabView {
         Text(this.outgoing.isError ? '连接请求未完成' : '等待电脑端确认连接')
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor(this.outgoing.isError ? '#D93026' : '#0A59F7')
+          .fontColor(this.outgoing.isError ? $r('app.color.status_danger_fg') : $r('app.color.brand_primary'))
         Blank()
         if (this.outgoing.verificationCode.length === 0) {
           Button('取消等待')
             .id('outgoing-cancel')
             .fontSize(12)
             .height(28)
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.cancelWaiting(); })
         }
       }
@@ -621,28 +1060,33 @@ export struct DevicesTabView {
       if (this.outgoing.verificationCode.length > 0) {
         Text('核验码')
           .fontSize(11)
-          .fontColor('#666666')
+          .fontColor($r('app.color.text_secondary'))
           .width('100%')
         Text(this.outgoing.verificationCode)
           .id('outgoing-verify-code')
           .fontSize(30)
           .fontWeight(FontWeight.Bold)
-          .fontColor('#0A59F7')
+          .fontColor($r('app.color.brand_primary'))
           .width('100%')
         Row({ space: 8 }) {
-          Button(this.outgoing.userConfirmedCode ? '已确认号码一致（等待电脑端）' : '号码一致，确认连接')
+          Button(this.confirmingCode
+            ? '正在确认并建立连接…'
+            : (this.outgoing.userConfirmedCode ? '已确认号码一致（等待电脑端）' : '号码一致，确认连接'))
             .id('outgoing-confirm-code')
             .fontSize(12)
             .height(32)
             .layoutWeight(1)
-            .enabled(!this.outgoing.userConfirmedCode)
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
+            .enabled(!this.outgoing.userConfirmedCode && !this.confirmingCode)
             .onClick(() => { this.confirmCodeMatch(); })
           Button('号码不符，取消')
             .id('outgoing-cancel-code')
             .fontSize(12)
             .height(32)
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .enabled(!this.confirmingCode)
             .onClick(() => { this.cancelWaiting(); })
         }
         .width('100%')
@@ -652,13 +1096,13 @@ export struct DevicesTabView {
         ? this.outgoing.statusText
         : `请在电脑端核对核验码并点击「允许连接」。目标：${this.outgoing.targetName}（${this.outgoing.targetEndpoint}）`)
         .fontSize(12)
-        .fontColor(this.outgoing.isError ? '#D93026' : '#465367')
+        .fontColor(this.outgoing.isError ? $r('app.color.status_danger_fg') : $r('app.color.text_secondary'))
         .width('100%')
     }
     .width('100%')
     .padding(12)
     .borderRadius(8)
-    .backgroundColor(this.outgoing.isError ? '#FFF2F0' : '#EEF4FF')
+    .backgroundColor(this.outgoing.isError ? $r('app.color.status_danger_bg') : $r('app.color.brand_soft_bg'))
   }
 
   build() {
@@ -667,18 +1111,21 @@ export struct DevicesTabView {
         Text('附近可用电脑')
           .fontSize(16)
           .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
         Row({ space: 8 }) {
           Button(this.scanning ? '正在扫描…' : '扫描附近电脑')
             .id('devices-scan-nearby')
             .layoutWeight(1)
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
             .enabled(!this.scanning)
             .onClick(() => { this.startScan(); })
           Button('扫码配对')
             .id('devices-pair-qr')
             .layoutWeight(1)
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
-            .onClick(() => this.onOpenRoute('PairAndUpload'))
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .onClick(() => this.onOpenRoute('QrPair'))
         }
         .width('100%')
 
@@ -694,13 +1141,20 @@ export struct DevicesTabView {
             : '点击「扫描附近电脑」查找同一局域网内正在等待连接的电脑。若两端不在同一网段，请使用「扫码配对」。')
             .id('devices-nearby-empty')
             .fontSize(13)
-            .fontColor(this.scanFailed ? '#D93026' : '#666666')
+            .fontColor(this.scanFailed ? $r('app.color.status_danger_fg') : $r('app.color.text_secondary'))
+            .width('100%')
+        }
+        if (this.nearbyActionStatus.length > 0) {
+          Text(this.nearbyActionStatus)
+            .id('devices-nearby-action-status')
+            .fontSize(12)
+            .fontColor(this.nearbyActionFailed ? $r('app.color.status_danger_fg') : $r('app.color.status_success_fg'))
             .width('100%')
         }
       }
       .width('100%')
       .padding(16)
-      .backgroundColor('#FFFFFF')
+      .backgroundColor($r('app.color.card_bg'))
       .borderRadius(12)
       .alignItems(HorizontalAlign.Start)
 
@@ -708,6 +1162,7 @@ export struct DevicesTabView {
         Text('已配对电脑')
           .fontSize(16)
           .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
         if (this.pairedComputers.length > 0) {
           ForEach(this.pairedComputers, (item: PairedComputerItem) => {
             this.PairedRow(item)
@@ -716,20 +1171,20 @@ export struct DevicesTabView {
           Text('还没有已保存的配对电脑。完成一次扫码配对或连接审批后，电脑会保存在这里，重启后无需重新扫码。')
             .id('devices-paired-empty')
             .fontSize(13)
-            .fontColor('#666666')
+            .fontColor($r('app.color.text_secondary'))
             .width('100%')
         }
         if (this.actionStatus.length > 0) {
           Text(this.actionStatus)
             .id('devices-action-status')
             .fontSize(12)
-            .fontColor(this.actionFailed ? '#D93026' : '#15803D')
+            .fontColor(this.actionFailed ? $r('app.color.status_danger_fg') : $r('app.color.status_success_fg'))
             .width('100%')
         }
       }
       .width('100%')
       .padding(16)
-      .backgroundColor('#FFFFFF')
+      .backgroundColor($r('app.color.card_bg'))
       .borderRadius(12)
       .alignItems(HorizontalAlign.Start)
     }
@@ -739,90 +1194,116 @@ export struct DevicesTabView {
   }
 }
 
+/**
+ * 「传输」主页：顶部统一展示目标电脑名称与在线状态，下方 4 张业务入口卡片格式与按钮视觉 100% 统一。
+ */
 @Component
 export struct TransfersTabView {
   @Prop hasPairing: boolean = false;
-  @Prop pairedEndpoint: string = '';
+  @Prop targetComputerName: string = '';
+  @Prop isTargetOnline: boolean = false;
+  @Prop needsRepairing: boolean = false;
+  @Prop shareStatus: ScreenShareStatus = 'idle';
+  @Prop pendingMessageCount: number = 0;
   onOpenRoute: (route: string) => void = () => {};
+  onGoDevicesTab: () => void = () => {};
+
+  @Builder
+  TransferFeatureCard(
+    title: string,
+    description: string,
+    badgeText: string,
+    buttonText: string,
+    buttonId: string,
+    route: string
+  ) {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Text(title)
+          .fontSize(16)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .layoutWeight(1)
+        if (badgeText.length > 0) {
+          Text(badgeText)
+            .fontSize(11)
+            .fontColor($r('app.color.brand_primary'))
+            .backgroundColor($r('app.color.brand_soft_bg'))
+            .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+            .borderRadius(4)
+        }
+      }
+      .width('100%')
+
+      Text(description)
+        .fontSize(13)
+        .fontColor($r('app.color.text_secondary'))
+        .width('100%')
+
+      Button(buttonText)
+        .id(buttonId)
+        .width('100%')
+        .height(40)
+        .backgroundColor($r('app.color.brand_primary'))
+        .fontColor('#FFFFFF')
+        .onClick(() => this.onOpenRoute(route))
+    }
+    .width('100%')
+    .padding(16)
+    .backgroundColor($r('app.color.card_bg'))
+    .borderRadius(12)
+    .alignItems(HorizontalAlign.Start)
+  }
 
   build() {
     Column({ space: 12 }) {
-      Column({ space: 10 }) {
-        Text('接收电脑分享（Windows → 鸿蒙）')
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-        Text(this.hasPairing ? '当前目标：' + this.pairedEndpoint : '当前未配对电脑')
-          .fontSize(13)
-          .fontColor('#666666')
-        Text('查找电脑端已确认分享的文件，校验 SHA-256 后保存到手机目录。')
-          .fontSize(13)
-          .fontColor('#666666')
-        Button('打开接收面板')
-          .id('transfers-receive-share')
-          .width('100%')
-          .onClick(() => this.onOpenRoute('ReceiveShare'))
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor('#FFFFFF')
-      .borderRadius(12)
-      .alignItems(HorizontalAlign.Start)
+      TargetComputerHeaderCard({
+        hasPairing: this.hasPairing,
+        computerName: this.targetComputerName,
+        isOnline: this.isTargetOnline,
+        needsRepairing: this.needsRepairing,
+        showManageAction: true,
+        onGoManageDevices: () => this.onGoDevicesTab(),
+        onGoQrPair: () => this.onOpenRoute('QrPair')
+      })
 
-      Column({ space: 10 }) {
-        Text('发送文件到电脑（鸿蒙 → Windows）')
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-        Text('选择手机文件分块上传至电脑收件箱，支持中断后继续上传与整文件 SHA-256 校验。')
-          .fontSize(13)
-          .fontColor('#666666')
-        Button('选择文件发送')
-          .id('transfers-send-file')
-          .width('100%')
-          .onClick(() => this.onOpenRoute('PairAndUpload'))
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor('#FFFFFF')
-      .borderRadius(12)
-      .alignItems(HorizontalAlign.Start)
+      this.TransferFeatureCard(
+        '接收电脑分享（Windows → 鸿蒙）',
+        '自动查找目标电脑当前分享的文件，实时展示双端下载进度并查看已接收文件列表。',
+        '',
+        '进入文件接收',
+        'transfers-receive-share',
+        'ReceiveShare'
+      )
 
-      Column({ space: 10 }) {
-        Text('文本与剪贴板发送')
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-        Text('将手机剪贴板文本或手动输入的草稿发送到已配对电脑。')
-          .fontSize(13)
-          .fontColor('#666666')
-        Button('文本与剪贴板发送')
-          .id('open-send-confirm')
-          .width('100%')
-          .onClick(() => this.onOpenRoute('SendConfirm'))
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor('#FFFFFF')
-      .borderRadius(12)
-      .alignItems(HorizontalAlign.Start)
+      this.TransferFeatureCard(
+        '发送文件到电脑（鸿蒙 → Windows）',
+        '选择手机本地文件分块上传至电脑收件箱，支持断点续传、双端实时进度与已发送列表。',
+        '',
+        '进入文件发送',
+        'transfers-send-file',
+        'SendFile'
+      )
 
-      Column({ space: 10 }) {
-        Text('共享手机屏幕')
-          .fontSize(16)
-          .fontWeight(FontWeight.Medium)
-        Text('将手机屏幕画面推送到已配对电脑的投屏窗口。')
-          .fontSize(13)
-          .fontColor('#666666')
-        Button('共享手机屏幕')
-          .id('open-screen-share')
-          .width('100%')
-          .backgroundColor('#E6E8EB')
-          .fontColor('#182431')
-          .onClick(() => this.onOpenRoute('ScreenShare'))
-      }
-      .width('100%')
-      .padding(16)
-      .backgroundColor('#FFFFFF')
-      .borderRadius(12)
-      .alignItems(HorizontalAlign.Start)
+      this.TransferFeatureCard(
+        '文本与剪贴板协同',
+        '将手机剪贴板或手工草稿发往电脑，并查看双向文本与链接收发记录。',
+        this.pendingMessageCount > 0 ? `待发 ${this.pendingMessageCount} 条` : '',
+        '进入文本与剪贴板',
+        'open-send-confirm',
+        'SendConfirm'
+      )
+
+      this.TransferFeatureCard(
+        '共享手机屏幕',
+        '将手机屏幕画面低延迟单向无声投射至目标电脑的独立投屏窗口。',
+        (this.shareStatus === 'streaming' || this.shareStatus === 'connecting' || this.shareStatus === 'awaitingConsent')
+          ? '投屏进行中'
+          : '',
+        '进入屏幕共享',
+        'open-screen-share',
+        'ScreenShare'
+      )
     }
     .width('100%')
     .padding(16)
@@ -833,6 +1314,7 @@ export struct TransfersTabView {
 @Component
 export struct DeviceDetailView {
   @Prop hasPairing: boolean = false;
+  @Prop targetComputerName: string = '';
   @Prop pairedEndpoint: string = '';
   @Prop pairedDeviceId: string = '';
   onOpenRoute: (route: string) => void = () => {};
@@ -844,44 +1326,50 @@ export struct DeviceDetailView {
           Text('尚未配对电脑')
             .fontSize(18)
             .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
           Text('当前没有已保存的配对电脑。请在电脑端打开鸿窗互联生成配对二维码，然后使用手机扫码完成配对。')
             .fontSize(13)
-            .fontColor('#666666')
+            .fontColor($r('app.color.text_secondary'))
           Button('去扫码配对')
             .width('100%')
-            .onClick(() => this.onOpenRoute('PairAndUpload'))
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
+            .onClick(() => this.onOpenRoute('QrPair'))
         }
         .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_bg'))
+        .borderRadius(12)
         .alignItems(HorizontalAlign.Start)
       } else {
         Column({ space: 10 }) {
-          Text('Windows 电脑')
+          Text(this.targetComputerName.length > 0 ? this.targetComputerName : 'Windows 电脑')
             .fontSize(18)
             .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
           Text(`端点：${this.pairedEndpoint}`)
             .fontSize(13)
-            .fontColor('#666666')
-          Text(`设备 ID：${this.pairedDeviceId}`)
-            .fontSize(13)
-            .fontColor('#666666')
-          Text('重新扫描新二维码将自动更新保存的连接凭证；电脑端停止会话后旧凭证自动失效。')
-            .fontSize(13)
-            .fontColor('#666666')
+            .fontColor($r('app.color.text_secondary'))
           Button('发送文件到电脑')
             .width('100%')
-            .onClick(() => this.onOpenRoute('PairAndUpload'))
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
+            .onClick(() => this.onOpenRoute('SendFile'))
           Button('接收电脑分享')
             .width('100%')
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => this.onOpenRoute('ReceiveShare'))
-          Button('更换配对二维码')
+          Button('扫码配对新电脑')
             .width('100%')
-            .backgroundColor('#E6E8EB')
-            .fontColor('#182431')
-            .onClick(() => this.onOpenRoute('PairAndUpload'))
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .onClick(() => this.onOpenRoute('QrPair'))
         }
         .width('100%')
+        .padding(16)
+        .backgroundColor($r('app.color.card_bg'))
+        .borderRadius(12)
         .alignItems(HorizontalAlign.Start)
       }
     }
