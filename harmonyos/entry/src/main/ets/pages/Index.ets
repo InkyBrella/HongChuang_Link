@@ -4,6 +4,7 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { ScreenShareStatus, SendDraft } from '../model/FrontendModels';
+import { HarmonyIcon } from '../components/HarmonyIcons';
 import { QrPairView, ScreenShareView } from '../components/PairingAndShareViews';
 import { SendConfirmView, SettingsPrivacyView } from '../components/SendAndSettingsViews';
 import {
@@ -770,17 +771,32 @@ struct Index {
   }
 
   @Builder
-  TabBuilder(title: string, idx: number, testId: string) {
-    Column({ space: 4 }) {
+  FloatingTabItem(title: string, iconName: string, idx: number, testId: string) {
+    Row({ space: 6 }) {
+      HarmonyIcon({
+        name: iconName,
+        iconSize: 19,
+        iconColor: this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary'),
+        strokeWidthValue: this.currentTab === idx ? 2.1 : 1.7
+      })
       Text(title)
-        .fontSize(15)
-        .fontWeight(this.currentTab === idx ? FontWeight.Bold : FontWeight.Normal)
+        .fontSize(14)
+        .fontWeight(this.currentTab === idx ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary'))
     }
     .id(testId)
-    .width('100%')
-    .height('100%')
+    .layoutWeight(1)
+    .height(44)
     .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .borderRadius(22)
+    .backgroundColor(this.currentTab === idx ? $r('app.color.brand_soft_bg') : '#00000000')
+    .onClick(() => {
+      if (this.currentTab !== idx) {
+        this.currentTab = idx;
+        this.refreshSavedPairing();
+      }
+    })
   }
 
   @Builder
@@ -887,6 +903,7 @@ struct Index {
         }
         .width('100%')
         .height('100%')
+        .padding({ bottom: 24 })
         .align(Alignment.Top)
       }
     }
@@ -898,74 +915,118 @@ struct Index {
   build() {
     Stack({ alignContent: Alignment.Top }) {
       Navigation(this.navStack) {
-        Column({ space: 8 }) {
-          Row({ space: 8 }) {
-            Image($r('app.media.app_icon'))
-              .width(28)
-              .height(28)
-              .objectFit(ImageFit.Contain)
-              .draggable(false)
-            Text('鸿窗互联')
-              .fontSize(22)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
-            Blank()
-            Button('设置')
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column({ space: 6 }) {
+            Row({ space: 10 }) {
+              Image($r('app.media.app_icon'))
+                .width(30)
+                .height(30)
+                .borderRadius(8)
+                .objectFit(ImageFit.Contain)
+                .draggable(false)
+              Text('鸿窗互联')
+                .fontSize(25)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: 4 }) {
+                  HarmonyIcon({
+                    name: 'settings',
+                    iconSize: 15,
+                    iconColor: $r('app.color.text_primary'),
+                    strokeWidthValue: 1.9
+                  })
+                  Text('设置')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                }
+                .padding({ left: 12, right: 12 })
+              }
               .id('open-settings')
-              .fontSize(12)
-              .height(30)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
-              .fontColor($r('app.color.btn_secondary_text'))
+              .height(34)
+              .backgroundColor($r('app.color.floating_bar_bg'))
+              .border({ width: 0.8, color: $r('app.color.card_border') })
               .onClick(() => { this.openRoute('Settings'); })
+            }
+            .width('100%')
+            .padding({ left: 20, right: 20, top: 14, bottom: 6 })
+
+            Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
+              TabContent() {
+                Scroll() {
+                  Column() {
+                    DevicesTabView({
+                      hasPairing: this.hasActiveTargetPairing(),
+                      pairedEndpoint: this.pairedEndpoint(),
+                      pairedDeviceId: this.pairedDeviceId(),
+                      onOpenRoute: (r: string) => { this.openRoute(r); },
+                      onRefreshPairing: () => { this.refreshSavedPairing(); }
+                    })
+                  }
+                  .padding({ bottom: 92 })
+                }
+                .width('100%')
+                .height('100%')
+                .scrollBar(BarState.Off)
+                .align(Alignment.Top)
+              }
+
+              TabContent() {
+                Scroll() {
+                  Column() {
+                    TransfersTabView({
+                      hasPairing: this.hasActiveTargetPairing(),
+                      targetComputerName: this.pairedComputerName(),
+                      isTargetOnline: this.targetComputer.isOnline,
+                      needsRepairing: this.targetComputer.needsRepairing,
+                      shareStatus: this.shareStatus,
+                      pendingMessageCount: this.pendingMessageCount,
+                      onOpenRoute: (r: string) => { this.openRoute(r); },
+                      onGoDevicesTab: () => { this.currentTab = 0; }
+                    })
+                  }
+                  .padding({ bottom: 92 })
+                }
+                .width('100%')
+                .height('100%')
+                .scrollBar(BarState.Off)
+                .align(Alignment.Top)
+              }
+            }
+            .barHeight(0)
+            .scrollable(true)
+            .layoutWeight(1)
+            .onChange((idx: number) => {
+              this.currentTab = idx;
+              this.refreshSavedPairing();
+            })
           }
           .width('100%')
-          .padding({ left: 16, right: 16, top: 12 })
-
-          Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
-            TabContent() {
-              Scroll() {
-                DevicesTabView({
-                  hasPairing: this.hasActiveTargetPairing(),
-                  pairedEndpoint: this.pairedEndpoint(),
-                  pairedDeviceId: this.pairedDeviceId(),
-                  onOpenRoute: (r: string) => { this.openRoute(r); },
-                  onRefreshPairing: () => { this.refreshSavedPairing(); }
-                })
-              }
-              .width('100%')
-              .height('100%')
-              .align(Alignment.Top)
-            }
-            .tabBar(this.TabBuilder('设备', 0, 'tab-devices'))
-
-            TabContent() {
-              Scroll() {
-                TransfersTabView({
-                  hasPairing: this.hasActiveTargetPairing(),
-                  targetComputerName: this.pairedComputerName(),
-                  isTargetOnline: this.targetComputer.isOnline,
-                  needsRepairing: this.targetComputer.needsRepairing,
-                  shareStatus: this.shareStatus,
-                  pendingMessageCount: this.pendingMessageCount,
-                  onOpenRoute: (r: string) => { this.openRoute(r); },
-                  onGoDevicesTab: () => { this.currentTab = 0; }
-                })
-              }
-              .width('100%')
-              .height('100%')
-              .align(Alignment.Top)
-            }
-            .tabBar(this.TabBuilder('传输', 1, 'tab-transfers'))
-          }
-          .layoutWeight(1)
-          .onChange((idx: number) => {
-            this.currentTab = idx;
-            this.refreshSavedPairing();
+          .height('100%')
+          .linearGradient({
+            direction: GradientDirection.Bottom,
+            colors: [[$r('app.color.page_glow_top'), 0.0], [$r('app.color.page_bg'), 0.30], [$r('app.color.page_bg'), 1.0]]
           })
+
+          // HarmonyOS 风格悬浮毛玻璃胶囊底栏
+          Row({ space: 6 }) {
+            this.FloatingTabItem('设备', 'devices', 0, 'tab-devices')
+            this.FloatingTabItem('传输', 'transfer', 1, 'tab-transfers')
+          }
+          .width('82%')
+          .height(56)
+          .padding(6)
+          .margin({ bottom: 18 })
+          .borderRadius(28)
+          .backgroundColor($r('app.color.floating_bar_bg'))
+          .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN)
+          .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
+          .shadow({ radius: 22, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 8 })
         }
         .width('100%')
         .height('100%')
-        .backgroundColor($r('app.color.page_bg'))
       }
       .mode(NavigationMode.Stack)
       .hideTitleBar(true)
@@ -1005,10 +1066,10 @@ struct Index {
               }
 
               Row({ space: 12 }) {
-                Button('取消 (' + String(this.actionModalCountdownSec) + 's)')
+                Button('取消 (' + String(this.actionModalCountdownSec) + 's)', { type: ButtonType.Capsule })
                   .id('action-modal-dismiss')
                   .layoutWeight(1)
-                  .height(40)
+                  .height(42)
                   .fontSize(15)
                   .backgroundColor($r('app.color.btn_secondary_bg'))
                   .fontColor($r('app.color.btn_secondary_text'))
@@ -1016,10 +1077,10 @@ struct Index {
                     this.cancelActionModal();
                   })
 
-                Button(this.actionModal.confirmLabel)
+                Button(this.actionModal.confirmLabel, { type: ButtonType.Capsule })
                   .id('action-modal-confirm')
                   .layoutWeight(1)
-                  .height(40)
+                  .height(42)
                   .fontSize(15)
                   .backgroundColor($r('app.color.brand_primary'))
                   .fontColor('#FFFFFF')
@@ -1030,10 +1091,12 @@ struct Index {
               .width('100%')
             }
             .width('100%')
-            .padding(20)
-            .borderRadius(20)
+            .padding(22)
+            .borderRadius(28)
             .backgroundColor($r('app.color.modal_card_bg'))
-            .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
+            .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+            .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
+            .shadow({ radius: 28, color: '#33000000', offsetX: 0, offsetY: 10 })
           }
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 24 })
@@ -1067,10 +1130,10 @@ struct Index {
                 .width('100%')
 
               Row({ space: 12 }) {
-                Button('取消 (' + String(this.clipboardCountdownSec) + 's)')
+                Button('取消 (' + String(this.clipboardCountdownSec) + 's)', { type: ButtonType.Capsule })
                   .id('foreground-clipboard-dismiss')
                   .layoutWeight(1)
-                  .height(40)
+                  .height(42)
                   .fontSize(15)
                   .backgroundColor($r('app.color.btn_secondary_bg'))
                   .fontColor($r('app.color.btn_secondary_text'))
@@ -1106,10 +1169,12 @@ struct Index {
               .width('100%')
             }
             .width('100%')
-            .padding(20)
-            .borderRadius(20)
+            .padding(22)
+            .borderRadius(28)
             .backgroundColor($r('app.color.modal_card_bg'))
-            .shadow({ radius: 24, color: '#33000000', offsetX: 0, offsetY: 8 })
+            .backgroundBlurStyle(BlurStyle.COMPONENT_THICK)
+            .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
+            .shadow({ radius: 28, color: '#33000000', offsetX: 0, offsetY: 10 })
           }
           .width('100%')
           .padding({ left: 16, right: 16, bottom: 24 })
