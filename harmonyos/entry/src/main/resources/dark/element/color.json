@@ -1,18 +1,26 @@
 {
   "color": [
-    { "name": "start_window_background", "value": "#0F141C" },
-    { "name": "page_bg", "value": "#0F141C" },
-    { "name": "card_bg", "value": "#19212E" },
-    { "name": "card_subtle_bg", "value": "#222C3D" },
-    { "name": "card_border", "value": "#2D394D" },
+    { "name": "start_window_background", "value": "#0E131B" },
+    { "name": "page_bg", "value": "#0E131B" },
+    { "name": "page_glow_top", "value": "#162A4C" },
+    { "name": "card_bg", "value": "#171F2C" },
+    { "name": "card_subtle_bg", "value": "#202A3A" },
+    { "name": "card_border", "value": "#20FFFFFF" },
+    { "name": "card_shadow", "value": "#45000000" },
+    { "name": "hero_card_bg_start", "value": "#182E52" },
+    { "name": "hero_card_bg_end", "value": "#171F2C" },
+    { "name": "floating_bar_bg", "value": "#CC1A2332" },
+    { "name": "floating_bar_border", "value": "#2EFFFFFF" },
+    { "name": "icon_tile_bg", "value": "#1D3559" },
+    { "name": "online_dot", "value": "#4ADE80" },
     { "name": "text_primary", "value": "#F1F5F9" },
     { "name": "text_secondary", "value": "#94A3B8" },
     { "name": "text_muted", "value": "#64748B" },
     { "name": "brand_primary", "value": "#3B82F6" },
-    { "name": "brand_soft_bg", "value": "#1A3254" },
-    { "name": "btn_secondary_bg", "value": "#293446" },
+    { "name": "brand_soft_bg", "value": "#193155" },
+    { "name": "btn_secondary_bg", "value": "#263245" },
     { "name": "btn_secondary_text", "value": "#E2E8F0" },
-    { "name": "btn_disabled_bg", "value": "#1F2735" },
+    { "name": "btn_disabled_bg", "value": "#1D2533" },
     { "name": "btn_disabled_text", "value": "#58657A" },
     { "name": "status_success_fg", "value": "#4ADE80" },
     { "name": "status_success_bg", "value": "#123222" },
@@ -24,6 +32,6 @@
     { "name": "status_danger_fg", "value": "#F87171" },
     { "name": "status_danger_bg", "value": "#3A1B1B" },
     { "name": "status_danger_border", "value": "#5E2828" },
-    { "name": "modal_card_bg", "value": "#1E2736" }
+    { "name": "modal_card_bg", "value": "#EB1D2636" }
   ]
 }
