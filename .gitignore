@@ -7,6 +7,9 @@
 **/bin/
 **/obj/
 **/oh_modules/
+**/oh-package-lock.json5
+**/.cxx/
+**/.cache/
 **/node_modules/
 **/.vs/
 **/.preview/
@@ -29,3 +32,6 @@ pairing-*.png
 /AGENTS.md
 /CLAUDE.md
 /protocol/frontend-handoff.md
+**/.clangd
+**/.clang-tidy
+/artifacts/
