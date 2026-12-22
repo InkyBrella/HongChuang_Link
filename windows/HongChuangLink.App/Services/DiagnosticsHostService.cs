@@ -1,13 +1,28 @@
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
 using Microsoft.AspNetCore.Builder;
 
 namespace HongChuangLink.App.Services;
+
+/// <summary>
+/// 可供桌面端宿主监听绑定的本机 IPv4 网卡候选项。
+/// </summary>
+public sealed record NetworkInterfaceCandidate(
+    string IpAddress,
+    string DisplayLabel,
+    bool IsVirtualOrTunnel,
+    int SortPriority)
+{
+    public override string ToString() => DisplayLabel;
+}
 
 public sealed class DiagnosticsHostService : IAsyncDisposable
 {
@@ -19,6 +34,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     private PairRequestStore? _pairRequests;
     private ControlChannelHub? _control;
     private LanDiscoveryService? _discovery;
+    private EventLogStore? _eventStore;
+    private MessageStore? _messageStore;
+    private HostContext? _hostContext;
     private IPAddress? _boundAddress;
     private int _boundPort;
     private string _deviceName = "Windows 电脑";
@@ -28,12 +46,34 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public string EndpointText { get; private set; } = "未启动";
     public string CaDerBase64 { get; private set; } = string.Empty;
     public string ServerPublicKeyPin { get; private set; } = string.Empty;
+    public string ServerKeyTier { get; private set; } = string.Empty;
     public string StatusMessage { get; private set; } = "M0 诊断宿主未运行。可按需启动以供手机开发诊断页联调。";
     public PairingSession? Pairing { get; private set; }
 
     public bool IsPublicNetwork { get; private set; }
 
     public string LastApprovedQrDeviceNotice { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// Raised when a paired phone starts a /v1/media/screen mirroring session on the hosted media plane.
+    /// </summary>
+    public event Action<ScreenSessionMetadata>? ScreenSessionStarted;
+
+    /// <summary>
+    /// Raised for every reassembled inbound media frame. The subscriber takes ownership of the pooled
+    /// buffer, returns it to <c>ArrayPool&lt;byte&gt;.Shared</c>, and closes the ACK feedback loop.
+    /// </summary>
+    public event Action<ScreenInboundPacket>? ScreenFrameReceived;
+
+    /// <summary>
+    /// Raised when the phone toggles the privacy mask. Parameters are the device id and the new masked state.
+    /// </summary>
+    public event Action<string, bool>? ScreenPrivacyChanged;
+
+    /// <summary>
+    /// Raised exactly once when a mirroring session ends. Parameters are the device id and the stop reason.
+    /// </summary>
+    public event Action<string, string>? ScreenSessionStopped;
 
     /// <summary>
     /// Not empty when the last start found an identity file or the paired-device table unreadable. Existing
@@ -49,11 +89,62 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public bool HasAuthorizedPairedDevice =>
         _app is not null && (_deviceStore is { HasAnyDevice: true } || Pairing is { IsPaired: true });
 
+    /// <summary>
+    /// 无论宿主当前是否运行，只要持久化存储中存在已配对设备记录或当前会话已完成配对即返回 <see langword="true"/>。
+    /// </summary>
+    public bool HasSavedPairedDevice => ReadDeviceStore(store => store.HasAnyDevice, false) ||
+        (_app is not null && Pairing is { IsPaired: true });
+
+    /// <summary>
+    /// 最近一次连接服务启动失败的中文分类标题；未发生错误或已停止时为空字符串。
+    /// </summary>
+    public string LastStartErrorTitle { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// 最近一次连接服务启动失败的中文原因与解决指引；未发生错误或已停止时为空字符串。
+    /// </summary>
+    public string LastStartErrorDetail { get; private set; } = string.Empty;
+
+    /// <summary>
+    /// 手机端文件上传完成校验并交付至本地收件箱时触发。
+    /// </summary>
+    public event Action<UploadCompletedNotification>? FileUploadCompleted;
+
+    /// <summary>
+    /// 手机端文件上传分块进度推进、完成或取消时触发。
+    /// </summary>
+    public event Action<UploadProgressNotification>? FileUploadProgressChanged;
+
+    /// <summary>
+    /// 手机端主动取消未完成的文件上传任务时触发。
+    /// </summary>
+    public event Action<UploadCancelledNotification>? FileUploadCancelled;
+
+    /// <summary>
+    /// 反向文件分享状态或手机端下载拉取进度变化时触发。
+    /// </summary>
+    public event Action<ShareStatus>? ReverseShareStateChanged;
+
     public bool AutoScanEnabled => ReadDeviceStore(store => store.AutoScanEnabled, true);
 
     public string AutoConnectMode => ReadDeviceStore(store => store.AutoConnectMode, DeviceStore.ModeDefaultOnly);
 
+    public bool AutoCopyInboundText => ReadDeviceStore(store => store.AutoCopyInboundText, false);
+
+    public string AppThemeMode => ReadDeviceStore(store => store.AppThemeMode, DeviceStore.ThemeSystem);
+
     public event Action? DevicesStateChanged;
+
+    /// <summary>
+    /// Raised when a paired phone sends a text or link message that the host accepted and stored.
+    /// </summary>
+    public event Action<StoredMessageRecord>? InboundMessageReceived;
+
+    /// <summary>
+    /// Raised when the retained message list changes: a new message, a delivery confirmation, a removal,
+    /// or a clear.
+    /// </summary>
+    public event Action? MessagesStateChanged;
 
     /// <summary>
     /// Overrides the durable state directory (used by tests). Must be set before <see cref="StartAsync"/>.
@@ -85,49 +176,49 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public static string DefaultStateDirectory() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HongChuangLink");
 
-    public static IReadOnlyList<string> GetCandidateIpv4Addresses()
+    /// <summary>
+    /// 枚举本机活动单播 IPv4 网卡候选项，自动对虚拟/代理网卡降权并在末尾附带本机回环项。
+    /// </summary>
+    public static IReadOnlyList<NetworkInterfaceCandidate> GetCandidateNetworkInterfaces() =>
+        NetworkInterfaceClassifier.GetSystemCandidateInterfaces()
+            .Select(item => new NetworkInterfaceCandidate(
+                item.IpAddress,
+                item.DisplayLabel,
+                item.IsVirtualOrTunnel,
+                item.SortPriority))
+            .ToList();
+
+    /// <summary>
+    /// 对单个网卡及其单播 IPv4 地址计算物理/虚拟分类、排序优先级与友好显示标签。
+    /// </summary>
+    public static NetworkInterfaceCandidate ClassifyNetworkAddress(string adapterName, string adapterDescription,
+        NetworkInterfaceType interfaceType, IPAddress address, bool hasIpv4Gateway)
     {
-        var list = new List<string> { "127.0.0.1" };
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
-        {
-            if (nic.OperationalStatus != OperationalStatus.Up ||
-                nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-            {
-                continue;
-            }
-
-            foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
-            {
-                if (unicast.Address.AddressFamily != AddressFamily.InterNetwork)
-                {
-                    continue;
-                }
-
-                var bytes = unicast.Address.GetAddressBytes();
-                if (bytes[0] is 0 or >= 224 || (bytes[0] == 169 && bytes[1] == 254))
-                {
-                    continue;
-                }
-
-                var text = unicast.Address.ToString();
-                if (!list.Contains(text, StringComparer.Ordinal))
-                {
-                    list.Add(text);
-                }
-            }
-        }
-
-        return list;
+        var classified = NetworkInterfaceClassifier.ClassifyAddress(
+            adapterName, adapterDescription, interfaceType, address, hasIpv4Gateway);
+        return new NetworkInterfaceCandidate(
+            classified.IpAddress,
+            classified.DisplayLabel,
+            classified.IsVirtualOrTunnel,
+            classified.SortPriority);
     }
+
+    public static IReadOnlyList<string> GetCandidateIpv4Addresses() =>
+        GetCandidateNetworkInterfaces().Select(c => c.IpAddress).ToList();
 
     public async Task<bool> StartAsync(string ipText, int port, string? receiveRoot = null)
     {
+        LastStartErrorTitle = string.Empty;
+        LastStartErrorDetail = string.Empty;
+
         if (!IPAddress.TryParse(ipText, out var address) ||
             address.AddressFamily != AddressFamily.InterNetwork ||
             address.GetAddressBytes()[0] is 0 or >= 224 ||
             port is < 1 or > 65535)
         {
             StatusMessage = "请选择有效的单播 IPv4 地址和 1–65535 端口。";
+            LastStartErrorTitle = "连接服务启动失败";
+            LastStartErrorDetail = StatusMessage;
             return false;
         }
 
@@ -143,6 +234,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             PairRequestStore? pairRequests = null;
             ControlChannelHub? control = null;
             LanDiscoveryService? discovery = null;
+            EventLogStore? eventStore = null;
+            MessageStore? messageStore = null;
+            HostContext? hostContext = null;
             try
             {
                 var pairing = receiveRoot is null ? null : new PairingSession();
@@ -158,12 +252,17 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     pairing.RequireOperatorApproval = true;
                     var isPublic = NetworkCategoryDetector.IsBoundInterfacePublic(address);
                     IsPublicNetwork = isPublic;
-                    identity = ProbeIdentity.CreateOrLoadPersistent(address, _stateDirectory);
+                    identity = ProbeIdentity.CreateOrLoadPersistent(address, _stateDirectory,
+                        preferHardwareRoot: true);
                     deviceStore = new DeviceStore(_stateDirectory);
                     pairRequests = new PairRequestStore();
                     control = new ControlChannelHub();
                     shareStore = new ShareStore();
-                    var newApp = ProbeHost.BuildForPersistent(address, port, new HostContext
+                    eventStore = new EventLogStore();
+                    // Keep messages beside the durable device table so the inbox survives restarts and can be
+                    // read even while the host is stopped.
+                    messageStore = new MessageStore(MessageStoreDirectory);
+                    hostContext = new HostContext
                     {
                         Identity = identity,
                         DeviceName = _deviceName,
@@ -171,18 +270,32 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                         PairRequests = pairRequests,
                         Control = control,
                         Shares = shareStore,
+                        Events = eventStore,
+                        Messages = messageStore,
                         StorageRoot = storageRoot,
-                        Pairing = pairing
-                    });
+                        Pairing = pairing,
+                        OnUploadCompleted = OnFileUploadCompleted,
+                        OnUploadProgressChanged = OnFileUploadProgressChanged,
+                        OnUploadCancelled = OnFileUploadCancelled
+                    };
+                    var newApp = ProbeHost.BuildForPersistent(address, port, hostContext);
                     discovery = new LanDiscoveryService(identity.ServerId, _deviceName, port,
                         () => deviceStore?.AutoScanEnabled ?? false,
-                        () => deviceStore?.GetDevices().Where(d => !string.IsNullOrEmpty(d.LastKnownIp))
+                        () => deviceStore?.GetDevices().Where(d => !d.IsOnline && !string.IsNullOrEmpty(d.LastKnownIp))
                             .Select(d => d.LastKnownIp!).Distinct().ToArray() ?? [],
                         () => deviceStore?.GetPairedIdentifiers() ?? [],
-                        boundAddress: address, allowActiveBroadcast: () => !IsPublicNetwork);
+                        boundAddress: address, allowActiveBroadcast: () => !IsPublicNetwork,
+                        isPairedDevice: (instId, ip, name, platform) =>
+                            deviceStore?.MatchesDiscoveredDevice(instId, ip, name, platform) ?? false);
                     control.StateChanged += RaiseDevicesStateChanged;
                     deviceStore.StateChanged += RaiseDevicesStateChanged;
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;
+                    pairRequests.WindowStateChanged += RaiseDevicesStateChanged;
+                    shareStore.Changed += OnReverseShareChanged;
+                    shareStore.TransferProgressChanged += OnReverseShareChanged;
+                    messageStore.MessageReceived += OnInboundMessageReceived;
+                    messageStore.Changed += RaiseMessagesStateChanged;
+                    SubscribeScreenMedia(hostContext.ScreenMedia);
                     discovery.Start();
                     app = newApp;
                 }
@@ -195,12 +308,16 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 _pairRequests = pairRequests;
                 _control = control;
                 _discovery = discovery;
+                _eventStore = eventStore;
+                _messageStore = messageStore;
+                _hostContext = hostContext;
                 Pairing = pairing;
                 _boundAddress = address;
                 _boundPort = port;
                 EndpointText = $"https://{address}:{port}";
                 CaDerBase64 = identity.CaDerBase64;
                 ServerPublicKeyPin = identity.ServerPublicKeyPin;
+                ServerKeyTier = identity.KeyStorageTier;
                 StatusMessage = pairing is null ? $"Kestrel 诊断宿主监听中：{EndpointText}" :
                     HasAuthorizedPairedDevice
                         ? $"文件接收会话：{EndpointText}（已恢复已配对设备）"
@@ -216,6 +333,28 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             }
             catch (Exception ex)
             {
+                if (pairRequests is not null)
+                {
+                    pairRequests.WindowStateChanged -= RaiseDevicesStateChanged;
+                }
+
+                if (shareStore is not null)
+                {
+                    shareStore.Changed -= OnReverseShareChanged;
+                    shareStore.TransferProgressChanged -= OnReverseShareChanged;
+                }
+
+                if (messageStore is not null)
+                {
+                    messageStore.MessageReceived -= OnInboundMessageReceived;
+                    messageStore.Changed -= RaiseMessagesStateChanged;
+                }
+
+                if (hostContext is not null)
+                {
+                    UnsubscribeScreenMedia(hostContext.ScreenMedia);
+                }
+
                 discovery?.Dispose();
                 shareStore?.Dispose();
                 deviceStore?.Dispose();
@@ -226,7 +365,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 }
 
                 identity?.Dispose();
-                StatusMessage = $"无法在 {address}:{port} 启动诊断宿主：{ex.Message}";
+                ClassifyStartFailure(address, port, ex);
+                StatusMessage = $"{LastStartErrorTitle}：{LastStartErrorDetail}";
                 return false;
             }
         }
@@ -242,11 +382,37 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         try
         {
             await StopCoreAsync();
+            LastStartErrorTitle = string.Empty;
+            LastStartErrorDetail = string.Empty;
             StatusMessage = "Kestrel 诊断宿主已停止并释放证书身份。";
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Stops the currently active phone mirroring session, if any, and notifies the phone with the
+    /// supplied terminal reason.
+    /// </summary>
+    /// <param name="reason">Stop reason delivered to the phone and surfaced through <see cref="ScreenSessionStopped"/>.</param>
+    public async Task StopScreenShareAsync(string reason)
+    {
+        HostContext? context;
+        await _gate.WaitAsync();
+        try
+        {
+            context = _hostContext;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        if (context is not null)
+        {
+            await context.ScreenMedia.StopActiveSessionAsync(reason);
         }
     }
 
@@ -295,6 +461,336 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public IReadOnlyList<PendingPairRequestInfo> GetPendingPairRequests() =>
         _pairRequests?.GetPending() ?? [];
 
+    /// <summary>
+    /// 开启免扫码配对安全时间窗；若宿主未运行或配对请求存储尚未初始化则返回 <see langword="false"/>。
+    /// </summary>
+    public bool OpenSasPairingWindow()
+    {
+        var pairRequests = _pairRequests;
+        if (pairRequests is null || !IsRunning)
+        {
+            return false;
+        }
+
+        pairRequests.OpenPairingWindow();
+        RaiseDevicesStateChanged();
+        return true;
+    }
+
+    /// <summary>
+    /// 立即关闭免扫码配对安全时间窗并通知界面刷新。
+    /// </summary>
+    public void CloseSasPairingWindow()
+    {
+        _pairRequests?.ClosePairingWindow();
+        RaiseDevicesStateChanged();
+    }
+
+    /// <summary>
+    /// 获取当前免扫码配对安全时间窗的状态快照。
+    /// </summary>
+    public PairWindowStatus GetSasPairingWindowStatus() =>
+        _pairRequests?.GetWindowStatus() ?? default;
+
+    private const string MessagesDirectoryName = "messages";
+
+    private string MessageStoreDirectory => Path.Combine(_stateDirectory, MessagesDirectoryName);
+
+    /// <summary>
+    /// Returns retained text/link messages newest first, expanding the message store beside the durable state
+    /// directory on demand when the persistent host is not running.
+    /// </summary>
+    /// <param name="direction">Optional direction filter (<see cref="MessageStore.DirectionPhoneToPc"/> or
+    /// <see cref="MessageStore.DirectionPcToPhone"/>).</param>
+    /// <param name="limit">Maximum number of records to return.</param>
+    /// <returns>A snapshot of the matching messages, or an empty list when state cannot be read.</returns>
+    public IReadOnlyList<StoredMessageRecord> GetStoredMessages(string? direction = null, int limit = 100)
+    {
+        if (_messageStore is not null)
+        {
+            return _messageStore.GetMessages(direction, limit);
+        }
+
+        try
+        {
+            var store = new MessageStore(MessageStoreDirectory);
+            return store.GetMessages(direction, limit);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// Removes a single retained message by identifier, whether or not the host is running.
+    /// </summary>
+    /// <param name="messageId">Identifier of the message to remove.</param>
+    /// <returns><see langword="true"/> when a message was removed; otherwise <see langword="false"/>.</returns>
+    public bool RemoveStoredMessage(string messageId)
+    {
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            return false;
+        }
+
+        if (_messageStore is not null)
+        {
+            return _messageStore.RemoveMessage(messageId);
+        }
+
+        try
+        {
+            var store = new MessageStore(MessageStoreDirectory);
+            return store.RemoveMessage(messageId);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes every retained message, or only those in the given direction.
+    /// </summary>
+    /// <param name="direction">Optional direction filter; all messages are cleared when omitted.</param>
+    public void ClearStoredMessages(string? direction = null)
+    {
+        if (_messageStore is not null)
+        {
+            _messageStore.ClearMessages(direction);
+            return;
+        }
+
+        try
+        {
+            var store = new MessageStore(MessageStoreDirectory);
+            store.ClearMessages(direction);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Sends a text or link message from this PC to a paired phone. The message is always recorded; when the
+    /// phone holds a live control channel it is also delivered immediately.
+    /// </summary>
+    /// <param name="targetDeviceId">Destination device; when empty the best online/default device is chosen.</param>
+    /// <param name="content">The message body.</param>
+    /// <param name="title">An optional title; a default is chosen when omitted.</param>
+    /// <param name="cancellationToken">Cancels the realtime push.</param>
+    /// <returns>The stored record and whether the realtime push succeeded.</returns>
+    /// <exception cref="InvalidOperationException">Thrown when the host is not running or no device is paired.</exception>
+    public async Task<(StoredMessageRecord Record, bool SentRealtime)> SendTextToPairedDeviceAsync(
+        string? targetDeviceId, string content, string? title = null, CancellationToken cancellationToken = default)
+    {
+        HostContext? context;
+        MessageStore? store;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            context = _hostContext;
+            store = _messageStore;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        if (context is null || store is null || !HasAuthorizedPairedDevice)
+        {
+            throw new InvalidOperationException("请先启动连接会话并完成至少一台鸿蒙手机配对。");
+        }
+
+        var deviceId = ResolveTargetDeviceId(targetDeviceId, context);
+        if (deviceId is null)
+        {
+            throw new InvalidOperationException("请先启动连接会话并完成至少一台鸿蒙手机配对。");
+        }
+
+        var result = await ProbeHost.SendMessageToDeviceAsync(context, store, deviceId, content, title,
+            cancellationToken);
+        return (result.Record, result.SentRealtime);
+    }
+
+    private string? ResolveTargetDeviceId(string? requestedDeviceId, HostContext context)
+    {
+        var devices = context.Devices.GetDevices();
+        if (devices.Count == 0)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(requestedDeviceId))
+        {
+            return devices.Any(device => string.Equals(device.DeviceId, requestedDeviceId, StringComparison.Ordinal))
+                ? requestedDeviceId
+                : null;
+        }
+
+        var onlineDefault = devices.FirstOrDefault(device => device.IsOnline && device.IsDefault);
+        if (onlineDefault is not null)
+        {
+            return onlineDefault.DeviceId;
+        }
+
+        var onlineAny = devices.FirstOrDefault(device => device.IsOnline);
+        if (onlineAny is not null)
+        {
+            return onlineAny.DeviceId;
+        }
+
+        var defaultDevice = devices.FirstOrDefault(device => device.IsDefault);
+        return defaultDevice?.DeviceId ?? devices[0].DeviceId;
+    }
+
+    private void OnInboundMessageReceived(StoredMessageRecord record)
+    {
+        try
+        {
+            InboundMessageReceived?.Invoke(record);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break message acceptance.
+        }
+    }
+
+    private void OnFileUploadCompleted(UploadCompletedNotification notice)
+    {
+        try
+        {
+            FileUploadCompleted?.Invoke(notice);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响文件上传完成回调。
+        }
+    }
+
+    private void OnFileUploadProgressChanged(UploadProgressNotification notice)
+    {
+        try
+        {
+            FileUploadProgressChanged?.Invoke(notice);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响分块上传吞吐。
+        }
+    }
+
+    private void OnFileUploadCancelled(UploadCancelledNotification notice)
+    {
+        try
+        {
+            FileUploadCancelled?.Invoke(notice);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响上传取消回调。
+        }
+    }
+
+    private void OnReverseShareChanged(ShareStatus status)
+    {
+        try
+        {
+            ReverseShareStateChanged?.Invoke(status);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响反向分享传输。
+        }
+    }
+
+    private void ClassifyStartFailure(IPAddress address, int port, Exception ex)
+    {
+        var (title, detail) = NetworkInterfaceClassifier.ClassifyHostStartFailure(address, port, ex);
+        LastStartErrorTitle = title;
+        LastStartErrorDetail = detail;
+    }
+
+    private void SubscribeScreenMedia(ScreenMediaHub hub)
+    {
+        hub.SessionStarted += OnScreenSessionStarted;
+        hub.BinaryFrameReceived += OnScreenFrameReceived;
+        hub.PrivacyMaskChanged += OnScreenPrivacyChanged;
+        hub.SessionStopped += OnScreenSessionStopped;
+    }
+
+    private void UnsubscribeScreenMedia(ScreenMediaHub hub)
+    {
+        hub.SessionStarted -= OnScreenSessionStarted;
+        hub.BinaryFrameReceived -= OnScreenFrameReceived;
+        hub.PrivacyMaskChanged -= OnScreenPrivacyChanged;
+        hub.SessionStopped -= OnScreenSessionStopped;
+    }
+
+    private void OnScreenSessionStarted(ScreenSessionMetadata metadata)
+    {
+        try
+        {
+            ScreenSessionStarted?.Invoke(metadata);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break media-plane bookkeeping.
+        }
+    }
+
+    private void OnScreenFrameReceived(ScreenInboundPacket packet)
+    {
+        if (ScreenFrameReceived is { } handler)
+        {
+            handler(packet);
+            return;
+        }
+
+        // No rendering surface attached: give the pooled buffer straight back and close the ACK loop
+        // so the phone keeps receiving feedback even while the window is closed.
+        uint seq = packet.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(packet.Buffer.AsSpan(4, 4)) : 0;
+        ArrayPool<byte>.Shared.Return(packet.Buffer);
+        _ = packet.SendAckAsync(seq, packet.RecvUnixUs, 0, 0, true);
+    }
+
+    private void OnScreenPrivacyChanged(string deviceId, bool masked)
+    {
+        try
+        {
+            ScreenPrivacyChanged?.Invoke(deviceId, masked);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break media-plane bookkeeping.
+        }
+    }
+
+    private void OnScreenSessionStopped(string deviceId, string reason)
+    {
+        try
+        {
+            ScreenSessionStopped?.Invoke(deviceId, reason);
+        }
+        catch (Exception)
+        {
+            // UI observers must not break media-plane bookkeeping.
+        }
+    }
+
+    private void RaiseMessagesStateChanged()
+    {
+        try
+        {
+            MessagesStateChanged?.Invoke();
+        }
+        catch (Exception)
+        {
+            // UI observers must not break message bookkeeping.
+        }
+    }
+
     public PairingSession.PendingQrApprovalInfo? GetPendingQrApproval() => Pairing?.GetPendingApproval();
 
     public async Task<bool> ApproveQrPairingAsync(string redemptionId, CancellationToken cancellationToken = default)
@@ -307,14 +803,43 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 return false;
             }
 
-            var approved = Pairing.ApprovePending(redemptionId);
-            if (approved is not { } info)
+            var pending = Pairing.BeginApprovePending(redemptionId);
+            if (pending is not { } info)
             {
                 return false;
             }
 
-            _deviceStore.RecordDevice(info.DeviceId, info.Credential, info.ClientName, "harmonyos", info.RemoteIp,
-                info.ClientInstanceId, info.ClientPublicKey);
+            var committed = false;
+            try
+            {
+                var recorded = false;
+                try
+                {
+                    recorded = _deviceStore.RecordDevice(info.DeviceId, info.Credential, info.ClientName, "harmonyos",
+                        info.RemoteIp, info.ClientInstanceId, info.ClientPublicKey, Pairing.GetRedemptionKeyTier(redemptionId));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+                {
+                    StatusMessage = $"保存设备信任记录失败（{ex.Message}），请检查磁盘空间或文件占用后重试。";
+                    RaiseDevicesStateChanged();
+                    return false;
+                }
+
+                if (!recorded || !Pairing.CompleteApprovePending(redemptionId))
+                {
+                    return false;
+                }
+
+                committed = true;
+            }
+            finally
+            {
+                if (!committed)
+                {
+                    Pairing.CancelApprovePending(redemptionId);
+                }
+            }
+
             Pairing.ResetPairedForMultiDevice();
             LastApprovedQrDeviceNotice = $"已确认新增扫码设备：{info.ClientName}（{info.RemoteIp}）";
             StatusMessage = $"文件接收会话：{EndpointText}（{LastApprovedQrDeviceNotice}）";
@@ -423,6 +948,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 {
                     await _control.RevokeAsync(deviceId, cancellationToken);
                 }
+
+                // Revoking a device also tears down its live mirroring session so no frame keeps flowing.
+                if (_hostContext is not null)
+                {
+                    await _hostContext.ScreenMedia.StopActiveSessionAsync("revoked", deviceId);
+                }
             }
             else
             {
@@ -444,12 +975,13 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public async Task<bool> DisconnectPairedDeviceAsync(string deviceId, CancellationToken cancellationToken = default)
     {
-        if (_control is null || string.IsNullOrWhiteSpace(deviceId))
+        var control = _control;
+        if (control is null || string.IsNullOrWhiteSpace(deviceId))
         {
             return false;
         }
 
-        var disconnected = await _control.DisconnectAsync(deviceId, cancellationToken);
+        var disconnected = await control.DisconnectAsync(deviceId, cancellationToken);
         if (disconnected)
         {
             RaiseDevicesStateChanged();
@@ -460,31 +992,36 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public async Task<bool> ConnectPairedDeviceAsync(string deviceId, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(deviceId) || _control is null)
+        var app = _app;
+        var control = _control;
+        var discovery = _discovery;
+        var identity = _identity;
+        if (string.IsNullOrWhiteSpace(deviceId) || app is null || control is null || discovery is null ||
+            identity is null)
         {
             return false;
         }
 
-        if (_control.IsOnline(deviceId))
+        if (control.IsOnline(deviceId))
         {
             return true;
-        }
-
-        if (_discovery is null || _identity is null)
-        {
-            return false;
         }
 
         var matched = GetPairedDevices().FirstOrDefault(device =>
             string.Equals(device.DeviceId, deviceId, StringComparison.Ordinal));
         var targetIp = matched?.LastKnownIp;
-        var serverId = _identity.ServerId;
+        var serverId = identity.ServerId;
 
-        await _discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
+        await discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
         for (var attempt = 0; attempt < 14; attempt++)
         {
             await Task.Delay(250, cancellationToken);
-            if (_control.IsOnline(deviceId))
+            if (_app is null || !ReferenceEquals(_app, app) || !ReferenceEquals(_control, control))
+            {
+                return false;
+            }
+
+            if (control.IsOnline(deviceId))
             {
                 RaiseDevicesStateChanged();
                 return true;
@@ -492,11 +1029,16 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
             if (attempt == 4)
             {
-                await _discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
+                await discovery.SendConnectWakeAsync(serverId, targetIp, cancellationToken);
             }
         }
 
-        return _control.IsOnline(deviceId);
+        if (_app is null || !ReferenceEquals(_app, app) || !ReferenceEquals(_control, control))
+        {
+            return false;
+        }
+
+        return control.IsOnline(deviceId);
     }
 
     public async Task UpdateConnectionPreferencesAsync(bool autoScanEnabled, string autoConnectMode,
@@ -536,12 +1078,62 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         RaiseDevicesStateChanged();
     }
 
+    public async Task UpdateAutoCopyInboundTextAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_deviceStore is not null)
+            {
+                _deviceStore.UpdateAutoCopyInboundText(enabled);
+            }
+            else
+            {
+                using var store = new DeviceStore(_stateDirectory);
+                store.UpdateAutoCopyInboundText(enabled);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        RaiseDevicesStateChanged();
+    }
+
+    public async Task UpdateAppThemeModeAsync(string themeMode, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_deviceStore is not null)
+            {
+                _deviceStore.UpdateAppThemeMode(themeMode);
+            }
+            else
+            {
+                using var store = new DeviceStore(_stateDirectory);
+                store.UpdateAppThemeMode(themeMode);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        RaiseDevicesStateChanged();
+    }
+
     public async Task ScanNowAsync(CancellationToken cancellationToken = default)
     {
-        if (_discovery is not null)
+        var discovery = _discovery;
+        if (discovery is not null)
         {
-            await _discovery.ScanNowAsync(cancellationToken);
-            RaiseDevicesStateChanged();
+            await discovery.ScanNowAsync(cancellationToken);
+            if (ReferenceEquals(_discovery, discovery))
+            {
+                RaiseDevicesStateChanged();
+            }
         }
     }
 
@@ -649,14 +1241,20 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         var identity = _identity;
         var shareStore = _shareStore;
         var deviceStore = _deviceStore;
+        var pairRequests = _pairRequests;
         var control = _control;
         var discovery = _discovery;
+        var messageStore = _messageStore;
+        var hostContext = _hostContext;
         _app = null;
         _shareStore = null;
         _deviceStore = null;
         _pairRequests = null;
         _control = null;
         _discovery = null;
+        _eventStore = null;
+        _messageStore = null;
+        _hostContext = null;
         Pairing?.CloseInvitation();
         Pairing = null;
         _identity = null;
@@ -668,6 +1266,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         LastApprovedQrDeviceNotice = string.Empty;
         CaDerBase64 = string.Empty;
         ServerPublicKeyPin = string.Empty;
+        ServerKeyTier = string.Empty;
 
         if (control is not null)
         {
@@ -679,9 +1278,33 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             deviceStore.StateChanged -= RaiseDevicesStateChanged;
         }
 
+        if (pairRequests is not null)
+        {
+            pairRequests.WindowStateChanged -= RaiseDevicesStateChanged;
+        }
+
         if (discovery is not null)
         {
             discovery.DiscoveredChanged -= RaiseDevicesStateChanged;
+        }
+
+        if (shareStore is not null)
+        {
+            shareStore.Changed -= OnReverseShareChanged;
+            shareStore.TransferProgressChanged -= OnReverseShareChanged;
+        }
+
+        if (messageStore is not null)
+        {
+            messageStore.MessageReceived -= OnInboundMessageReceived;
+            messageStore.Changed -= RaiseMessagesStateChanged;
+        }
+
+        if (hostContext is not null)
+        {
+            // Stop any active mirroring session BEFORE stopping Kestrel and BEFORE unsubscribing,
+            // so ScreenSessionStopped("host_stopped") is guaranteed to clear the last rendered frame.
+            await hostContext.ScreenMedia.StopActiveSessionAsync("host_stopped");
         }
 
         discovery?.Dispose();
@@ -699,6 +1322,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             {
                 await app.DisposeAsync();
             }
+        }
+
+        if (hostContext is not null)
+        {
+            // Unsubscribe only after Kestrel has fully stopped so no mid-shutdown reconnect can slip through.
+            UnsubscribeScreenMedia(hostContext.ScreenMedia);
         }
 
         identity?.Dispose();
