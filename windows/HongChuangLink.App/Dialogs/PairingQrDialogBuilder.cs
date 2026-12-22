@@ -8,12 +8,31 @@ using Windows.Storage.Streams;
 
 namespace HongChuangLink.App.Dialogs;
 
+/// <summary>
+/// 构建电脑端二维码配对邀请弹窗，负责渲染带外邀请码、展示倒计时与防偷拍安全提醒，
+/// 并在手机端扫码提交兑换请求后驱动电脑操作员二次确认审批与批准后自动收起流程。
+/// </summary>
 public static class PairingQrDialogBuilder
 {
+    /// <summary>
+    /// 创建绑定到当前宿主配对会话的二维码邀请与人工二次确认对话框。
+    /// </summary>
     public static ContentDialog Create(XamlRoot xamlRoot, string pcDisplayName, DiagnosticsHostService host,
         PairingSession pairing)
     {
-        var qr = new Image { Width = 340, Height = 340 };
+        // WinUI 3 ContentDialog already wraps Content inside its own built-in ContentScrollViewer.
+        // Size the QR image from available XamlRoot DIP height (leaving headroom for dialog chrome,
+        // warning text, endpoint, status, and buttons) so 150%/175% DPI on 1080p fits without clipping
+        // AND avoids nested vertical scrollbars.
+        var availableHeight = xamlRoot.Size.Height > 0 ? xamlRoot.Size.Height : 760;
+        var qrSide = Math.Clamp(Math.Floor((availableHeight - 310) * 0.72), 180, 280);
+        var qr = new Image
+        {
+            Width = qrSide,
+            Height = qrSide,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform
+        };
         var status = new TextBlock { TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap };
         var refresh = new Button { Content = "刷新二维码", HorizontalAlignment = HorizontalAlignment.Center };
         var securityReminder = new TextBlock
@@ -43,6 +62,7 @@ public static class PairingQrDialogBuilder
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
         var issuedAt = 0L;
         var closed = false;
+        var approving = false;
         var currentPendingId = string.Empty;
 
         void UpdateStatus()
@@ -52,6 +72,8 @@ public static class PairingQrDialogBuilder
             {
                 currentPendingId = pending.RedemptionId;
                 pendingText.Text = $"收到扫码配对请求：{pending.ClientName}（来源 IP：{pending.RemoteIp}）";
+                allowButton.IsEnabled = !approving;
+                rejectButton.IsEnabled = !approving;
                 approvalPanel.Visibility = Visibility.Visible;
                 qr.Visibility = Visibility.Collapsed;
                 refresh.IsEnabled = false;
@@ -129,35 +151,87 @@ public static class PairingQrDialogBuilder
             }
         }
 
+        var contentPanel = new StackPanel
+        {
+            Spacing = 10,
+            Children =
+            {
+                securityReminder,
+                new TextBlock { Text = $"{pcDisplayName}\n{host.EndpointText}", TextWrapping = TextWrapping.Wrap },
+                qr,
+                approvalPanel,
+                status,
+                refresh
+            }
+        };
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            RequestedTheme = (xamlRoot.Content as FrameworkElement)?.RequestedTheme ?? ElementTheme.Default,
+            Title = "配对二维码",
+            CloseButtonText = "关闭",
+            Content = contentPanel
+        };
+
         timer.Tick += (_, _) => UpdateStatus();
         refresh.Click += async (_, _) => await IssueAsync();
         allowButton.Click += async (_, _) =>
         {
-            await host.ApproveQrPairingAsync(currentPendingId);
-            UpdateStatus();
-        };
-        rejectButton.Click += (_, _) =>
-        {
-            host.RejectQrPairing(currentPendingId);
-            UpdateStatus();
-        };
-        var dialog = new ContentDialog
-        {
-            XamlRoot = xamlRoot,
-            Title = "配对二维码",
-            CloseButtonText = "关闭",
-            Content = new StackPanel
+            if (approving || closed)
             {
-                Spacing = 10,
-                Children =
+                return;
+            }
+
+            approving = true;
+            allowButton.IsEnabled = false;
+            rejectButton.IsEnabled = false;
+            var approved = false;
+            try
+            {
+                approved = await host.ApproveQrPairingAsync(currentPendingId);
+            }
+            catch (Exception)
+            {
+                approved = false;
+            }
+            finally
+            {
+                approving = false;
+            }
+
+            if (approved)
+            {
+                if (!closed)
                 {
-                    securityReminder,
-                    new TextBlock { Text = $"{pcDisplayName}\n{host.EndpointText}", TextWrapping = TextWrapping.Wrap },
-                    qr,
-                    approvalPanel,
-                    status,
-                    refresh
+                    dialog.Hide();
                 }
+
+                return;
+            }
+
+            allowButton.IsEnabled = true;
+            rejectButton.IsEnabled = true;
+            if (!closed)
+            {
+                UpdateStatus();
+            }
+        };
+        rejectButton.Click += async (_, _) =>
+        {
+            if (approving || closed)
+            {
+                return;
+            }
+
+            host.RejectQrPairing(currentPendingId);
+            if (!closed && host.Pairing == pairing)
+            {
+                await IssueAsync();
+            }
+            else if (!closed)
+            {
+                UpdateStatus();
             }
         };
 

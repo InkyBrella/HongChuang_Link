@@ -3,6 +3,9 @@ using HongChuangLink.Host;
 
 namespace HongChuangLink.App.Services;
 
+/// <summary>
+/// 局域网 UDP 发现到的候选手机快照模型。
+/// </summary>
 public sealed record DiscoveredDeviceSnapshot(
     string InstanceId,
     string DeviceName,
@@ -12,6 +15,9 @@ public sealed record DiscoveredDeviceSnapshot(
     DateTimeOffset LastSeenUtc,
     bool IsAlreadyPaired);
 
+/// <summary>
+/// 已授权配对手机的桌面端展示快照（含在线状态、默认目标标记与最近活跃时间）。
+/// </summary>
 public sealed record PairedDeviceSnapshot(
     string DeviceId,
     string DeviceName,
@@ -22,19 +28,32 @@ public sealed record PairedDeviceSnapshot(
     DateTimeOffset PairedAtUtc,
     DateTimeOffset LastSeenUtc);
 
+/// <summary>
+/// 待电脑操作员核对 6 位 SAS 验证码并审批的免扫码配对请求快照。
+/// </summary>
 public sealed record PendingPairRequestSnapshot(
     string RequestId,
     string ClientName,
     string Platform,
     string RemoteIp,
     string VerificationCode,
-    DateTimeOffset ExpiresAtUtc);
+    DateTimeOffset ExpiresAtUtc,
+    bool IsApprovedAwaitingPhone = false);
 
+/// <summary>
+/// 设备发现与自动重连偏好快照。
+/// </summary>
 public sealed record ConnectionPreferencesSnapshot(
     bool HasAuthorizedPairedDevice,
     bool AutoScanEnabled,
-    string AutoConnectMode);
+    string AutoConnectMode,
+    bool AutoCopyInboundText = false,
+    string AppThemeMode = DeviceStore.ThemeSystem);
 
+/// <summary>
+/// 桥接宿主服务（<see cref="DiagnosticsHostService"/>）与 WinUI 3 设备管理界面的轻量无状态门面，
+/// 使用弱引用表维护状态变更事件订阅，避免窗口重建造成事件处理器泄漏。
+/// </summary>
 public static class DiscoveryControlBridge
 {
     private const string DefaultAutoConnectMode = "defaultOnly";
@@ -51,9 +70,11 @@ public static class DiscoveryControlBridge
         }
 
         return new ConnectionPreferencesSnapshot(
-            host.HasAuthorizedPairedDevice,
+            host.HasSavedPairedDevice,
             host.AutoScanEnabled,
-            mode);
+            mode,
+            host.AutoCopyInboundText,
+            DeviceStore.NormalizeThemeMode(host.AppThemeMode));
     }
 
     public static bool TrySubscribeStateChanged(DiagnosticsHostService host, Action callback)
@@ -107,7 +128,8 @@ public static class DiscoveryControlBridge
                 item.Platform,
                 item.RemoteIp,
                 item.VerificationCode,
-                item.ExpiresAtUtc))
+                item.ExpiresAtUtc,
+                item.IsApprovedAwaitingPhone))
             .ToList();
     }
 
@@ -175,6 +197,26 @@ public static class DiscoveryControlBridge
     {
         ArgumentNullException.ThrowIfNull(host);
         await host.UpdateConnectionPreferencesAsync(autoScanEnabled, autoConnectMode, cancellationToken);
+        return true;
+    }
+
+    public static async Task<bool> UpdateAutoCopyInboundTextAsync(
+        DiagnosticsHostService host,
+        bool enabled,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        await host.UpdateAutoCopyInboundTextAsync(enabled, cancellationToken);
+        return true;
+    }
+
+    public static async Task<bool> UpdateAppThemeModeAsync(
+        DiagnosticsHostService host,
+        string themeMode,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        await host.UpdateAppThemeModeAsync(themeMode, cancellationToken);
         return true;
     }
 

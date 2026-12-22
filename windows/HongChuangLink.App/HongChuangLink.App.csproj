@@ -15,6 +15,15 @@
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <Version>0.1.0-beta.2</Version>
+    <AssemblyVersion>0.1.0.0</AssemblyVersion>
+    <FileVersion>0.1.0.0</FileVersion>
+    <Product>鸿窗互联</Product>
+    <AssemblyTitle>鸿窗互联 (HongChuang-Link)</AssemblyTitle>
+    <Company>HongChuang-Link</Company>
+    <Authors>The HongChuang-Link contributors</Authors>
+    <Description>鸿窗互联 Windows 客户端 — HarmonyOS 与 Windows 局域网安全互联应用</Description>
+    <Copyright>Copyright 2026 The HongChuang-Link contributors</Copyright>
   </PropertyGroup>
 
   <ItemGroup>

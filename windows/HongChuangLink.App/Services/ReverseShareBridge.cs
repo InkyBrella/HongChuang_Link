@@ -8,7 +8,10 @@ public sealed record ReverseShareSnapshot(
     string? FileName = null,
     long? Size = null,
     string? Sha256 = null,
-    int? ChunkSize = null)
+    int? ChunkSize = null,
+    long TransferredBytes = 0,
+    bool IsTransferActive = false,
+    bool IsTransferCompleted = false)
 {
     public bool IsActive => string.Equals(State, "active", StringComparison.OrdinalIgnoreCase);
 
@@ -54,5 +57,8 @@ public static class ReverseShareBridge
             FileName: status.FileName,
             Size: status.Size,
             Sha256: status.Sha256,
-            ChunkSize: status.ChunkSize);
+            ChunkSize: status.ChunkSize,
+            TransferredBytes: status.TransferredBytes,
+            IsTransferActive: status.IsTransferActive,
+            IsTransferCompleted: status.IsTransferCompleted);
 }
