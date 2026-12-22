@@ -1,8 +1,23 @@
+/**
+ * @file 上传面板组件：承载文件选择与断点续传的交互状态。
+ * 负责从本地恢复未完成草稿、重选原文件核验、上传/继续上传/取消的
+ * 按钮可用性控制，以及 Windows 已确认偏移量的进度展示。
+ */
 import { picker } from '@kit.CoreFileKit';
-import { cancelUpload, sendUpload } from './UploadClient';
+import {
+  ActiveUploadSnapshot,
+  cancelUpload,
+  consumeLastUploadNotice,
+  getActiveUploadSnapshot,
+  requestCancelActiveUpload,
+  startOrAttachUpload,
+  subscribeActiveUpload
+} from './UploadClient';
 import { loadUploadDraft, saveUploadDraft } from './UploadDraftStore';
+import { formatTransferBytes } from '../services/TransferHistoryStore';
 import { prepareUpload, resumeUploadFromReselectedFile, UploadDraft } from './UploadFile';
 
+/** 上传面板：以 draft / attempted / offsetKnown 等状态驱动断点续传交互、传输中取消与页面重建自动附着。 */
 @Component
 export struct UploadPanel {
   @Prop @Watch('restoreSelection') deviceId: string = '';
@@ -14,33 +29,120 @@ export struct UploadPanel {
   @State private attempted: boolean = false;
   @State private restoring: boolean = true;
   @State private offsetKnown: boolean = true;
+  @State private uploading: boolean = false;
+  @State private cancelling: boolean = false;
+  private disposed: boolean = false;
+  private unsubscribeActive: (() => void) | undefined = undefined;
 
   aboutToAppear(): void {
+    this.disposed = false;
     this.restoreSelection();
   }
 
+  aboutToDisappear(): void {
+    this.disposed = true;
+    this.detachActiveSubscription();
+  }
+
+  private detachActiveSubscription(): void {
+    if (this.unsubscribeActive !== undefined) {
+      this.unsubscribeActive();
+      this.unsubscribeActive = undefined;
+    }
+  }
+
+  private applyActiveSnapshot(snap: ActiveUploadSnapshot): void {
+    if (this.disposed || snap.deviceId !== this.deviceId) {
+      return;
+    }
+    if (snap.active) {
+      this.draft = snap.draft;
+      this.confirmed = snap.confirmedOffset;
+      this.offsetKnown = snap.offsetKnown;
+      this.attempted = true;
+      this.uploading = true;
+      this.working = true;
+      this.cancelling = snap.cancelling;
+      this.status = snap.status;
+      return;
+    }
+    this.detachActiveSubscription();
+    this.uploading = false;
+    this.cancelling = false;
+    this.working = false;
+    if (snap.outcome === 'completed' || snap.outcome === 'cancelled') {
+      this.clearSelection();
+      this.status = snap.status;
+    } else {
+      this.draft = snap.draft;
+      this.confirmed = snap.confirmedOffset;
+      this.offsetKnown = snap.offsetKnown;
+      this.attempted = snap.draft.createAttempted;
+      this.status = snap.status;
+    }
+  }
+
+  private attachToActiveUpload(deviceId: string): void {
+    if (this.disposed || deviceId !== this.deviceId) {
+      return;
+    }
+    this.detachActiveSubscription();
+    const current = getActiveUploadSnapshot(deviceId);
+    if (current === undefined) {
+      return;
+    }
+    this.applyActiveSnapshot(current);
+    this.unsubscribeActive = subscribeActiveUpload(deviceId, (snap: ActiveUploadSnapshot) => {
+      this.applyActiveSnapshot(snap);
+    });
+  }
+
+  /** 设备切换或组件出现时，优先附着进行中的上传任务，否则从本地恢复未完成上传草稿。 */
   private async restoreSelection(): Promise<void> {
+    this.detachActiveSubscription();
     this.clearSelection();
+    this.uploading = false;
+    this.cancelling = false;
+    this.working = false;
     this.restoring = true;
     const requestedDevice = this.deviceId;
+    const active = getActiveUploadSnapshot(requestedDevice);
+    if (active !== undefined) {
+      this.attachToActiveUpload(requestedDevice);
+      this.restoring = false;
+      return;
+    }
     try {
       const context = this.getUIContext().getHostContext();
       if (context === undefined) {
         return;
       }
       const stored = await loadUploadDraft(context, requestedDevice);
-      if (this.deviceId === requestedDevice && stored !== undefined) {
-        this.draft = stored;
-        this.attempted = stored.createAttempted;
-        this.offsetKnown = !stored.createAttempted;
-        this.status = '已恢复上传任务。可继续上传，或重新选择原文件。';
+      if (!this.disposed && this.deviceId === requestedDevice) {
+        const raceActive = getActiveUploadSnapshot(requestedDevice);
+        if (raceActive !== undefined) {
+          this.attachToActiveUpload(requestedDevice);
+        } else {
+          const lastNotice = consumeLastUploadNotice(requestedDevice);
+          if (stored !== undefined) {
+            this.draft = stored;
+            this.attempted = stored.createAttempted;
+            this.offsetKnown = !stored.createAttempted;
+            this.status = lastNotice !== undefined && lastNotice.status.length > 0 &&
+              lastNotice.draft.metadata.requestId === stored.metadata.requestId
+              ? lastNotice.status
+              : '已恢复上传任务。可继续上传，或重新选择原文件。';
+          } else if (lastNotice !== undefined && lastNotice.status.length > 0) {
+            this.status = lastNotice.status;
+          }
+        }
       }
     } catch (_) {
-      if (this.deviceId === requestedDevice) {
+      if (!this.disposed && this.deviceId === requestedDevice) {
         this.status = '暂时无法读取上次的上传任务。';
       }
     } finally {
-      if (this.deviceId === requestedDevice) {
+      if (!this.disposed && this.deviceId === requestedDevice) {
         this.restoring = false;
       }
     }
@@ -54,6 +156,7 @@ export struct UploadPanel {
     this.offsetKnown = true;
   }
 
+  /** 选择新文件，或重选原文件：重选时先快速核验一致以沿用原断点任务。 */
   private async chooseFile(original?: UploadDraft): Promise<void> {
     const context = this.getUIContext().getHostContext();
     if (this.working || this.pairingBusy || this.restoring || context === undefined) {
@@ -75,6 +178,14 @@ export struct UploadPanel {
         this.draft = restored;
         this.status = '已验证原文件，可直接从断点继续上传。';
       } else {
+        if (this.draft !== undefined && this.draft.createAttempted) {
+          // 覆盖旧草稿前先尽力通知电脑取消旧任务，避免远端滞留。
+          try {
+            await cancelUpload(this.draft);
+          } catch (_) {
+            // 取消失败不阻塞新文件选择流程。
+          }
+        }
         this.status = '正在计算文件 SHA-256…';
         const selectedDraft = await prepareUpload(selected[0], this.deviceId);
         await saveUploadDraft(context, selectedDraft);
@@ -92,31 +203,33 @@ export struct UploadPanel {
     }
   }
 
-  private async startUpload(): Promise<void> {
+  /** 发起或继续上传（单写入者后台托管，支持页面切换重附着与传输中随时取消）。 */
+  private startUpload(): void {
     const draft = this.draft;
     const context = this.getUIContext().getHostContext();
     if (draft === undefined || this.working || this.pairingBusy || this.restoring || context === undefined) {
       return;
     }
-    this.working = true;
-    this.attempted = true;
-    this.status = '正在上传…';
-    try {
-      const name = await sendUpload(draft, (offset: number) => {
-        this.confirmed = offset;
-        this.offsetKnown = true;
-      }, async () => { await saveUploadDraft(context, draft); }, context.applicationInfo.debug);
-      await saveUploadDraft(context, undefined);
-      this.clearSelection();
-      this.status = `Windows 已校验并保存 ${name}。`;
-    } catch (error) {
-      this.status = (error as Error).message || '上传中断，可重试。';
-    } finally {
-      this.working = false;
+    const snap = startOrAttachUpload(context, draft, context.applicationInfo.debug);
+    if (snap.active) {
+      this.attachToActiveUpload(draft.deviceId);
+    } else {
+      this.applyActiveSnapshot(snap);
     }
   }
 
+  /** 取消正在进行或暂停中的远端上传任务并清除本地草稿。 */
   private async discardUpload(): Promise<void> {
+    if (getActiveUploadSnapshot(this.deviceId) !== undefined) {
+      if (this.unsubscribeActive === undefined) {
+        this.attachToActiveUpload(this.deviceId);
+      }
+      if (requestCancelActiveUpload(this.deviceId)) {
+        this.cancelling = true;
+        this.status = '正在取消上传并清理电脑端任务…';
+        return;
+      }
+    }
     const draft = this.draft;
     const context = this.getUIContext().getHostContext();
     if (draft === undefined || this.working || this.pairingBusy || this.restoring || context === undefined) {
@@ -125,7 +238,7 @@ export struct UploadPanel {
     this.working = true;
     try {
       await cancelUpload(draft);
-      await saveUploadDraft(context, undefined);
+      await saveUploadDraft(context, undefined, draft.deviceId);
       this.clearSelection();
       this.status = '已取消上传。';
     } catch (error) {
@@ -135,40 +248,125 @@ export struct UploadPanel {
     }
   }
 
+  private progressPercent(): number {
+    if (this.draft === undefined || this.draft.metadata.size <= 0) {
+      return 0;
+    }
+    if (!this.offsetKnown) {
+      return 0;
+    }
+    return Math.min(100, Math.max(0, Math.floor((this.confirmed * 100) / this.draft.metadata.size)));
+  }
+
+  private stateBadgeLabel(): string {
+    if (this.cancelling) {
+      return '正在取消';
+    }
+    if (this.uploading) {
+      return `正在上传 · ${this.progressPercent()}%`;
+    }
+    if (this.attempted) {
+      return '上传暂停 · 可断点续传';
+    }
+    return '待确认上传';
+  }
+
   build() {
     Column({ space: 10 }) {
       if (this.draft === undefined) {
-        Button('选择上传文件')
+        Button('选择要发送的文件')
           .id('upload-choose')
+          .width('100%')
+          .height(40)
+          .backgroundColor($r('app.color.brand_primary'))
+          .fontColor('#FFFFFF')
           .enabled(!this.working && !this.pairingBusy && !this.restoring)
           .onClick(() => { this.chooseFile(); })
       } else {
+        Row({ space: 8 }) {
+          Text(this.stateBadgeLabel())
+            .fontSize(11)
+            .fontColor($r('app.color.brand_primary'))
+            .backgroundColor($r('app.color.brand_soft_bg'))
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .borderRadius(4)
+          Blank()
+          if (!this.uploading && !this.cancelling) {
+            Button('重选新文件')
+              .fontSize(12)
+              .height(28)
+              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .fontColor($r('app.color.btn_secondary_text'))
+              .enabled(!this.working && !this.pairingBusy && !this.restoring)
+              .onClick(() => { this.chooseFile(); })
+          }
+        }
+        .width('100%')
+
         Text(this.draft.metadata.fileName)
           .id('upload-file-name')
+          .fontSize(16)
           .fontWeight(FontWeight.Medium)
-        Text(this.offsetKnown ? `Windows 已确认 ${this.confirmed} / ${this.draft.metadata.size} 字节` :
-          '继续上传时会查询 Windows 的确认进度。')
+          .fontColor($r('app.color.text_primary'))
+
+        Text(`文件大小：${formatTransferBytes(this.draft.metadata.size)}（${this.draft.metadata.size} 字节）`)
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+
+        Progress({ value: this.progressPercent(), total: 100 })
+          .width('100%')
+          .color($r('app.color.brand_primary'))
+
+        Text(this.offsetKnown
+          ? `电脑已确认 ${formatTransferBytes(this.confirmed)} / ${formatTransferBytes(this.draft.metadata.size)}（${this.progressPercent()}%）`
+          : '点击「继续上传」时将自动向电脑对账断点进度。')
           .id('upload-progress')
-        Row({ space: 12 }) {
-          Button(this.attempted ? '继续上传' : '上传到 Windows')
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+
+        Row({ space: 10 }) {
+          Button(this.uploading ? '正在上传…' : (this.attempted ? '继续上传' : '开始发送到电脑'))
             .id('upload-send')
+            .layoutWeight(1)
+            .height(38)
+            .backgroundColor($r('app.color.brand_primary'))
+            .fontColor('#FFFFFF')
             .enabled(!this.working && !this.pairingBusy)
             .onClick(() => { this.startUpload(); })
-          Button('取消上传')
+          Button(this.cancelling ? '正在取消…' : '取消任务')
             .id('upload-cancel')
-            .enabled(!this.working && !this.pairingBusy)
+            .layoutWeight(1)
+            .height(38)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
+            .enabled((this.uploading && !this.cancelling) || (!this.working && !this.pairingBusy && !this.restoring))
             .onClick(() => { this.discardUpload(); })
         }
-        if (this.attempted) {
-          Button('重新选择原文件')
+        .width('100%')
+
+        if (this.attempted && !this.uploading) {
+          Button('重新选择原文件核验续传')
             .id('upload-reselect')
+            .width('100%')
+            .height(36)
+            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .fontColor($r('app.color.btn_secondary_text'))
             .enabled(!this.working && !this.pairingBusy)
             .onClick(() => { this.chooseFile(this.draft); })
         }
       }
       if (this.status.length > 0) {
-        Text(this.status)
-          .id('upload-status')
+        Column() {
+          Text(this.status)
+            .id('upload-status')
+            .fontSize(13)
+            .fontColor($r('app.color.text_primary'))
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(12)
+        .borderRadius(8)
+        .backgroundColor($r('app.color.card_subtle_bg'))
       }
     }
     .width('100%')

@@ -1,10 +1,20 @@
+/**
+ * @file 上传文件读取与指纹计算模块。
+ * 负责持久化所选文件的只读权限（应用重启后仍可继续读取以续传）、
+ * 计算整文件 SHA-256 及首尾各 64 KiB 边缘采样摘要（断点续传重选原文件时快速核验），
+ * 并提供按偏移的分块读取，供分块上传流程使用。
+ */
 import { util } from '@kit.ArkTS';
 import { fileIo, fileShare, fileUri } from '@kit.CoreFileKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 
+/** 分块大小基准 1 MiB；远端可协商 2/4 MiB 档位。 */
 export const uploadChunkSize = 1024 * 1024;
+/** 单文件上传上限 8 GiB。 */
 export const maxUploadSize = 8 * 1024 * 1024 * 1024;
 
+/** 上传任务元数据：请求 ID、文件名、大小与整文件 SHA-256。 */
 export interface UploadMetadata {
   requestId: string;
   fileName: string;
@@ -12,6 +22,7 @@ export interface UploadMetadata {
   sha256: string;
 }
 
+/** 上传草稿：记录文件 URI、修改时间与任务元数据，支撑断点续传与本地持久化。 */
 export interface UploadDraft {
   uri: string;
   modifiedAt: number;
@@ -22,6 +33,7 @@ export interface UploadDraft {
   sampleSha256?: string;
 }
 
+/** 持久化目标 URI 的只读权限，确保跨会话后仍可读取原文件继续上传。 */
 export async function tryPersistReadPermission(uri: string): Promise<void> {
   if (canIUse('SystemCapability.FileManagement.AppFileService.FolderAuthorization')) {
     try {
@@ -29,11 +41,13 @@ export async function tryPersistReadPermission(uri: string): Promise<void> {
         { uri: uri, operationMode: fileShare.OperationMode.READ_MODE }
       ];
       await fileShare.persistPermission(policies);
-    } catch (_) {
+    } catch (error) {
+      hilog.warn(0x0227, 'HclUpload', 'persistPermission failed: %{public}s', String(error));
     }
   }
 }
 
+/** 激活已持久化的只读权限（每次重新打开文件前调用）。 */
 export async function tryActivateReadPermission(uri: string): Promise<void> {
   if (canIUse('SystemCapability.FileManagement.AppFileService.FolderAuthorization')) {
     try {
@@ -41,19 +55,23 @@ export async function tryActivateReadPermission(uri: string): Promise<void> {
         { uri: uri, operationMode: fileShare.OperationMode.READ_MODE }
       ];
       await fileShare.activatePermission(policies);
-    } catch (_) {
+    } catch (error) {
+      hilog.warn(0x0227, 'HclUpload', 'activatePermission failed: %{public}s', String(error));
     }
   }
 }
 
+/** 校验上传任务 ID 格式：22 位 URL 安全 Base64。 */
 export function isUploadIdentifier(value: string): boolean {
   return typeof value === 'string' && value.length === 22 && /^[A-Za-z0-9_-]{21}[AQgw]$/.test(value);
 }
 
+/** 校验分块大小是否为约定的 1/2/4 MiB 档位。 */
 export function validTransferChunkSize(size: number): boolean {
   return size === uploadChunkSize || size === 2 * uploadChunkSize || size === 4 * uploadChunkSize;
 }
 
+/** 从文件指定偏移读取固定长度数据，循环补齐直至读满请求长度。 */
 export async function readUploadChunk(fd: number, offset: number, length: number): Promise<ArrayBuffer> {
   fileIo.lseek(fd, offset, fileIo.WhenceType.SEEK_SET);
   const data = new ArrayBuffer(length);
@@ -70,6 +88,10 @@ export async function readUploadChunk(fd: number, offset: number, length: number
   return data;
 }
 
+/**
+ * 新任务预处理：持久化只读权限、校验文件大小上限、计算整文件与边缘采样 SHA-256，
+ * 确认文件在计算期间未被修改后生成上传草稿。
+ */
 export async function prepareUpload(uri: string, deviceId: string): Promise<UploadDraft> {
   await tryPersistReadPermission(uri);
   const name = new fileUri.FileUri(uri).name;
@@ -96,6 +118,10 @@ export async function prepareUpload(uri: string, deviceId: string): Promise<Uplo
   }
 }
 
+/**
+ * 断点续传重选原文件：优先以首尾各 64 KiB 边缘采样摘要快速核验同一文件，
+ * 不匹配时回退整文件 SHA-256 比对，核验通过后沿用原任务元数据与断点。
+ */
 export async function resumeUploadFromReselectedFile(uri: string, original: UploadDraft): Promise<UploadDraft> {
   await tryPersistReadPermission(uri);
   const name = new fileUri.FileUri(uri).name;
@@ -134,6 +160,7 @@ export async function resumeUploadFromReselectedFile(uri: string, original: Uplo
 
 const edgeSampleSize = 65536;
 
+/** 计算首尾各 64 KiB 边缘采样的 SHA-256，用于快速识别同一文件。 */
 async function computeEdgeSampleSha256(fd: number, size: number): Promise<string> {
   const digest = cryptoFramework.createMd('SHA256');
   const head = await readUploadChunk(fd, 0, Math.min(edgeSampleSize, size));
@@ -151,6 +178,20 @@ async function computeEdgeSampleSha256(fd: number, size: number): Promise<string
   return sha256;
 }
 
+/** 计算单个分块的 SHA-256 十六进制摘要，作为 X-Chunk-Sha256 校验值。 */
+export async function sha256ChunkHex(chunk: ArrayBuffer): Promise<string> {
+  const md = cryptoFramework.createMd('SHA256');
+  const input: cryptoFramework.DataBlob = { data: new Uint8Array(chunk) };
+  await md.update(input);
+  const digestBytes = (await md.digest()).data;
+  let hex = '';
+  for (let i = 0; i < digestBytes.length; i++) {
+    hex += digestBytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+/** 按 1 MiB 分块流式计算整文件 SHA-256。 */
 export async function sha256File(fd: number, size: number): Promise<string> {
   const digest = cryptoFramework.createMd('SHA256');
   for (let offset = 0; offset < size; offset += uploadChunkSize) {
