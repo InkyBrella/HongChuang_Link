@@ -6,7 +6,7 @@
  * 一致性：upsert/remove 保留 needsRepairing 语义，401/吊销后由上层置位为需重新配对。
  * 安全边界：仅在 /v1/devices/self 通过 CA+PIN 校验后才更新端点，不信任明文广播来源。
  */
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import {
   activateDefaultPairingByDevice,
@@ -19,6 +19,8 @@ import { isWindowsEndpoint, PairingCredential, PairingPreview } from '../pairing
 import { invalidateSessionToken } from '../pairing/DeviceKeyAuth';
 
 export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
+
+export type AppThemeMode = 'system' | 'light' | 'dark';
 
 export interface PairedComputerRecord {
   deviceId: string;
@@ -37,13 +39,25 @@ interface StoredRecordsEnvelope {
   records: PairedComputerRecord[];
 }
 
-const preferenceName = 'lan-file-transfer-discovery';
+const preferenceName = 'hongchuang-link-discovery';
 const autoScanKey = 'auto-scan-enabled-v1';
 const autoConnectKey = 'auto-connect-mode-v1';
 const pairedComputersKey = 'paired-computers-json-v1';
 const maxRecordsJsonLength = 60000;
 const clientInstanceIdKey = 'local-client-instance-id-v1';
+const autoCopyForegroundTextKey = 'auto-copy-foreground-text-v1';
+const autoSendClipboardKey = 'auto-send-clipboard-on-foreground-v1';
+const lastPasteboardChangeCountKey = 'last-pasteboard-change-count-v1';
+const appThemeModeKey = 'app-theme-mode-v1';
+let cachedAutoSendClipboard: boolean = false;
+let cachedAutoSendClipboardLoaded: boolean = false;
+let cachedLastPasteboardChangeCount: number = -1;
+let cachedLastPasteboardCountLoaded: boolean = false;
+let lastSelfWrittenPasteboardText: string = '';
+let lastSelfWrittenPasteboardCount: number = -1;
 let cachedClientInstanceId: string = '';
+let cachedAutoCopyForegroundText: boolean = false;
+let cachedAutoCopyLoaded: boolean = false;
 let storeMutex: Promise<void> = Promise.resolve();
 
 function runExclusive<T>(work: () => Promise<T>): Promise<T> {
@@ -147,6 +161,146 @@ export async function saveAutoConnectMode(context: common.Context, mode: AutoCon
   const store = await openStore(context);
   await store.put(autoConnectKey, normalizeMode(mode));
   await store.flush();
+}
+
+export function normalizeAppThemeMode(mode: string): AppThemeMode {
+  if (mode === 'light' || mode === 'dark') {
+    return mode;
+  }
+  return 'system';
+}
+
+export function applyAppThemeMode(context: common.Context, mode: AppThemeMode): void {
+  try {
+    const appCtx = context.getApplicationContext();
+    if (mode === 'dark') {
+      appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+    } else if (mode === 'light') {
+      appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
+    } else {
+      appCtx.setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+    }
+  } catch (_) {
+  }
+}
+
+export async function loadAppThemeMode(context: common.Context): Promise<AppThemeMode> {
+  try {
+    const store = await openStore(context);
+    const value = await store.get(appThemeModeKey, 'system');
+    if (typeof value === 'string') {
+      return normalizeAppThemeMode(value);
+    }
+  } catch (_) {
+  }
+  return 'system';
+}
+
+export async function saveAppThemeMode(context: common.Context, mode: AppThemeMode): Promise<void> {
+  const normalized = normalizeAppThemeMode(mode);
+  const store = await openStore(context);
+  await store.put(appThemeModeKey, normalized);
+  await store.flush();
+  applyAppThemeMode(context, normalized);
+}
+
+export async function loadAutoCopyForegroundText(context: common.Context): Promise<boolean> {
+  const store = await openStore(context);
+  const value = await store.get(autoCopyForegroundTextKey, false);
+  const enabled: boolean = value === true;
+  cachedAutoCopyForegroundText = enabled;
+  cachedAutoCopyLoaded = true;
+  return enabled;
+}
+
+export async function saveAutoCopyForegroundText(context: common.Context, enabled: boolean): Promise<void> {
+  const store = await openStore(context);
+  await store.put(autoCopyForegroundTextKey, enabled);
+  await store.flush();
+  cachedAutoCopyForegroundText = enabled;
+  cachedAutoCopyLoaded = true;
+}
+
+export function peekAutoCopyForegroundText(): boolean {
+  return cachedAutoCopyForegroundText;
+}
+
+export function isAutoCopyForegroundTextLoaded(): boolean {
+  return cachedAutoCopyLoaded;
+}
+
+export async function loadAutoSendClipboardOnForeground(context: common.Context): Promise<boolean> {
+  const store = await openStore(context);
+  const value = await store.get(autoSendClipboardKey, false);
+  const enabled: boolean = value === true;
+  cachedAutoSendClipboard = enabled;
+  cachedAutoSendClipboardLoaded = true;
+  return enabled;
+}
+
+export async function saveAutoSendClipboardOnForeground(context: common.Context, enabled: boolean,
+  baselineChangeCount: number = -1): Promise<void> {
+  const store = await openStore(context);
+  await store.put(autoSendClipboardKey, enabled);
+  if (enabled && baselineChangeCount >= 0) {
+    await store.put(lastPasteboardChangeCountKey, baselineChangeCount);
+    cachedLastPasteboardChangeCount = baselineChangeCount;
+    cachedLastPasteboardCountLoaded = true;
+  }
+  await store.flush();
+  cachedAutoSendClipboard = enabled;
+  cachedAutoSendClipboardLoaded = true;
+}
+
+export async function loadLastPasteboardChangeCount(context: common.Context): Promise<number> {
+  if (cachedLastPasteboardCountLoaded) {
+    return cachedLastPasteboardChangeCount;
+  }
+  const store = await openStore(context);
+  const value = await store.get(lastPasteboardChangeCountKey, -1);
+  const changeCount: number = typeof value === 'number' ? value : -1;
+  cachedLastPasteboardChangeCount = changeCount;
+  cachedLastPasteboardCountLoaded = true;
+  return changeCount;
+}
+
+export async function saveLastPasteboardChangeCount(context: common.Context, changeCount: number): Promise<void> {
+  cachedLastPasteboardChangeCount = changeCount;
+  cachedLastPasteboardCountLoaded = true;
+  const store = await openStore(context);
+  await store.put(lastPasteboardChangeCountKey, changeCount);
+  await store.flush();
+}
+
+export function recordSelfWrittenPasteboard(context: common.Context | undefined, changeCount: number,
+  content: string): void {
+  lastSelfWrittenPasteboardText = content;
+  lastSelfWrittenPasteboardCount = changeCount;
+  if (changeCount >= 0) {
+    cachedLastPasteboardChangeCount = changeCount;
+    cachedLastPasteboardCountLoaded = true;
+    if (context !== undefined) {
+      saveLastPasteboardChangeCount(context, changeCount).catch((): void => {
+      });
+    }
+  }
+}
+
+export function peekLastSelfWrittenPasteboardText(currentChangeCount: number = -1): string {
+  // 当剪贴板版本号已前进且与本应用上次写入不一致时，或此前写入时未能获取版本号（-1），均清除旧抑制值。
+  if (lastSelfWrittenPasteboardText.length > 0 &&
+    (lastSelfWrittenPasteboardCount < 0 ||
+      (currentChangeCount >= 0 && currentChangeCount !== lastSelfWrittenPasteboardCount))) {
+    const suppressed = lastSelfWrittenPasteboardText;
+    if (lastSelfWrittenPasteboardCount < 0) {
+      lastSelfWrittenPasteboardText = '';
+      lastSelfWrittenPasteboardCount = -1;
+      return suppressed;
+    }
+    lastSelfWrittenPasteboardText = '';
+    lastSelfWrittenPasteboardCount = -1;
+  }
+  return lastSelfWrittenPasteboardText;
 }
 
 function randomHex32(): string {

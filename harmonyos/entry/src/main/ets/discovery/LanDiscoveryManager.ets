@@ -8,8 +8,12 @@
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { connection, socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 
 export const discoveryPort = 45876;
+
+const logDomain: number = 0x0000;
+const logTag: string = 'HclDiscovery';
 
 export type ConnectWakeHandler = (serverId: string, address: string, httpsPort: number) => void;
 
@@ -103,11 +107,16 @@ const maxBeaconsPerIp: number = 2;
 
 let udp: socket.UDPSocket | undefined = undefined;
 let socketBound: boolean = false;
+let socketGeneration: number = 0;
+let ensureSocketPromise: Promise<void> | undefined = undefined;
+let closingSocketPromise: Promise<void> | undefined = undefined;
 let responderEnabled: boolean = false;
 let broadcastTimer: number = -1;
 let broadcastTargets: string[] = [];
 const cachedBeacons: Map<string, CachedBeaconEntry> = new Map<string, CachedBeaconEntry>();
 const lastReplyMs: Map<string, number> = new Map<string, number>();
+const pairedResponderServerIds: Set<string> = new Set<string>();
+const pairedResponderIps: Set<string> = new Set<string>();
 
 function parseFrame(text: string): DiscoveryFrame | undefined {
   if (text.length === 0 || text.length > 2048) {
@@ -240,41 +249,153 @@ async function resolveBroadcastTargets(knownIps: string[]): Promise<string[]> {
   return targets;
 }
 
-async function ensureSocket(): Promise<void> {
+function formatError(error: Object | undefined): string {
+  if (error === undefined || error === null) {
+    return 'unknown';
+  }
+  try {
+    return JSON.stringify(error);
+  } catch (_) {
+    return String(error);
+  }
+}
+
+function releaseActiveSocket(expectedInstance?: socket.UDPSocket): void {
+  if (expectedInstance !== undefined && udp !== expectedInstance) {
+    return;
+  }
+  const previous = udp;
+  udp = undefined;
+  socketBound = false;
+  if (previous === undefined) {
+    return;
+  }
+  try {
+    previous.off('message');
+    previous.off('error');
+    previous.off('close');
+  } catch (_) {
+  }
+  const closeTask = previous.close().catch(() => {
+  });
+  const pendingClose = closingSocketPromise;
+  const chained = pendingClose !== undefined
+    ? Promise.all([pendingClose, closeTask]).then(() => undefined)
+    : closeTask;
+  closingSocketPromise = chained;
+  chained.finally(() => {
+    if (closingSocketPromise === chained) {
+      closingSocketPromise = undefined;
+    }
+  });
+}
+
+async function ensureSocketOnce(): Promise<void> {
+  if (closingSocketPromise !== undefined) {
+    await closingSocketPromise;
+  }
   if (udp !== undefined && socketBound) {
     return;
   }
   if (udp !== undefined) {
-    try {
-      await udp.close();
-    } catch (_) {
+    releaseActiveSocket(udp);
+    if (closingSocketPromise !== undefined) {
+      await closingSocketPromise;
     }
-    udp = undefined;
-    socketBound = false;
   }
+  const generation = ++socketGeneration;
   const instance = socket.constructUDPSocketInstance();
+  instance.on('message', (info: socket.SocketMessageInfo) => {
+    if (udp !== instance) {
+      return;
+    }
+    try {
+      handleMessage(info);
+    } catch (error) {
+      hilog.warn(logDomain, logTag, 'handleMessage failed: %{public}s', formatError(error as Object));
+    }
+  });
+  instance.on('error', (error: Object) => {
+    hilog.warn(logDomain, logTag, 'UDPSocket error: %{public}s', formatError(error));
+    if (udp === instance) {
+      socketGeneration++;
+      releaseActiveSocket(instance);
+    }
+  });
+  instance.on('close', () => {
+    if (udp === instance) {
+      udp = undefined;
+      socketBound = false;
+    }
+  });
   try {
     await instance.bind({ address: '0.0.0.0', port: discoveryPort, family: 1 });
-  } catch (_) {
+  } catch (bindError) {
+    hilog.warn(logDomain, logTag, 'bind UDP %{public}d failed, fallback to port 0: %{public}s',
+      discoveryPort, formatError(bindError as Object));
     try {
       await instance.bind({ address: '0.0.0.0', port: 0, family: 1 });
-    } catch (_) {
+    } catch (fallbackError) {
+      hilog.warn(logDomain, logTag, 'bind UDP fallback port 0 failed: %{public}s',
+        formatError(fallbackError as Object));
       try {
+        instance.off('message');
+        instance.off('error');
+        instance.off('close');
         await instance.close();
       } catch (_) {
       }
       return;
     }
   }
+  if (socketGeneration !== generation) {
+    try {
+      instance.off('message');
+      instance.off('error');
+      instance.off('close');
+      await instance.close();
+    } catch (_) {
+    }
+    return;
+  }
   try {
     await instance.setExtraOptions({ broadcast: true, reuseAddress: true });
-  } catch (_) {
+  } catch (optionError) {
+    hilog.warn(logDomain, logTag, 'setExtraOptions failed: %{public}s', formatError(optionError as Object));
   }
-  instance.on('message', (info: socket.SocketMessageInfo) => {
-    handleMessage(info);
-  });
+  if (socketGeneration !== generation) {
+    try {
+      instance.off('message');
+      instance.off('error');
+      instance.off('close');
+      await instance.close();
+    } catch (_) {
+    }
+    return;
+  }
   udp = instance;
   socketBound = true;
+}
+
+async function ensureSocket(): Promise<void> {
+  if (udp !== undefined && socketBound && closingSocketPromise === undefined) {
+    return;
+  }
+  if (ensureSocketPromise !== undefined) {
+    await ensureSocketPromise;
+    if (udp !== undefined && socketBound) {
+      return;
+    }
+  }
+  const task = ensureSocketOnce();
+  ensureSocketPromise = task;
+  try {
+    await task;
+  } finally {
+    if (ensureSocketPromise === task) {
+      ensureSocketPromise = undefined;
+    }
+  }
 }
 
 function insertCachedBeacon(frame: DiscoveryFrame, address: string): void {
@@ -351,7 +472,16 @@ function handleMessage(info: socket.SocketMessageInfo): void {
     return;
   }
   if (frame.type === 'hcl_probe') {
-    if (responderEnabled) {
+    const alreadyPaired =
+      (frame.instanceId.length > 0 && pairedResponderServerIds.has(frame.instanceId)) ||
+      (frame.instanceId.length === 0 && pairedResponderIps.has(info.remoteInfo.address));
+    if (alreadyPaired) {
+      if (frame.platform === 'windows' && frame.httpsPort >= 1 && frame.httpsPort <= 65535 &&
+        frame.instanceId.length > 0) {
+        notifyEndpointHint(frame.instanceId, info.remoteInfo.address, frame.httpsPort);
+        return;
+      }
+    } else if (responderEnabled) {
       maybeReplyToProbe(info);
     }
   }
@@ -399,11 +529,21 @@ function stopBroadcastTimer(): void {
 }
 
 export async function syncPhoneDiscoveryResponder(autoScanEnabled: boolean,
-  knownIps: string[], clientInstanceId: string = ''): Promise<void> {
+  knownIps: string[], clientInstanceId: string = '', pairedServerIds: string[] = []): Promise<void> {
   ensureActiveInstanceId(clientInstanceId);
+  pairedResponderServerIds.clear();
+  for (let index = 0; index < pairedServerIds.length; index++) {
+    pairedResponderServerIds.add(pairedServerIds[index]);
+  }
+  pairedResponderIps.clear();
+  for (let index = 0; index < knownIps.length; index++) {
+    pairedResponderIps.add(knownIps[index]);
+  }
   if (!autoScanEnabled) {
     responderEnabled = false;
     stopBroadcastTimer();
+    socketGeneration++;
+    releaseActiveSocket();
     return;
   }
   responderEnabled = true;
@@ -414,6 +554,8 @@ export async function syncPhoneDiscoveryResponder(autoScanEnabled: boolean,
 export function stopPhoneDiscoveryResponder(): void {
   responderEnabled = false;
   stopBroadcastTimer();
+  socketGeneration++;
+  releaseActiveSocket();
 }
 
 function toDiscoveredInfo(entry: CachedBeaconEntry, pairedSet: Set<string>): DiscoveredComputerInfo {
@@ -436,6 +578,10 @@ function toDiscoveredInfo(entry: CachedBeaconEntry, pairedSet: Set<string>): Dis
 export async function discoverNearbyComputers(knownIps: string[],
   pairedServerIds: string[], clientInstanceId: string = ''): Promise<DiscoveredComputerInfo[]> {
   ensureActiveInstanceId(clientInstanceId);
+  pairedResponderServerIds.clear();
+  for (let index = 0; index < pairedServerIds.length; index++) {
+    pairedResponderServerIds.add(pairedServerIds[index]);
+  }
   await ensureSocket();
   const instance = udp;
   if (instance === undefined) {
