@@ -1,41 +1,63 @@
-# Windows → HarmonyOS 单文件反向传输
+# Windows → HarmonyOS 单文件反向分享契约
 
-本协议复用当前宿主的 HTTPS 身份和 `POST /v1/pair` 创建的设备凭证。只允许当前 `PairingSession` 已配对设备使用 offer 路由；每个宿主会话最多发布一个用户显式选择的文件。协议响应、日志和供 WinUI 查询的状态不包含源文件本机路径。
+本规范定义电脑向已配对鸿蒙手机显式分享单个文件的发现、逐块摘要下发、服务端无锁并发读取，以及手机端基于鸿蒙公共下载目录直写与同目录原子重命名的零冗余接收流程。实现位于 `windows/HongChuangLink.Host/ShareStore.cs` 与 `harmonyos/entry/src/main/ets/download/`。
 
-## HarmonyOS 下载端现有契约
+---
 
-实现依据为 `harmonyos/entry/src/main/ets/download/DownloadConnection.ets` 与 `DownloadTask.ets`。手机从系统 Asset 读取与 `deviceId` 匹配的配对记录，所有请求携带 `Authorization: Bearer <credential>`，逐请求校验证书链、配对 CA、公钥 SHA-256 PIN 和 HTTPS 地址，禁止重定向。
+## 1. 安全边界与路由规范
 
-offer JSON 使用 camel-case 字段：`offerId`（22 字符无填充 Base64URL 标识）、`fileName`（单一文件名，不含路径分隔符或控制字符）、`size`（0 至 8 GiB 的字节数）、`sha256`（64 位小写十六进制 SHA-256）和 `chunkSize`（1、2 或 4 MiB）。HarmonyOS 当前最多接受一个 offer；零个表示暂无分享，多于一个或字段不合法会拒绝响应。
+- **最小暴露原则**：服务端仅暴露用户在 WinUI 界面显式选择并确认发布的当前单个活动文件（上限 `8 GiB`），不提供任何目录遍历或按本机路径读取的接口；所有 HTTP 响应与错误体均不包含 Windows 本机文件系统路径。
+- 所有路由运行在 TLS 1.3 之上，要求 `Authorization: Bearer <sessionToken>`，响应带 `Cache-Control: no-store`。
 
-| 请求 | 成功响应 | 现有客户端对状态码的处理 |
+| 方法与路径 | 成功响应 | 错误与状态变更处理 |
 | --- | --- | --- |
-| `GET /v1/offers` | `200 application/json`，`{"offers":[<offer>]}`；无分享时数组为空 | `404` 也解释为暂无分享；`401` 提示凭证失效；其他非 `200` 报 HTTP 状态。 |
-| `GET /v1/offers/{offerId}` | `200 application/json`，单个 offer 对象 | `404` 或 `410` 视为分享已失效/更换，要求重新查找；`401` 提示重新配对。客户端对比 ID、size、SHA-256 和 chunkSize。 |
-| `GET /v1/offers/{offerId}/chunks/{offset}` | `200 application/octet-stream`，长度为 `min(chunkSize, size - offset)` 的原始文件字节 | `404` 或 `410` 视为分享已失效/更换；`401` 提示重新配对；其他非 `200` 报 HTTP 状态。客户端还检查响应字节长度。 |
+| `GET /v1/offers` | `200 application/json`，`{"offers":[<简要 offer>]}`（无活动分享时为空数组 `[]`；列表摘要不含大体积 `chunkSha256` 数组） | `401` 鉴权失败 |
+| `GET /v1/offers/{offerId}` | `200 application/json`，包含完整 **`chunkSha256` 逐块 SHA-256 清单**的单个 offer 详情 | `404 offer_not_found`（未知 ID）；`410 offer_gone`（分享已取消、被新文件替换或源文件已被外部修改/删除） |
+| `GET /v1/offers/{offerId}/chunks/{offset}` | `200 application/octet-stream`，长度为 `min(chunkSize, size - offset)` 的原始字节 | `400`（offset 非法）；`416`（offset 越界或未按 `chunkSize` 对齐）；`410 offer_gone`（读取时源文件元数据或该块 SHA-256 发生变化） |
 
-下载前客户端先获取 offer 状态；开始和续传时重新验证状态。每块按 offer 的 `chunkSize` 从当前 `offset` 写入手机临时文件并持久化进度。下载完成后重新核对总字节数和 SHA-256，只有校验成功才允许交给保存位置。取消下载清理临时文件和草稿。客户端接受的 offer 大小与分块粒度由 `UploadFile.ets` 的 8 GiB 上限及 1/2/4 MiB 校验定义。
+### 1.1 分享详情 JSON 结构
+```json
+{
+  "offerId": "<22 字符无填充 Base64URL>",
+  "fileName": "archive.zip",
+  "size": 4194304,
+  "sha256": "<64 位小写十六进制整文件 SHA-256>",
+  "chunkSize": 1048576,
+  "chunkSha256": [
+    "<块 0 的 64 位小写十六进制 SHA-256>",
+    "<块 1 的 64 位小写十六进制 SHA-256>",
+    "<块 2 的 64 位小写十六进制 SHA-256>",
+    "<块 3 的 64 位小写十六进制 SHA-256>"
+  ]
+}
+```
 
-## Windows 配对宿主行为
+当电脑端发布新分享或取消分享时，宿主同时通过控制平面 `/v1/control` 实时广播 `offer_changed` 帧通知在线手机刷新。
 
-所有 offer 路由使用现有配对 bearer 凭证。未配对或凭证不匹配返回 `401 {"code":"unauthorized"}`。未启用配对功能的诊断宿主不映射 offer 路由。无活动分享时列表仍返回 `200 {"offers":[]}`。未知 offer 返回 `404 {"code":"offer_not_found"}`；已取消、已替换或源文件失效的 offer 返回 `410 {"code":"offer_gone"}`。offer 没有基于时间的过期机制。响应设置 `Cache-Control: no-store`。宿主停止后 HTTPS 服务停止，旧连接无法继续取块。
+`chunkSize` 由电脑端按文件大小选择，规则与上传方向一致：`size <= 256 MiB` 为 1 MiB，`size <= 2 GiB` 为 2 MiB，更大为 4 MiB。手机端必须使用详情中的 `chunkSize` 计算分块偏移。
 
-chunk offset 必须是非负十进制整数，非数字或负值返回 `400 {"code":"invalid_offset"}`。offset 超出文件范围、等于 EOF、或未按 chunkSize 对齐时返回 `416 {"code":"invalid_offset"}`。成功响应不缓存，服务器只返回选定文件数据，不将本机路径写入 JSON 或错误消息。发布时计算整文件 SHA-256，并保存每块的摘要；读取块时若源文件丢失、不可读、元数据改变或对应块已变化，服务器将活动 offer 置为失效并返回 `410`；之后该 offer 不再提供数据。
+---
 
-替换发布成功后，先前 offer 立即失效。取消分享后，活动状态清空，旧 offer 返回 `410`。新宿主会话不会恢复旧分享。Windows 不提供任意文件路径 HTTP 接口，手机只能枚举和读取当前活动 offer。
+## 2. Windows 服务端无锁并发读取与外部修改检测
 
-## WinUI 后端调用契约
+1. **单遍预计算与共享句柄打开**：发布分享时顺序扫描一遍源文件，同时算出整文件 SHA-256 与逐块 `ChunkDigests`，随后以 `FileShare.ReadWrite | FileShare.Delete` 与 `FileOptions.Asynchronous | FileOptions.RandomAccess` 打开只读 `SafeFileHandle`（绝不锁死用户在资源管理器中编辑或删除自身源文件的权限）。
+2. **引用计数租约与无锁并发分块读取**：每个分块请求通过轻量租约（`TryAcquireReader` / `ReleaseReader`）持有 `SafeFileHandle` 引用，使用 **`RandomAccess.ReadAsync`** 在无锁状态下并发读取不同偏移分块至 `ArrayPool<byte>` 租用缓冲区（`PooledChunk`），彻底消除串行锁瓶颈与每块重复开关文件句柄开销。
+3. **实时防篡改退役**：分块返回前以常数时间比对该块摘要与发布时的 `ChunkDigests[index]`，并复核源文件长度与最后修改时间；一旦检测到源文件被外部修改或删除，立即将该 offer 退役（当最后一个在途读者退出后自动释放底层 `SafeFileHandle`）并返回 `410 offer_gone`。
 
-`DiagnosticsHostService` 为 WinUI 提供下列本地调用。所选路径仅作为本机调用参数传入服务，不进入网络协议或返回状态。
+---
 
-| 调用 | 参数与结果 |
-| --- | --- |
-| `Task<ShareStatus> PublishShareAsync(string selectedFilePath, CancellationToken cancellationToken = default)` | 仅在配对完成的宿主会话中校验并显式发布所选文件；成功返回 `State = "active"` 和活动分享元数据。新文件完成校验后才替换原分享，失败时保留原分享。拒绝目录、不可读文件、超过 8 GiB、无效文件名或发布期间变化的文件。文件无效和超限通过 `ShareException` 的 `invalid_file` / `file_too_large` 错误码报告，未完成配对时抛出 `InvalidOperationException`。 |
-| `Task<ShareStatus> CancelShareAsync(CancellationToken cancellationToken = default)` | 撤销当前分享并返回 `State = "none"`；无活动分享时可重复调用。完成后旧 offer 返回 `410`。 |
-| `ShareStatus GetShareStatus()` | 同步返回 `State = "none"` 或 `State = "active"`。活动状态只含 `offerId`、`fileName`、`size`、`sha256` 与 `chunkSize`；无活动分享时上述元数据均为 `null`。 |
+## 3. HarmonyOS 下载端直写原子保存（零额外重读）
 
-固定分块大小为 `1 MiB`，与 HarmonyOS 上传端现有 `uploadChunkSize` 一致。发布时文件整体大小和 SHA-256 在 WinUI 后端中计算，不要求 WinUI 传递文件元数据。
+针对传统“先写应用沙箱 → 整文件重读校验 → 保存前二次校验 → 截断打开目标文件整文件拷贝”（下载 1 GiB 需写 2 GiB、读 3 GiB、占用 2 倍空间且中途崩溃留下残缺同名文件）的存储栈瓶颈，客户端采用鸿蒙特有机制优化如下：
 
-`StopHostAsync` 和服务释放也会取消分享。每个配对宿主实例拥有独立分享状态，不跨宿主会话复用。
+1. **专属下载目录持久授权**：首次开始下载时通过 `picker.DocumentViewPicker` 的 **`DocumentPickerMode.DOWNLOAD`** 模式获取应用在系统公共 `Download` 目录下的专属目录路径（若运行环境不支持或用户取消，则平滑回退至应用沙箱路径并在校验后调起保存选择器，回退拷贝失败时自动 `unlink` 半截目标文件）。
+2. **直写隐藏 `.part` + 逐块与流式整体双校验**：
+   - 直接在目标下载目录内创建 `.<fileName>.<offerId前8位>.part` 临时文件；
+   - 每收到一块数据，立即对照 `offer.chunkSha256[chunkIndex]` 校验单块完整性，通过后写入 `.part` 并喂入流式整体 `cryptoFramework.Md('SHA256')`（断点续传启动时顺序补喂一次 `[0, offset)` 已落盘前缀）；
+   - 每 4 块及尾块执行 `fileIo.fsync` 后更新下载草稿偏移。
+3. **同目录原子重命名**：全部分块写完并核对流式整体 SHA-256 与最终文件大小一致后，执行 `fileIo.fsync`、关闭文件描述符，在同一文件系统目录内调用 **`fileIo.rename`** 原子重命名为最终文件名（若同名文件已存在则自动分配 ` (1)`..` (999)` 不冲突名称）。
+   - **I/O 收益（正常路径，以 1 GiB 为例）**：磁盘写入量 **1 GiB**（减半），额外校验读取量 **0 GiB**（省去 3 GiB 重读），峰值空间占用 **1 GiB**，且用户在公共下载目录中看到的永远是“不存在”或“100% 校验完整的最终文件”。
 
-WinUI 本轮仅需在现有选中文件入口调用发布/取消并读取状态；本轮不改 XAML、`MainWindow`、产品页面或 `DownloadPanel` 界面。
+---
+
+本文档采用 [CC BY-SA 4.0](../LICENSE-docs) 许可协议授权。

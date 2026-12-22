@@ -1,36 +1,54 @@
-# 鸿窗互联协议
+# 鸿窗互联（HongChuang-Link）通信协议规范总览
 
-## M0 连接诊断
+本目录定义 HarmonyOS NEXT 客户端与 Windows 11 宿主之间的局域网直连通信契约。协议设计遵循**自足可独立实现**原则：仅依据本目录下的文档即可编写兼容的第二个客户端实现。
 
-| 请求 | 成功结果 |
+## 1. 三平面连接架构与设计理由
+
+系统将跨设备流量划分为三条独立的 TLS 1.3 连接平面，避免不同服务质量（QoS）诉求的数据流在同一 TCP 套接字缓冲区内发生队头阻塞（Head-of-Line Blocking）：
+
+| 平面 | 传输承载 | 核心端点 | 流量特征与实时性诉求 |
+| --- | --- | --- | --- |
+| **控制平面** | `WSS`（TLS 1.3） + `UDP 45876`（仅发现唤醒） | `/v1/control`、`/v1/events` | 小帧双向异步事件（分享变更、电脑来信推送与回执、在线保活、连接偏好同步、撤销通知、微秒级时钟同步）及重连按序补拉 |
+| **数据平面** | `HTTPS`（TLS 1.3，按信任域复用会话） | `/v1/uploads/*`、`/v1/offers/*`、`/v1/messages` | 1–4 MiB 大分块批量吞吐与最大 64 KiB 幂等文本/链接投递；与控制通道隔离可防止大文件阻塞状态与取消指令 |
+| **媒体平面** | `WSS`（TLS 1.3） | `/v1/media/screen` | 30fps H.264 压缩视频帧与接收端解码确认（ACK），由应用层在途帧窗口与 0–3 级拥塞控制严格抑制缓冲区积压 |
+
+## 2. 信任域与 TLS 安全基线
+
+- **信任域（Trust Domain）定义**：一台手机对一台已配对电脑的信任绑定，由四元组 `(address, port, serverSpkiPin, caDer)` 唯一标识。客户端任何 HTTP 会话池（`rcp.Session`）、临时 CA PEM 文件路径（`ca-<sha256_16>.pem`）与断点续传草稿均严格按信任域隔离，绝不跨信任域共享连接或 TLS 会话缓存。
+- **TLS 版本与监听边界**：服务端 Kestrel 宿主仅绑定用户在 WinUI 选定的单播 IPv4 地址（绝不绑定 `0.0.0.0`），并强制仅启用 **TLS 1.3**（拒绝 TLS 1.2 及更低版本握手）。
+- **服务端身份持久与叶证书自动续期**：Windows 宿主持久保存自签根 CA（ECDSA P-256）与固定的叶证书私钥，每次在具体网卡 IPv4 启动时动态签发包含该 IP SAN 的短期服务端叶证书（有效期 12 小时，运行中剩余不足 1 小时自动续签）。因叶私钥固定，`spkiSha256` 公钥钉扎值在宿主重启、证书续期与更换局域网 IP 后保持不变，已配对手机无需重新扫码。
+- **HTTPS 与 WSS 双通道等价钉扎**：HTTPS 请求同时校验专属根 CA 链、IP SAN 与服务端叶公钥 `spkiSha256` PIN；鉴于 HarmonyOS `webSocket` 接口未原生暴露公钥钉扎配置，`/v1/control` 在升级后的首帧 `hello` 中附带服务端私钥对双向随机数的签名 `serverProof`，客户端核验 `SHA-256(serverPublicKey) === pinnedSpkiSha256` 并验签通过后才将通道标为已认证在线。
+
+## 3. 协议分册索引
+
+| 规范文档 | 覆盖范围 |
 | --- | --- |
-| `GET https://<IPv4>:<port>/v1/health` | HTTP 200，响应见 [health.json](fixtures/health.json)。 |
-| `wss://<IPv4>:<port>/m0/control-probe` | 服务回显 UTF-8 文本，支持消息分片，每条最多 4096 字节。 |
+| [pairing-and-auth.md](pairing-and-auth.md) | 二维码邀请配对与本机二次审批（`POST /v1/pair`、`GET /v1/pair/redemptions/{id}`）、Commit-Reveal 6 位 SAS 免扫码配对（`/v1/pair/requests/*`）、ECDSA P-256 挑战-应答认证（`/v1/auth/challenge`、`/v1/auth/session`、`/v1/auth/ws-ticket`） |
+| [discovery-and-control.md](discovery-and-control.md) | 单子网 UDP 45876 信标与唤醒发现、`GET /v1/discover/info` 引导预览、`/v1/devices/self` 换地址自愈、`/v1/devices/{id}` 双向撤销、`WSS /v1/control` 帧格式与前后台生命周期 |
+| [resumable-upload.md](resumable-upload.md) | HarmonyOS → Windows 可恢复分块上传（`/v1/uploads/*`）、锁外流式哈希、可调检查点间隔、掉电恢复不变式与 NTFS `:Zone.Identifier` |
+| [reverse-transfer.md](reverse-transfer.md) | Windows → HarmonyOS 单文件反向分享（`/v1/offers/*`）、`chunkSha256` 逐块摘要清单、无锁并发分块读取与手机端 `DOWNLOAD` 模式直写原子重命名 |
+| [messages.md](messages.md) | 双向幂等文本/链接直传（`POST /v1/messages`、`GET /v1/messages`）、64 KiB UTF-8 上限、`requestId` 去重、有界离线待发队列与电脑→手机离线补拉（`message.new` / `message.ack`） |
+| [media.md](media.md) | 低延迟无声屏幕投射（`WSS /v1/media/screen`）、32 字节大端媒体帧头、接收端 ACK 驱动的在途帧窗口与 0–3 级拥塞控制、横竖屏自适应与跨平面令牌桶调度 |
 
-WebSocket 普通 HTTP 请求返回 400。二进制消息以 1003 关闭，超长消息以 1009 关闭。诊断连接最长 15 秒。手机调试页的 WSS 文本见 [control-probe.txt](fixtures/control-probe.txt)。
+## 4. M0 基础连接诊断端点
 
-客户端使用本次探针的公开 CA，按服务器证书 IP SAN 验证目标。现有手机 HTTPS 诊断同时检查服务端公钥 PIN。WSS 使用 Network Kit 沙箱中的 PEM。拒绝用例需覆盖正确端点配错误 CA，以及正确 CA 配错误 IP SAN。
+健康检查端点 `GET /v1/health` 在开发诊断宿主与持久宿主中均启用；回显探针 `WSS /m0/control-probe` **仅在诊断探针/测试宿主（`enableControlProbe = true`）中启用，生产持久宿主（`BuildForPersistent`）默认显式禁用并返回 `404`**，以消除未认证回显暴露面：
 
-验证错误 IP SAN 时，在探针命令末尾追加 `--certificate-ip <不同于连接地址的 IPv4>`。`--host` 仍指定实际监听地址。连接实际监听端点，使用该探针打印的 CA 和 PIN（WSS 仅需 CA），两种连接均应拒绝证书。默认启动参数用于对照，两端 IP 一致时应成功。
+| 端点 | 成功行为与协议约束 |
+| --- | --- |
+| `GET /v1/health` | 返回 `200 OK` JSON：`{"status":"ok","protocolVersion":1}`。用于验证 TLS 1.3 证书链、IP SAN 与公钥钉扎。 |
+| `WSS /m0/control-probe` | 仅限诊断探针与测试宿主（持久宿主默认返回 `404`）。诊断回显 WebSocket，最长存活 15 秒，回显 UTF-8 文本消息（支持分片重组，单条上限 4096 字节）；普通 HTTP 请求返回 `400`，二进制帧以 `1003 (InvalidMessageType)` 关闭，超长消息以 `1009 (MessageTooBig)` 关闭。 |
 
-本机自动化测试运行方式见 [Windows 构建说明](../README.md#windows)。跨设备测试只传合成样例，调试端点不接受配对、文本业务或文件请求。
+命令行探针验证示例（在 `windows/` 目录执行）：
 
-## M1 会话配对
+```powershell
+# 启动正常监听探针
+dotnet run --project HongChuangLink.Probe -c Release -- --host 127.0.0.1 --port 8443
 
-Windows 接收模式的二维码编码为 JSON，包含 `version`（当前为 `1`）、`baseUrl`（`https://<IPv4>:<port>`）、`caDer`（Base64 编码的 CA DER）、`spkiSha256`（Base64 编码的服务端 SPKI SHA-256）和 `token`（16 字节随机值，无填充 Base64URL）。手机对目标端点校验证书链、IP SAN 和公钥 PIN，不跟随重定向。不要保存或分享有效配对码。
+# 注入错误 IP SAN 以验证客户端证书拒绝行为
+dotnet run --project HongChuangLink.Probe -c Release -- --host 127.0.0.1 --port 8443 --certificate-ip 127.0.0.2
+```
 
-手机确认后发送 `POST /v1/pair`，请求体为 JSON `{"token":"<invitation>"}`，上限 1024 字节。成功响应为 `201`，包含 `deviceId`（16 字节）和 `credential`（32 字节），均为无填充 Base64URL。无效 JSON、失效邀请和超限分别返回 `400`、`403`、`413`。同一邀请最多兑付一次，且两分钟到期；刷新或关闭二维码也会废弃尚未兑付的邀请。
+---
 
-手机将证书材料和上传凭证保存到系统 Asset。Windows 只在当前接收宿主会话内认可凭证；停止或重启宿主后需要重新生成二维码。更换网卡或端口时先停止当前宿主。当前只接受一台设备上传，不支持跨会话恢复配对。上传参数见[可恢复上传](resumable-upload.md)。
-
-手工联调：两端接入同一可互访的局域网。在 WinUI「设备」选择手机可访问的 IPv4，点击「配对二维码」。在鸿蒙端「扫码配对」内扫描并确认，选择一个合成测试文件发送。Windows 打开「收件箱 → 实际接收」并刷新，核对名称、字节数及收件目录中的 SHA-256。先传小文件，再传一个超过 1 MiB 的样本覆盖多分块。
-
-## M1 Windows → HarmonyOS 下载
-
-现有手机分块下载代码与 Windows WinUI 后端接口见[反向传输契约](reverse-transfer.md)。单次配对宿主会话只发布一个由用户显式选择的文件，仍使用现有配对 bearer 凭证；无目录浏览或本机路径接口。
-
-## 后续接口
-
-M1 产品控制连接、M2 应用分享与 M3 媒体连接将在实现时补充协议及验收样例。
-
-3A 阶段新增的局域网 UDP 发现（端口 45876）、`GET /v1/discover/info`、免扫码请求配对、持久设备表与 `wss://<IPv4>:<port>/v1/control` 持久控制通道，详见[局域网发现与持久控制通道契约](discovery-and-control.md)。
+本文档采用 [CC BY-SA 4.0](../LICENSE-docs) 许可协议授权。

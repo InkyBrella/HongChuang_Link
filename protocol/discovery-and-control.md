@@ -1,58 +1,35 @@
-# 局域网发现与持久控制通道契约（3A）
+# 局域网发现与生命周期控制通道契约
 
-本文件定义 3A 阶段新增的局域网自动发现、免扫码请求配对、多设备持久凭据、显式撤销与 `/v1/control` 持久控制通道。所有 HTTPS 与 WSS 端点仍使用持久根 CA 签发的服务端证书，客户端按 CA 链、IP SAN 与公钥 PIN 校验。发现帧与配对请求绝不携带凭证或私钥。
+本规范定义 UDP 45876 局域网设备发现、端点变更自愈、显式设备撤销，以及 `WSS /v1/control` 持久控制通道的帧协议与前后台生命周期策略。
 
-免扫码配对使用 **Commit-Reveal SAS（短认证字符串）**：手机先提交对随机数 `Np` 的承诺 `commit`，宿主返回自己的随机数 `Ns`，手机再揭示 `Np`。两端用同一公式 `ComputeSasCode(...)` 各自算出同一个 6 位核验码，由用户在两块屏幕上人工比对并确认后，才在手机上保存 CA/PIN 与凭证。`GET /v1/discover/info` 只是 TLS 之上的**未认证引导预览**，本身不建立信任；真正的信任绑定来自 SAS 推导与双端人工确认，任何 CA/PIN 或凭证都必须在此确认之后才落盘。
+---
 
-## 持久身份
+## 1. UDP 局域网发现（端口 `45876`）
 
-Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持久保存：
+### 1.1 网络边界与抗滥用约束
+- **单网卡子网绑定与广播回退**：Windows 宿主 `LanDiscoveryService` 优先绑定用户在 WinUI 中选定的监听网卡 IPv4 地址，并优先向该接口计算出的子网定向广播地址与持久设备表中的 `LastKnownIp:45876` 发送探测；仅在未绑定特定网卡或所选接口无可用子网定向广播地址时回退至 `255.255.255.255`（`IPAddress.Broadcast`）。
+- **公用网络广播抑制**：Windows 端通过系统网络位置感知（NLA `INetworkListManager` COM 接口）检测所选网卡类别；当网络为 `Public`（公用网络）时默认抑制周期广播并在界面提示防火墙拦截风险，仅在用户手动扫描或单播响应时发包。
+- **容量、窗口与限流边界**：
+  - 双端统一采用 **30 秒过期窗口**；**不接受任何未认证的 `hcl_bye` 下线帧**，防止局域网伪造报文秒删合法设备。
+  - 发现缓存上限为 **32 条**（Windows 单源 IP 最多 4 条，HarmonyOS 单源 IP 最多 2 条），超出时淘汰最旧条目；对同一源 IP 的 `hcl_probe` 回复实施冷却限流，UI 刷新通知以 500ms 节流。
+- **手机端隐私、功耗与套接字生命周期保护**：
+  - HarmonyOS 端**不进行后台或主页周期广播**，且在 UDP 报文中仅使用每次启动随机生成的临时发现 ID（`hm-<hex>`），绝不广播长期设备标识符 `clientInstanceId`。
+  - UDP `45876` 套接字创建采用单飞锁（`ensureSocketPromise`）、代际校验与关闭等待（`closingSocketPromise`），在 `bind()` 之前注册 `message`（外包 `try/catch`）、`error`、`close` 监听；退后台（`stopPhoneDiscoveryResponder`）或关闭自动扫描时立即关闭释放套接字，回前台或手动扫描时干净重建，杜绝并发双套接字孤儿泄漏与长期驻留导致 `rx_queue` 满溢停读。
+  - 收到电脑 `hcl_beacon` 时仅缓存 `(ip, httpsPort, deviceName)`，**不自动并发请求 HTTPS 接口**；仅当用户主动点击某台候选电脑发起配对时，才单点请求 `GET /v1/discover/info`。
 
-- 长期根 CA（ECDSA P-256 自签 CA，PFX 经 DPAPI 加密保存）。
-- 稳定 `serverId`。
-- 服务端长期密钥（DPAPI 加密）。
-
-每次在具体 IPv4 启动宿主时，使用持久 CA 与持久服务端密钥动态签发含当前 IP SAN 的短期服务端证书。证书有效期 12 小时。宿主持续运行时，证书剩余不足 1 小时后到来的新连接，会拿到用同一把服务端密钥重新签发的证书；公钥 PIN 不变，手机不需要做任何事，已建立的连接不受影响。因此已配对设备在宿主重启、端口更换或 IP 变化（手机更新地址后）后仍信任同一 CA，无需重新扫码。`ProbeIdentity.Create` 与 `CreateForPairing` 保留用于旧测试与一次性探针。
-
-身份文件与设备表（`devices.json`）都按“写临时文件、刷盘、改名”的顺序保存。启动时如果其中某个文件存在但无法读取，宿主不会覆盖它：原文件改名为 `<文件名>.unreadable-<UTC 时间>` 保留，再生成新的身份或从空设备表开始，并在状态信息里提示。此时原有配对全部失效，手机需要重新配对。
-
-## UDP 局域网发现（端口 45876）
-
-- 绑定 `ReuseAddress`，绑定失败时不阻塞主宿主启动。
-- 仅绑定到用户在 WinUI 中选择的网卡所在 IPv4 子网：广播使用该接口的子网定向广播地址，不再向全局 `255.255.255.255` 泛洪，也不跨网卡发送。当 Windows 网络位置感知（NLA）判定该接口网络类别为 `Public` 时，默认抑制周期性广播，避免在不可信网络上暴露服务；此时仍响应收到的 `hcl_probe` 并可按需在 UI 中立即扫描。
-- 当 `AutoScanEnabled` 为真且网络类别允许时，宿主运行期间每 5 秒向选定子网广播 `hcl_beacon`，并向持久列表中已知设备的 `LastKnownIp:45876` 发送 `hcl_probe` 单播探测（解决 /22 等大子网广播隔离）。
-- 收到 `hcl_probe` 立即单播回复 `hcl_beacon`；对同一来源 IP 的探测回复做节流，避免单机高频探测放大流量。
-- 维护最近发现的远端设备列表，使用**统一 30 秒过期窗口**：超过 30 秒未再次收到该设备的 `hcl_beacon` 即从列表移除。发现缓存最多保留 32 项，同一来源 IP 最多 4 项，超出时按最近发现时间淘汰最旧条目。
-- 宿主**不接受未认证的 `hcl_bye` 下线帧**：任何远端都可伪造该帧，故不作为移除依据；设备下线统一由 30 秒过期窗口判定。
-- HarmonyOS 端使用**会话内临时随机发现 ID**（非持久 `serverId`），且**不周期性发送自身信标**；仅当用户在手机上选定某台目标电脑时，才向该端点发起 `GET /v1/discover/info` 拉取信任预览。这样手机不广播长期身份，也避免后台唤醒耗电。
-
-广播帧与探测帧为 JSON，仅含公开字段：
+### 1.2 UDP 帧格式（UTF-8 JSON，不含任何凭据）
 
 ```json
-{ "type": "hcl_beacon", "version": 1, "instanceId": "...", "deviceName": "...", "platform": "windows", "httpsPort": 8443 }
+{ "type": "hcl_beacon", "version": 1, "instanceId": "<serverId 或临时 ID>", "deviceName": "我的电脑", "platform": "windows", "httpsPort": 8443 }
 { "type": "hcl_probe", "version": 1 }
+{ "type": "hcl_connect", "version": 1, "serverId": "<电脑 serverId>", "deviceId": "<目标配对 deviceId>" }
 ```
 
-- `instanceId`：与 `serverId` 一致，用于去重。
-- 绝不包含任何凭证、私钥或文件信息。
+- `hcl_connect` 为电脑端点击「连接」时向已配对手机 `LastKnownIp:45876` 发送的单播唤醒提示：手机端设有 5 秒冷却限流，且当用户此前主动点击了「断开连接」（`manuallyDisconnected == true`）、应用处于后台挂起状态或自动连接策略不允许（`autoConnectMode == "never"`，或 `defaultOnly` 模式下目标非默认电脑）时严格忽略该唤醒帧，直至用户手动恢复连接。
 
-固定端口 45876。`GET /v1/discover/info` 与 UDP 发现均用于预览临时信任参数。
+### 1.3 `GET /v1/discover/info`（未认证引导预览）
 
-### 电脑唤醒手机（`hcl_connect`）
-
-当某台已配对设备离线、用户希望在电脑端触发其回连时，宿主可向其 `LastKnownIp:45876` 单播发送唤醒帧：
-
-```json
-{ "type": "hcl_connect", "version": 1, "serverId": "...", "deviceId": "..." }
-```
-
-- 手机收到后若处于自动连接策略允许的状态，则主动向该 `serverId` 发起 `/v1/control` 控制连接；该帧仅提示回连，不含任何凭证。
-- 唤醒帧**带冷却时间做速率限制**（同一目标在冷却窗口内不重复发送）。
-- 若用户此前在手机端**手动断开**了该电脑，则忽略 `hcl_connect`，不会自动回连，直至用户再次手动发起连接。
-
-## GET /v1/discover/info
-
-返回 200：
+返回 `200 OK`：
 
 ```json
 {
@@ -61,212 +38,65 @@ Windows 宿主在 `%LOCALAPPDATA%\HongChuangLink`（测试可注入目录）持�
   "deviceName": "我的电脑",
   "platform": "windows",
   "httpsPort": 8443,
-  "caDer": "MIIC...",
-  "spkiSha256": "AbC..."
+  "caDer": "<Base64 根 CA DER>",
+  "spkiSha256": "<Base64 服务端叶公钥 SHA-256>",
+  "serverKeyTier": "tpm2 | dpapi | ephemeral"
 }
 ```
 
-`caDer` 为 Base64 编码的 CA DER，`spkiSha256` 为 Base64 编码的服务端 SPKI SHA-256。此接口是 TLS 之上的未认证引导预览：手机可据此预填电脑名称与候选信任材料，但不得把它当作已建立的信任。CA/PIN 与凭证只有在后续 Commit-Reveal SAS 推导出两端一致的核验码并经人工确认后才会被保存。
+此端点仅作为免扫码配对前的候选参数预览，本身不建立信任，必须经 [Commit-Reveal 6 位 SAS 核验](pairing-and-auth.md#2-免扫码请求配对commit-reveal-6-位-sas-数字比较)双端确认后才可采信。
 
-## 免扫码请求配对（Commit-Reveal SAS）
+---
 
-完整流程分四步：`commit` → `reveal` → `poll` → `ack`。任何一步失败都可让用户改走二维码邀请。
+## 2. 身份自检、换地址自愈与双向撤销
 
-### POST /v1/pair/requests（提交承诺）
-
-请求体（≤ 1024 字节）：
-
-```json
-{
-  "clientName": "我的手机",
-  "platform": "harmonyos",
-  "clientInstanceId": "...",
-  "commit": "<64 位十六进制，即 SHA-256(Np)>",
-  "clientPublicKey": "<可选，Base64 客户端公钥，≤ 512 ASCII 字符>"
-}
-```
-
-- `clientInstanceId` 去除首尾空白后必须非空、≤ 128 字符且不含 `\0`，否则 `400 { "code": "invalid_instance_id" }`。
-- `commit` 必须是 64 位十六进制（32 字节），否则 `400 { "code": "invalid_commit" }`。
-- 最大挂起请求数 8，同一来源地址最多 2 个；`awaiting_reveal` 与 `pending` 都计入配额，超出返回 `429 { "code": "too_many_requests" }`。
-- 同一来源地址、同一 `clientInstanceId` 再次请求时，它之前的挂起请求（`awaiting_reveal` 或 `pending`）作废，之后轮询为 `expired`。
-- 成功返回 201：
+### 2.1 `GET /v1/devices/self` 与电脑换 IP/端口自愈
+携带 `Authorization: Bearer <sessionToken>` 请求，有效返回 `200 OK`：
 
 ```json
 {
-  "requestId": "...",
-  "status": "awaiting_reveal",
-  "ns": "<64 位十六进制，宿主随机数 Ns>",
-  "pollToken": "<后续 reveal/poll/ack 必须携带>",
-  "expiresInSeconds": 120
-}
-```
-
-此时尚未通知电脑端弹出提示；请求在 `reveal` 成功后才进入 `pending`。
-
-### POST /v1/pair/requests/{requestId}/reveal（揭示承诺）
-
-请求头 `X-Pair-Token: <pollToken>`。请求体（≤ 1024 字节）：
-
-```json
-{ "np": "<64 位十六进制，手机随机数 Np>" }
-```
-
-- 宿主校验 `SHA-256(Np) == commit`。
-- 成功：宿主计算核验码，请求转入 `pending`，通知电脑端，返回 200 `{ "requestId": "...", "status": "pending" }`。
-- `requestId` 不存在：`404 { "code": "request_not_found" }`；`X-Pair-Token` 不符：`403 { "code": "forbidden" }`；请求不处于 `awaiting_reveal`：`409 { "code": "invalid_state" }`；`np` 与承诺不符：`400 { "code": "commit_mismatch" }`（该请求随即作废为 `rejected`）。
-
-### SAS 核验码推导 `ComputeSasCode`
-
-两端独立计算同一 6 位码：
-
-```text
-caHash = SHA-256(caDer 字节)
-digest = SHA-256(
-  "hcl-sas-v1" || caHash || spkiSha256 字节 ||
-  UTF8(clientInstanceId) || 0x00 ||
-  UTF8(clientPublicKey)  || 0x00 ||
-  Ns 字节 || Np 字节
-)
-code = (大端 uint32(digest) % 1_000_000) 补零到 6 位
-```
-
-其中 `spkiSha256` 为 `GET /v1/discover/info` 的 `spkiSha256` 解 Base64 后的 32 字节；`Ns`、`Np` 为各自十六进制解的 32 字节。CA、公钥 PIN、客户端身份与双方随机数全部被绑定，中间人无法让两端显示相同核验码。
-
-**必须由用户在手机端人工确认**：手机显示本地算出的核验码，用户与电脑端提示中的 6 位码逐一比对一致后才继续；不一致则放弃配对。电脑端在 UI 中显示同一核验码。
-
-### GET /v1/pair/requests/{requestId}（轮询结果）
-
-请求头 `X-Pair-Token: <pollToken>`。返回 200：
-
-```json
-{
-  "requestId": "...",
-  "status": "pending",
-  "deviceId": null,
-  "credential": null,
-  "serverId": "...",
-  "serverName": "我的电脑"
-}
-```
-
-状态取值：
-
-| status | 含义 | deviceId / credential |
-| --- | --- | --- |
-| `awaiting_reveal` | 已提交承诺，等待 reveal | 无 |
-| `pending` | 已揭示、未审批且未超时 | 无 |
-| `rejected` | 电脑端拒绝或承诺不符 | 无 |
-| `expired` | 超过 120 秒未审批，或被同机新请求取代 | 无 |
-| `approved` | 电脑端允许，凭证在领取窗口内 | 一次性 `deviceId` + `credential` |
-| `redeemed` | 已确认或窗口过期，明文凭证已擦除 | 无 |
-
-电脑端调用 `ApprovePairRequestAsync(requestId)` 允许后，宿主生成持久设备凭证写入设备表。**首次**轮询返回 `approved` 及 `deviceId` + `credential`；在 30 秒领取窗口内同一 `pollToken` 可重复读取该凭证（幂等，便于网络重试），窗口到期仍未收到 `ack` 则自动擦除并转 `redeemed`。手机确认保存成功后必须调用 `ack` 立即擦除，后续轮询返回 `redeemed` 且不含 `credential`，防止重放窃取。请求在过期时间之后再保留 10 分钟，随后删除。
-
-- `requestId` 不存在：`404 { "code": "request_not_found" }`；`X-Pair-Token` 不符：`403 { "code": "forbidden" }`。
-
-### POST /v1/pair/requests/{requestId}/ack（确认领取）
-
-请求头 `X-Pair-Token: <pollToken>`。手机在本地持久化凭证后调用，宿主立即擦除明文并转 `redeemed`。返回 200 `{ "requestId": "...", "status": "redeemed" }`；`requestId` 不存在或 token 不符返回 `404 { "code": "request_not_found" }`。
-
-## 二维码配对的操作员审批（POST /v1/pair）
-
-当 WinUI 端启用「配对需本机人工确认」时，手机扫码兑换不再直接返回凭证，而是进入待审批状态，由电脑端操作员在界面上允许或拒绝后再放行。
-
-- 手机携带二维码中的一次性邀请向 `POST /v1/pair` 兑换。若需要操作员审批，宿主返回 `202 Accepted`：
-
-```json
-{
-  "status": "pending",
-  "redemptionId": "...",
-  "pollToken": "<后续轮询必须携带>",
   "deviceId": "...",
-  "expiresInSeconds": 60
+  "serverId": "...",
+  "deviceName": "我的电脑",
+  "serverKeyTier": "tpm2 | dpapi | ephemeral",
+  "clientKeyTier": "huks_tee | software | symmetric"
 }
 ```
 
-- 手机以 `X-Pair-Token: <pollToken>` 轮询 `GET /v1/pair/redemptions/{redemptionId}`，直到状态变为 `approved` 或 `rejected`（或超过 60 秒过期）。`approved` 时返回 `deviceId` 与一次性 `credential`（或按下方设备密钥认证返回 `credential: null`）；`rejected`/`expired` 时不返回凭证。
-- 电脑端操作员在 WinUI 中允许后，宿主放行该 redemption；拒绝或超时则作废。
-- 不需要审批（或后端未启用审批）时，`POST /v1/pair` 维持原有同步兑换语义，直接返回凭证（或 `credential: null` 的设备密钥模式）。
+`serverKeyTier` 与 `clientKeyTier` 的含义见[双端硬件信任根档位](pairing-and-auth.md#5-双端硬件信任根档位)。
 
-## 非对称设备认证（ECDSA P-256）
+- **防误删保护**：当手机收到 `401 Unauthorized` 或控制通道的 `revoked` 帧时，仅将本地记录标记为 `needsRepairing = true` 并在卡片展示「需重新配对」原因提示，**绝不静默删除用户已配对电脑记录**。
+- **换地址安全自愈**：当电脑局域网 IP 或端口变更（由已配对 `serverId` 的 UDP 信标提示，或由用户在手机卡片点击「更新地址」手动输入）时，手机必须先使用**原配对保存的 `caDer` 与 `spkiSha256` PIN** 向新端点请求 `GET /v1/devices/self`，核验 TLS 1.3 钉扎通过且返回的 `serverId` 与本地完全一致后，才更新持久化的 `address:port`。
 
-宿主与手机**不在网络上传输任何长期 bearer 明文密钥**。手机在首次配对时生成一对 ECDSA P-256 设备密钥并由 `DeviceKeyAuth` 持有，长期只保存私钥（本地受 `AssetStoreKit` 保护）与该设备 `deviceId`。
+### 2.2 `DELETE /v1/devices/{deviceId}`（显式撤销）
+携带 `Authorization: Bearer <sessionToken>` 请求。服务端强制校验调用者令牌所属设备 ID 与路径 `{deviceId}` 一致（**设备只能撤销自身**，跨设备调用返回 `403 {"code":"forbidden"}`；电脑端操作员可从本机界面撤销任意设备）。
 
-配对阶段（SAS 请求配对与二维码配对皆同）：
+撤销立即执行以下原子清理：
+1. 从持久 `DeviceStore` 移除该设备记录；
+2. 立即作废该设备所有内存 `sessionToken` 与 `wsTicket`；
+3. 向其活跃 `/v1/control` 连接推送 `{"type":"revoked","deviceId":"..."}` 并在 1.5 秒上限内强制关闭底层套接字；
+4. 后续任何数据或控制请求均立即返回 `401`；
+5. 清除该设备所有未完成的上传任务及其临时数据（见[按设备隔离的上传任务](resumable-upload.md#13-按设备隔离的上传任务)）；
+6. 清空该设备的有界事件队列（`EventLogStore.PurgeDevice`）与关联的消息幂等去重索引。
 
-- 手机把设备公钥以 `clientPublicKey`（Base64 编码的 X.509 SPKI DER）提交给宿主。
-- SAS 请求配对中，`clientPublicKey` 被绑定进 `ComputeSasCode`（见上文公式），确保核验码同时绑定双方公钥与身份。
-- 宿主持久保存该公钥（`CredentialHash` 位置改为保存公钥，或另行保存），返回给手机的凭证字段为 `credential: null`——即**不传输任何长期 bearer 秘密**。
-
-此后每次建立会话，手机以私钥做挑战-应答：
-
-### POST /v1/auth/challenge
-
-请求体携带 `deviceId` 与客户端随机数 `clientNonce`。宿主返回：
-
-```json
-{
-  "challengeId": "...",
-  "serverNonce": "<hex>",
-  "algorithm": "ECDSA-P256-SHA256",
-  "serverPublicKey": "<Base64 SPKI DER>",
-  "serverSignature": "<Base64>"
-}
-```
-
-`serverSignature` 为宿主用服务端私钥对 `hcl-srv-auth-v1 || deviceId || clientNonce || serverNonce` 的签名，手机用已固定的 `spkiSha256` 校验其确实来自该电脑、且未被中间人替换。
-
-### POST /v1/auth/session
-
-手机用设备私钥对 `hcl-cli-auth-v1 || deviceId || clientNonce || serverNonce || spkiPin` 签名并提交，宿主以配对时保存的设备公钥验证签名。成功返回：
+### 2.3 `GET /v1/diagnostics/conn-stats`（连接复用计数）
+携带 `Authorization: Bearer <sessionToken>` 请求，未认证返回 `401`。持久宿主在 Kestrel TLS 握手之前统计新建 TCP 连接数，并在应用层统计 HTTP 请求数（两者均为宿主启动以来的累计值，包含本次请求）：
 
 ```json
-{
-  "sessionToken": "<30 分钟内存态会话令牌>",
-  "wsTicket": "<30 秒一次性 WS 票据>",
-  "expiresInSeconds": 1800
-}
+{ "status": "ok", "protocolVersion": 1, "tcpConnections": 12, "httpRequests": 57, "serverKeyTier": "dpapi" }
 ```
 
-`sessionToken` 仅保存在宿主内存（30 分钟有效），`wsTicket` 为 30 秒、单次使用的控制通道票据。
+该端点用于对比“每请求新建会话（V1）”与“每台已配对电脑一个长期 `rcp.Session`（V2）”的连接开销。
 
-### POST /v1/auth/ws-ticket
+---
 
-在 `sessionToken` 有效期内可凭会话令牌再次换取新的 30 秒单次 `wsTicket`，用于重连控制通道，避免每次都做完整挑战-应答。
+## 3. 持久控制通道 `WSS /v1/control`
 
-## GET /v1/devices/self
-
-携带 `Authorization: Bearer <credential>` 请求，用于手机在建立持久控制通道前验证当前凭证仍有效并刷新电脑身份。有效返回 200：
-
-```json
-{ "deviceId": "...", "serverId": "...", "deviceName": "我的电脑" }
-```
-
-未携带凭证、凭证无效或设备已被撤销时返回 `401 { "code": "unauthorized" }`。手机收到 `401` 或控制通道的 `revoked` 帧时，只把本地已配对电脑记录标记为 `needsRepairing = true` 并提示用户重新配对或检查，不自动静默删除该配对记录；由用户确认后再重新配对或清理，避免临时网络故障或身份切换造成配对信息丢失。
-
-已配对电脑的 IP 或端口变化时，手机在更新本地 `address` 与 `port` 之前必须先以已保存的 CA 与公钥 PIN 对新端点调用 `GET /v1/devices/self`，并核对返回的 `serverId` 与本地记录一致；只有验证通过才更新地址与端口。端点可来自局域网发现提示，也可由用户手动填写，两条路径都必须经过同样的 CA/PIN 与 `serverId` 校验，不得仅凭新地址自动更新。
-
-## DELETE /v1/devices/{deviceId}
-
-需 `Authorization: Bearer <credential>` 认证，且路径中的 `deviceId` 必须是该凭证所属的设备：设备只能撤销自己。成功返回 200 `{ "removed": "<deviceId>" }`。宿主立即：
-
-- 从持久设备表移除该设备。
-- 向其活跃 `/v1/control` WebSocket 发送 `{ "type": "revoked", "deviceId": "..." }` 后关闭连接。
-- 后续使用该 credential 访问 `/v1/uploads`、`/v1/offers`、`/v1/control` 均立即返回 401。
-
-未认证返回 401；`deviceId` 不是凭证所属的设备返回 `403 { "code": "forbidden" }`；设备已不存在返回 404。撤销其他设备只能在电脑端进行，电脑端通过 `RevokePairedDeviceAsync(deviceId)` 执行同样动作。
-
-## WSS /v1/control
-
-强制 **TLS 1.3**。升级前必须完成认证，两种方式之一：
-
-- 查询票据：`wss://<host>/v1/control?ticket=<wsTicket>`，票据 30 秒单次使用，用后即废。
-- 会话头：`Authorization: Bearer <sessionToken>`（30 分钟内存态）。
-
-`?token=` 查询参数不再被接受，携带时直接返回 401。未授权或票据无效时在升级前返回 HTTP 401。
-
-升级后服务端标记该 `deviceId` 在线（更新 `LastSeenUtc` 与 `LastKnownIp`），发送首帧：
+### 3.1 升级鉴权与首帧服务端钉扎证明
+- 强制 **TLS 1.3**。升级请求使用单次即焚、30 秒有效的查询票据 `wss://<IPv4>:<port>/v1/control?ticket=<wsTicket>`（兑换一次立即从服务端字典销毁，重放必返 `401`），或请求头 `Authorization: Bearer <sessionToken>`。
+- **禁止长凭据入 URL**：携带 `?token=` 查询参数的请求一律直接拒绝并返回 `401`。
+- **客户端 CA 文件按摘要隔离**：HarmonyOS 客户端落盘供 WebSocket TLS 校验的根 CA PEM 文件名必须携带 `SHA-256(caDer)` 前 12 位十六进制摘要（`control-ca-<deviceId>-<caHash12>.pem`），防止电脑重装换证或切换设备时读取陈旧证书缓存。
+- 升级成功后，服务端发送携带服务端叶私钥签名与当前设备最新事件序号 `latestSeq` 的 `hello` 首帧：
 
 ```json
 {
@@ -277,64 +107,81 @@ code = (大端 uint32(digest) % 1_000_000) 补零到 6 位
   "deviceId": "...",
   "autoConnectMode": "defaultOnly",
   "hasActiveOffer": false,
-  "serverPublicKey": "<Base64 SPKI DER>",
-  "serverProof": "<Base64，服务端对 hello 的签名>"
+  "serverEpoch": "9f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "latestSeq": 12,
+  "serverPublicKey": "<Base64 服务端 SPKI DER>",
+  "serverProof": "<Base64 服务端私钥对双向随机数的签名>",
+  "serverKeyTier": "tpm2 | dpapi | ephemeral"
 }
 ```
 
-手机在把设备标记为在线之前，必须用已固定的 `spkiSha256` 校验 `serverPublicKey`，并验证 `serverProof`，防止票据被投喂到伪造服务器。
+手机端核验 `SHA-256(serverPublicKey) === pairing.pin` 且 `serverProof` 对以下双向转录（域前缀后与 `deviceId` 后均以单字节 `0x00` 分隔，与 `DeviceSessionAuth.BuildWsHelloTranscript` 逐字节一致）验签通过后，并复查连接未被中途关闭或替换，才将该连接标记为 `authenticated = true` / `online = true`；校验不通过立即断开并标为需重新核验：
 
-帧格式：
+$$\text{Transcript}_{\text{ws-hello}} = \text{UTF8}(\text{"hcl-ws-hello-v1"}) \parallel 0x00 \parallel \text{UTF8}(\text{deviceId}) \parallel 0x00 \parallel \text{clientNonceBytes} \parallel \text{serverNonceBytes}$$
 
-| 方向 | 帧 | 说明 |
+### 3.2 控制帧规格
+
+控制帧严格作用于当前已认证连接自身的 `deviceId`（客户端忽略 `deviceId` 与当前连接不符的控制指令）：
+
+| 方向 | 帧负载示例 | 语义说明 |
 | --- | --- | --- |
-| 客户端 → 服务端 | `{ "type": "ping", "ts": 123 }` | 保活 |
-| 服务端 → 客户端 | `{ "type": "pong", "ts": 123 }` | 回显时间戳 |
-| 客户端 → 服务端 | `{ "type": "hello", "deviceName": "...", "clientInstanceId": "..." }` | 更新设备显示名称。`clientInstanceId` 只在该设备还没有记录时补记；设备已有记录，或该值已被其他设备占用时忽略 |
-| 服务端 → 客户端 | `{ "type": "offer_changed", "active": true, "offerId": "...", "fileName": "...", "size": 123 }` | 分享发布或取消时推送 |
-| 服务端 → 客户端 | `{ "type": "disconnect", "deviceId": "..." }` | 电脑端主动断开该设备控制连接，关闭 socket 但**保留配对**，手机不得删除凭据、不得自动回连 |
-| 服务端 → 客户端 | `{ "type": "preferences", "autoScanEnabled": true, "autoConnectMode": "defaultOnly" }` | 连接设置变更推送，手机据此更新本地策略 |
-| 服务端 → 客户端 | `{ "type": "revoked", "deviceId": "..." }` | 设备被撤销后推送并关闭 |
+| 客户端 → 服务端 | `{"type":"hello","deviceName":"...","clientInstanceId":"..."}` | 同步手机显示名称与首次实例绑定 |
+| 客户端 → 服务端 | `{"type":"ping","ts":1733800000000}` | 应用层心跳探测 |
+| 服务端 → 客户端 | `{"type":"pong","ts":1733800000000}` | 心跳回显 |
+| 客户端 → 服务端 | `{"type":"clock.sync","t1":1765623360123456}` | 四时间戳时钟同步探测（`t1` 为客户端发送时刻 Unix 微秒时间戳） |
+| 服务端 → 客户端 | `{"type":"clock.sync.ack","t1":1765623360123456,"t2":1765623362016100,"t3":1765623362016145}` | 时钟同步回显（`t2`、`t3` 分别为服务端收到与回发时刻 Unix 微秒时间戳） |
+| 服务端 → 客户端 | `{"v":1,"seq":5,"id":"...","ts":1765623365000,"type":"offer_changed","active":true,"offerId":"...","fileName":"...","size":1048576,"payload":{...}}` | 电脑发布或取消分享文件时写入各已配对设备事件队列并单播推送（顶层保留兼容字段，`payload` 携带标准事件体） |
+| 服务端 → 客户端 | `{"v":1,"seq":6,"id":"...","ts":1765623400123,"type":"message.new","payload":{"messageId":"...","kind":"text","title":"...","content":"...","createdAtMs":1765623400123,"senderName":"..."}}` | 电脑向该特定手机发送文本或链接消息（严格单设备入队与单播，详见 [messages.md](messages.md)） |
+| 客户端 → 服务端 | `{"type":"message.ack","messageId":"...","seq":6}` | 手机确认已持久化接收电脑消息，服务端据此标记 `DeliveredToPeer = true` |
+| 服务端 → 客户端 | `{"type":"preferences","autoScanEnabled":true,"autoConnectMode":"defaultOnly"}` | 同步三级自动连接策略（`never` \| `defaultOnly` \| `allPaired`） |
+| 服务端 → 客户端 | `{"type":"disconnect","deviceId":"..."}` | 手动断开控制连接，**保留配对关系**并置手动断开标志抑制自动重连 |
+| 服务端 → 客户端 | `{"type":"revoked","deviceId":"..."}` | 配对已被撤销，关闭连接并在客户端置 `needsRepairing = true` |
 
-服务端设 **45 秒空闲超时**：超过 45 秒未收到任何客户端帧则关闭该连接并标记离线。同一设备再次建立控制连接时，宿主结束它之前的那条连接，以新连接为准。设备的最后一条控制连接断开时，服务端标记该设备 `IsOnline = false` 并触发状态变更回调；被新连接取代的旧连接结束时不改变在线状态。
+**四时间戳微秒级时钟偏移估计（供跨端事件对齐与阶段 P4 媒体分跳延迟标定）**：
+- 客户端在控制通道认证后立即发起一次并以 **5 秒**间隔采样发送 `clock.sync`，记录本地接收 `clock.sync.ack` 时刻 $t_4$（使用单调运行时间计算 RTT，攒满 **8 个有效样本**收敛后自动降频至 **60 秒**低功耗巡检）。
+- 单次往返时延 $\text{RTT} = (t_4 - t_1) - (t_3 - t_2)$，服务端相对客户端的时钟偏移 $\theta = \frac{(t_2 - t_1) + (t_3 - t_4)}{2}$。
+- 客户端采用滑动窗口保留最近 **8 个样本**，选取其中 **$\text{RTT}$ 最小**的样本作为当前最优时钟偏移估计（消除 Wi-Fi 突发排队抖动带来的不对称偏差）。
 
-## 持久设备表与连接设置
+### 3.3 保活超时、指数退避与鸿蒙前后台生命周期
+- **空闲检测**：服务端接收循环设 **45 秒空闲超时**，超时未收到任何帧即关闭连接并标记设备离线；HarmonyOS 客户端启用 WebSocket 原生心跳（`pingInterval: 20, pongTimeout: 15`）及 45 秒入站活性检查。
+- **零空转指数退避**：所有目标电脑均在线时重连定时器完全停止（0 轮询）；离线重连采用独立单次 `setTimeout` **指数退避（1s → 2s → 4s → 8s → 16s → 上限 30s）**，并在系统网络恢复（`netAvailable`）或收到已配对电脑 UDP 信标时立即重置退避发起连接。
+- **顺应后台冻结策略与传输长时任务**：
+  - 当应用退至后台（`EntryAbility.onBackground` / `onPageHide`）且当前无进行中的上传、下载或投屏任务时，客户端主动挂起关闭控制通道（属于预期的“后台挂起”状态而非异常断线）；回到前台后按自动连接策略即时恢复、冲刷待发消息队列并补拉后台期间错过的服务端事件。
+  - 当存在活跃的大文件上传、下载或无声屏幕投屏会话时，`BackgroundTransferService` 以多模式引用计数方式统一协调 HarmonyOS 数组版 `startBackgroundRunning` / `updateBackgroundRunning`（按需动态组合 `["dataTransfer"]`、`["audioRecording"]` 或两者并存），采用系统返回的 `ContinuousTaskNotification.notificationId`（低版本平滑回退固定通知 ID）按 800ms 节流推送 `NOTIFICATION_CONTENT_SYSTEM_LIVE_VIEW`（`typeCode: 8`、`SlotType.LIVE_VIEW`、`downloadTemplate`）实况窗进度通知（系统环境不支持时平滑回退 `BASIC_TEXT`），并监听 `continuousTaskCancel` 系统取消事件（触发时主动停止投屏采集并安全暂停在途上传/下载且保留已落盘 `.part` 与续传草稿）；同时 `PairingAsset` 采用 `DEVICE_FIRST_UNLOCKED`（首次解锁后可读）访问级别，确保熄屏锁屏期间后台续传与投屏控制通道不因凭据锁定而中断。
 
-持久设备项字段：
+### 3.4 每设备单调序号事件队列、服务端纪元与字节预算分页补拉（`GET /v1/events`）
 
-- `DeviceId`、`DeviceName`、`Platform`（`harmonyos` | `windows`）
-- `CredentialHash`（SHA-256；不存明文凭证）
-- `LastKnownIp`、`IsDefault`、`PairedAtUtc`、`LastSeenUtc`
+为解决手机退后台挂起或短暂断网期间错过服务端状态变更（如电脑发布/取消分享、电脑发来文本/链接消息）的问题，服务端 `EventLogStore` 为每台已配对设备维护独立的有界单调递增事件队列，并每次启动生成随机 32 位十六进制纪元标识 `serverEpoch`：
 
-设备表只在配对、撤销、改名、切换默认设备、修改连接设置或设备地址变化时写盘。`LastSeenUtc` 在内存中随每个已认证请求更新，在控制连接结束或宿主停止时随表一起保存；在线状态只存在于内存。
+- **容量与编号**：每台设备独立从 `seq = 1` 单调递增，默认保留最近 **256 条**事件（`DefaultMaxEventsPerDevice = 256`）。广播类事件（如 `offer_changed`）在多台已配对设备间共享同一 32 位十六进制事件 `id`，但在各设备队列中拥有各自独立的连续 `seq`；私密单播事件（如 `message.new`）仅写入目标设备自身的队列。
+- **补拉请求与字节预算分页**：`GET /v1/events?after=<afterSeq>&limit=<1..256>&maxBytes=<>=1024>`（携带 `Authorization: Bearer <sessionToken>`，`after` 默认 `0`，`limit` 默认 `100`、上限 `256`，`maxBytes` 默认 **128 KiB（`131072` 字节）**）。服务端按估算 UTF-8 字节数累计装载事件（首条匹配事件无条件保底返回，超出预算或条数上限时置 `hasMore = true`），确保单次 HTTP JSON 响应安全低于鸿蒙客户端 `256 KiB` 接收缓冲上限。
+- **响应格式（`200 OK`）**：
 
-连接设置：
+```json
+{
+  "deviceId": "Fsj_bYiLv_s3eZI43uKJIw",
+  "serverEpoch": "9f1e2d3c4b5a69788796a5b4c3d2e1f0",
+  "afterSeq": 4,
+  "latestSeq": 6,
+  "truncated": false,
+  "hasMore": false,
+  "events": [
+    {
+      "v": 1,
+      "seq": 5,
+      "id": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "type": "offer_changed",
+      "ts": 1765623365000,
+      "payload": { "active": true, "offerId": "...", "fileName": "report.pdf", "size": 2097152 }
+    }
+  ]
+}
+```
 
-- `AutoScanEnabled`（bool，默认 `true`）
-- `AutoConnectMode`（严格为 `never` | `defaultOnly` | `allPaired`，默认 `defaultOnly`）
+- **截断检测与服务端重启纪元自愈**：
+  - 若客户端传入的 `afterSeq` 落后过多、已有部分旧事件被环形淘汰，响应中 `truncated` 置为 `true` 并按字节预算分页返回留存窗口事件。
+  - 当服务端进程重启时，新实例生成全新的 `serverEpoch`，并在启动阶段自动扫描持久化 `MessageStore` 中所有 `deliveredToPeer == false` 的离线 `pc_to_phone` 消息重新挂入对应设备的事件队列；客户端在收到 `hello.serverEpoch` 或 `/v1/events` 的 `serverEpoch` 变化时，**无论新序列号高低均立即将本地游标归零并清空旧纪元事件 ID 表**，循环跟随 `hasMore == true`（最多 32 页）从 `after=0` 完整补拉未送达事件。若某次补拉因网络闪断中途失败，客户端将把该设备标记为缺口未补齐状态，禁止后续实时控制帧将 `last-seq` 越过未补齐缺口推进，并在下次可达时重试补拉，避免中间消息被静默跳过。
 
-首台设备自动成为默认设备，至多一台为默认。切换默认设备时其余设备自动取消默认。保留原有二维码邀请 `POST /v1/pair` 完全兼容：兑换成功后同样记入持久设备表，名称取请求可选携带的 `clientName`，缺省为 `HarmonyOS 手机`。
+---
 
-## 三级自动连接策略
-
-| 模式 | 手机端行为 |
-| --- | --- |
-| `never` | 不自动连接任何电脑；用户手动连接。 |
-| `defaultOnly` | 仅对持久列表中的默认电脑自动建立 `/v1/control`。 |
-| `allPaired` | 对所有已配对电脑自动建立 `/v1/control`（可同时连接多台）。 |
-
-模式由电脑端设置并可经 `hello` 与偏好推送同步；手机端在 `DeviceSettingsStore` 中持久化同样取值。
-
-## 客户端本地存储
-
-手机端 `DeviceSettingsStore` 保存多台已配对电脑元数据（`deviceId`、`deviceName`、`address`、`port`、`serverId`、`isDefault`、`lastSeenMs`、`needsRepairing`）、`autoScanEnabled`（默认 `true`）与 `autoConnectMode`（默认 `defaultOnly`）。收到 `401` 或 `revoked` 时把对应记录的 `needsRepairing` 置为 `true` 并提示用户，不自动删除；用户重新配对或确认后才清除该标记。地址或端口变化时，只有先用已保存的 CA 与公钥 PIN 验证新端点 `GET /v1/devices/self` 且 `serverId` 一致后才更新保存的 `address` 与 `port`。
-
-`PairingAsset` 在保持既有单设备 `savePairing` / `loadStoredPairing` / `loadPairingSummary` / `canSavePairing` 兼容的前提下，按 `deviceId` 保存与删除多套凭证，并读取/切换默认电脑，确保上传与下载面板继续无缝使用默认或指定电脑。出于 `AssetStoreKit` 容量与安全考虑，`PairingAsset` 仅存**紧凑秘密材料**（`deviceId`、`credential`、ECDSA 设备私钥 `privateKey`，约 260 字节），放入 HarmonyOS `AssetStoreKit`；`address`、`port`、`serverId`、CA/PIN 等公开端点与 CA 元数据改存于 `${filesDir}/pairing-meta/` 普通文件中，避免占用受保护的资产配额。
-
-## 手工联调
-
-1. 两端接入同一可互访局域网，Windows 在 WinUI 启动文件接收会话。
-2. 手机在同网段打开发现，确认自动扫描能看到电脑名称与临时信任预览。
-3. 选择免扫码请求配对，核对 6 位核验码并在电脑端允许。
-4. 手机轮询取得凭证后建立 `/v1/control`，验证 hello、ping/pong 与分享推送。
-5. 电脑端撤销该设备，确认手机收到 `revoked` 且后续请求返回 401。
+本文档采用 [CC BY-SA 4.0](../LICENSE-docs) 许可协议授权。
