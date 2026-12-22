@@ -1,16 +1,24 @@
-import { util } from '@kit.ArkTS';
+/**
+ * @file 配对连接模块：承载配对码/二维码兑换与受信任设备的 HTTPS 请求。
+ * 请求经按 address:port|pin|caDer 完整信任域隔离的 LRU rcp.Session 连接池复用
+ * （见 TrustedDeviceSession），不同信任域互不复用，防止跨信任上下文污染；
+ * 受信任请求附带 Bearer 会话令牌，401 时自动刷新令牌重试一次。
+ */
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { PairingInvitation, PairingPreview } from './PairingCode';
 import { StoredPairing } from './PairingAsset';
-import { AuthUnauthorizedError, generateDeviceKeyPair, getValidSessionToken } from './DeviceKeyAuth';
+import { AuthUnauthorizedError, acquireWsTicket, generateDeviceKeyPair, getValidSessionToken, WsTicketGrant } from './DeviceKeyAuth';
+import type { DeviceKeyTier } from './DeviceKeyAuth';
+import { closeAllTrustedSessions, fetchWithTrustedSession } from './TrustedDeviceSession';
 
 interface PairingRequest {
   token: string;
   clientName?: string;
   clientInstanceId?: string;
   clientPublicKey?: string;
+  clientKeyTier?: string;
 }
 
 export interface PairedResponse {
@@ -21,6 +29,7 @@ export interface PairedResponse {
 export interface RedeemedPairingResult {
   response: PairedResponse;
   privateKey: string;
+  keyTier?: DeviceKeyTier;
 }
 
 export interface QrRedemptionPending {
@@ -82,6 +91,7 @@ export function applyHttpsTrust(options: http.HttpRequestOptions, ca: string, pi
   options.certificatePinning = { publicKeyHash: pin, hashAlgorithm: 'SHA-256' };
 }
 
+/** 携带配对码兑换配对（无设备密钥模式）。 */
 export async function redeemPairing(invitation: PairingInvitation, clientInstanceId?: string,
   clientName?: string): Promise<PairedResponse> {
   const body: PairingRequest = { token: invitation.token };
@@ -95,12 +105,14 @@ export async function redeemPairing(invitation: PairingInvitation, clientInstanc
     JSON.stringify(body), 4000, 0);
 }
 
+/** 携带配对码与设备公钥兑换配对，返回服务端响应及本地保留的设备私钥。 */
 export async function redeemPairingWithKey(invitation: PairingInvitation, clientInstanceId?: string,
   clientName?: string): Promise<RedeemedPairingResult> {
   const keyPair = await generateDeviceKeyPair();
   const body: PairingRequest = {
     token: invitation.token,
-    clientPublicKey: keyPair.publicKeySpkiBase64
+    clientPublicKey: keyPair.publicKeySpkiBase64,
+    clientKeyTier: keyPair.keyTier
   };
   if (clientInstanceId !== undefined && clientInstanceId.length > 0) {
     body.clientInstanceId = clientInstanceId;
@@ -110,7 +122,7 @@ export async function redeemPairingWithKey(invitation: PairingInvitation, client
   }
   const response = await secureRequest(invitation, 'POST', '/v1/pair', { 'Content-Type': 'application/json' },
     JSON.stringify(body), 4000, 0);
-  return { response: response, privateKey: keyPair.privateKeyDerBase64 };
+  return { response: response, privateKey: keyPair.privateKeyDerBase64, keyTier: keyPair.keyTier };
 }
 
 export function parseQrRedemptionPending(content: string): QrRedemptionPending | undefined {
@@ -134,14 +146,20 @@ export function parseQrRedemptionPending(content: string): QrRedemptionPending |
   };
 }
 
+/** 轮询二维码兑换进度，直至服务端返回最终配对结果。 */
 export async function pollQrRedemption(invitation: PairingPreview, redemptionId: string,
   pollToken: string): Promise<PairedResponse> {
   return await secureRequest(invitation, 'GET', '/v1/pair/redemptions/' + encodeURIComponent(redemptionId),
     { 'X-Pair-Token': pollToken }, undefined, 4000, 0);
 }
 
+/**
+ * 受信任设备请求入口：携带 Bearer 会话令牌发起 HTTPS 请求，遇 401 自动
+ * 刷新令牌重试一次；底层连接经信任域隔离的会话池复用。
+ */
 export async function pairedTransferRequest(pairing: StoredPairing, method: http.RequestMethod, path: string,
-  data?: string | ArrayBuffer, readTimeout: number = 15000, binaryLimit: number = 0): Promise<PairedResponse> {
+  data?: string | ArrayBuffer, readTimeout: number = 15000, binaryLimit: number = 0,
+  extraHeaders?: Record<string, string>): Promise<PairedResponse> {
   let token = '';
   try {
     token = await getValidSessionToken(pairing, false);
@@ -155,6 +173,12 @@ export async function pairedTransferRequest(pairing: StoredPairing, method: http
     const headers: rcp.RequestHeaders = { 'Authorization': 'Bearer ' + bearer };
     if (data !== undefined) {
       headers['Content-Type'] = typeof data === 'string' ? 'application/json' : 'application/octet-stream';
+    }
+    if (extraHeaders !== undefined) {
+      const names: string[] = Object.keys(extraHeaders);
+      for (let i = 0; i < names.length; i++) {
+        headers[names[i]] = extraHeaders[names[i]];
+      }
     }
     return headers;
   };
@@ -175,122 +199,29 @@ export async function pairedTransferRequest(pairing: StoredPairing, method: http
   return response;
 }
 
-interface PooledRcpSession {
-  key: string;
-  session: rcp.Session;
-  lastUsedMs: number;
-}
-
-const maxPooledSessions = 4;
-const sessionPool: Map<string, PooledRcpSession> = new Map<string, PooledRcpSession>();
-
-function sessionPoolKey(pairing: PairingPreview): string {
-  return pairing.address + ':' + pairing.port + '|' + pairing.pin + '|' + pairing.caDer;
-}
-
+/** 关闭连接池内全部受信任会话（切换设备或清理状态时调用）。 */
 export function closeAllPooledSessions(): void {
-  sessionPool.forEach((entry: PooledRcpSession) => {
-    entry.session.close();
-  });
-  sessionPool.clear();
+  closeAllTrustedSessions();
 }
 
-function getOrCreatePooledSession(pairing: PairingPreview, caPem: string): rcp.Session {
-  const key = sessionPoolKey(pairing);
-  const existing = sessionPool.get(key);
-  if (existing !== undefined) {
-    existing.lastUsedMs = Date.now();
-    return existing.session;
-  }
-  if (sessionPool.size >= maxPooledSessions) {
-    let evictKey = '';
-    let oldestMs = Number.MAX_SAFE_INTEGER;
-    sessionPool.forEach((entry: PooledRcpSession, entryKey: string) => {
-      if (entry.lastUsedMs < oldestMs) {
-        oldestMs = entry.lastUsedMs;
-        evictKey = entryKey;
-      }
-    });
-    if (evictKey.length > 0) {
-      const evicted = sessionPool.get(evictKey);
-      if (evicted !== undefined) {
-        sessionPool.delete(evictKey);
-        evicted.session.close();
-      }
-    }
-  }
-  const session = rcp.createSession({
-    requestConfiguration: {
-      proxy: 'no-proxy',
-      transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: 15000 } },
-      security: {
-        remoteValidation: { content: caPem },
-        certificatePinning: { kind: 'public-key', publicKeyHash: pairing.pin, hashAlgorithm: 'SHA-256' }
-      }
-    }
-  });
-  sessionPool.set(key, { key: key, session: session, lastUsedMs: Date.now() });
-  return session;
-}
-
-function evictPooledSession(pairing: PairingPreview): void {
-  const key = sessionPoolKey(pairing);
-  const entry = sessionPool.get(key);
-  if (entry !== undefined) {
-    sessionPool.delete(key);
-    entry.session.close();
-  }
+/**
+ * 为投屏媒体通道等一次性 WSS 连接签发单次即焚 WebSocket 票据。
+ * 票据仅可使用一次，服务端校验通过后立即作废。
+ */
+export async function issueSingleUseWsTicket(pairing: StoredPairing): Promise<WsTicketGrant> {
+  return await acquireWsTicket(pairing);
 }
 
 async function secureRequest(pairing: PairingPreview, method: rcp.HttpMethod, path: string,
   headers: rcp.RequestHeaders, data: string | ArrayBuffer | undefined, timeout: number,
   binaryLimit: number): Promise<PairedResponse> {
-  const lines = pairing.caDer.match(/.{1,64}/g) ?? [];
-  const caPem = `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n`;
-  const buffer = new Uint8Array(binaryLimit > 0 ? binaryLimit : 262144);
-  let size = 0;
-  let limitExceeded = false;
-  // Reuse the pooled TLS 1.3 connection keyed by the full trust identity.
-  const session = getOrCreatePooledSession(pairing, caPem);
   try {
-    const request = new rcp.Request(`https://${pairing.address}:${pairing.port}${path}`, method, headers, data);
-    const requestConfiguration: rcp.Configuration = {
-      proxy: 'no-proxy',
-      transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: timeout } },
-      security: {
-        remoteValidation: { content: caPem },
-        certificatePinning: { kind: 'public-key', publicKeyHash: pairing.pin, hashAlgorithm: 'SHA-256' }
-      },
-      tracing: {
-        httpEventsHandler: {
-          onDataReceive: (chunk: ArrayBuffer): number => {
-            if (limitExceeded || chunk.byteLength > buffer.byteLength - size) {
-              limitExceeded = true;
-              session.cancel(request);
-              return 0;
-            }
-            buffer.set(new Uint8Array(chunk), size);
-            size += chunk.byteLength;
-            return chunk.byteLength;
-          }
-        }
-      }
-    };
-    request.configuration = requestConfiguration;
-    const response = await session.fetch(request);
-    if (limitExceeded) {
-      throw new Error('Response limit exceeded');
-    }
-    return {
-      responseCode: response.statusCode,
-      result: binaryLimit > 0 ? buffer.buffer.slice(0, size) :
-        util.TextDecoder.create('utf-8').decodeToString(buffer.subarray(0, size))
-    };
+    const fetched = await fetchWithTrustedSession(pairing, method, path, headers, data, timeout, binaryLimit);
+    return { responseCode: fetched.statusCode, result: fetched.result };
   } catch (error) {
-    if (limitExceeded) {
+    if (error instanceof Error && error.message === 'RESPONSE_LIMIT_EXCEEDED') {
       throw new Error('Windows 返回的响应超出大小限制。');
     }
-    evictPooledSession(pairing);
     const code = (error as BusinessError).code;
     if (code === 1007900035 || code === 1007900090) {
       throw new Error(windowsConnectionMessage(2300060, true));

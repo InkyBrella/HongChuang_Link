@@ -1,3 +1,9 @@
+/**
+ * @file M0 阶段 WebSocket 连通性探针模块。
+ * 将配对 CA 证书写入应用沙箱临时文件后，向 Windows 端控制通道发起
+ * WSS 连接，完成 TLS 握手证书校验与固定探针消息的回显校验，
+ * 并以中文描述返回探测结果。
+ */
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
@@ -16,6 +22,9 @@ function toHexPrefix(bytes: Uint8Array): string {
   return hex.substring(0, 16);
 }
 
+/**
+ * 探测目标端点的 WSS 连通性：校验 CA 格式、完成 TLS 握手并验证回显消息一致。
+ */
 export async function testM0ControlWebSocket(
   address: string,
   port: string,

@@ -1,13 +1,23 @@
+/**
+ * @file HUKS 硬件不可导出 ECDSA P-256 密钥对生成、双向随机数挑战签名与短期会话/票据交换。
+ */
 // Asymmetric ECDSA P-256 challenge-response authentication and single-use WebSocket ticket helper.
 import { util } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { huks } from '@kit.UniversalKeystoreKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
+import { fetchWithTrustedSession } from './TrustedDeviceSession';
 import { PairingPreview } from './PairingCode';
-import { StoredPairing } from './PairingAsset';
+import type { StoredPairing } from './PairingAsset';
+
+export type DeviceKeyTier = 'huks_tee' | 'software';
+
+export const huksKeyPrefix = 'huks:';
 
 export interface GeneratedDeviceKeyPair {
   publicKeySpkiBase64: string;
   privateKeyDerBase64: string;
+  keyTier: DeviceKeyTier;
 }
 
 export interface WsTicketGrant {
@@ -63,6 +73,15 @@ interface WsTicketResponsePayload {
 interface PostJsonResult {
   statusCode: number;
   body: string;
+}
+
+interface HuksProbeReport {
+  supported: boolean;
+  algorithm: string;
+  publicKeyBytes: number;
+  signatureBytes: number;
+  verified: boolean;
+  error: string;
 }
 
 interface SessionExchangeResult {
@@ -124,12 +143,35 @@ function randomBytes(length: number): Uint8Array {
   return result;
 }
 
-function caDerToPem(caDerBase64: string): string {
-  let body = '';
-  for (let i = 0; i < caDerBase64.length; i += 64) {
-    body += caDerBase64.substring(i, i + 64) + '\n';
+const huksKeyPurposeSignVerify: number = huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_SIGN |
+  huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_VERIFY;
+
+function huksKeyParams(purpose: number): Array<huks.HuksParam> {
+  const params: Array<huks.HuksParam> = [
+    { tag: huks.HuksTag.HUKS_TAG_ALGORITHM, value: huks.HuksKeyAlg.HUKS_ALG_ECC },
+    { tag: huks.HuksTag.HUKS_TAG_KEY_SIZE, value: huks.HuksKeySize.HUKS_ECC_KEY_SIZE_256 },
+    { tag: huks.HuksTag.HUKS_TAG_PURPOSE, value: purpose },
+    { tag: huks.HuksTag.HUKS_TAG_DIGEST, value: huks.HuksKeyDigest.HUKS_DIGEST_SHA256 }
+  ];
+  return params;
+}
+
+export function detectDeviceKeyTier(privateKeyRef?: string): DeviceKeyTier {
+  if (privateKeyRef !== undefined && privateKeyRef.startsWith(huksKeyPrefix)) {
+    return 'huks_tee';
   }
-  return '-----BEGIN CERTIFICATE-----\n' + body + '-----END CERTIFICATE-----\n';
+  return 'software';
+}
+
+export async function deleteDeviceKeyIfHuks(privateKeyRef?: string): Promise<void> {
+  if (privateKeyRef === undefined || !privateKeyRef.startsWith(huksKeyPrefix)) {
+    return;
+  }
+  const alias = privateKeyRef.substring(huksKeyPrefix.length);
+  try {
+    await huks.deleteKeyItem(alias, { properties: [] });
+  } catch (_) {
+  }
 }
 
 function buildServerAuthTranscript(deviceId: string, clientNonce: Uint8Array,
@@ -219,14 +261,94 @@ function parseWsTicketPayload(text: string): WsTicketResponsePayload | undefined
   }
 }
 
-export async function generateDeviceKeyPair(): Promise<GeneratedDeviceKeyPair> {
+export async function generateDeviceKeyPair(preferHuks: boolean = true): Promise<GeneratedDeviceKeyPair> {
+  if (preferHuks) {
+    const alias = 'hcl_dev_p256_' + bytesToHex(randomBytes(12));
+    try {
+      await huks.generateKeyItem(alias, { properties: huksKeyParams(huksKeyPurposeSignVerify) });
+      const exported = await huks.exportKeyItem(alias, { properties: [] });
+      if (exported.outData === undefined) {
+        throw new Error('HUKS 密钥导出失败。');
+      }
+      const helper = new util.Base64Helper();
+      return {
+        publicKeySpkiBase64: helper.encodeToStringSync(exported.outData),
+        privateKeyDerBase64: huksKeyPrefix + alias,
+        keyTier: 'huks_tee'
+      };
+    } catch (_) {
+      await deleteDeviceKeyIfHuks(huksKeyPrefix + alias);
+    }
+  }
   const generator = cryptoFramework.createAsyKeyGenerator('ECC256');
   const keyPair = await generator.generateKeyPair();
   const helper = new util.Base64Helper();
   return {
     publicKeySpkiBase64: helper.encodeToStringSync(keyPair.pubKey.getEncoded().data),
-    privateKeyDerBase64: helper.encodeToStringSync(keyPair.priKey.getEncoded().data)
+    privateKeyDerBase64: helper.encodeToStringSync(keyPair.priKey.getEncoded().data),
+    keyTier: 'software'
   };
+}
+
+export async function probeHuksP256Support(): Promise<string> {
+  const alias = 'hcl_probe_p256';
+  const report: HuksProbeReport = {
+    supported: false,
+    algorithm: 'ECC256',
+    publicKeyBytes: 0,
+    signatureBytes: 0,
+    verified: false,
+    error: ''
+  };
+  try {
+    await huks.generateKeyItem(alias, { properties: huksKeyParams(huksKeyPurposeSignVerify) });
+    try {
+      const exported = await huks.exportKeyItem(alias, { properties: [] });
+      if (exported.outData === undefined) {
+        throw new Error('HUKS 密钥导出失败。');
+      }
+      report.publicKeyBytes = exported.outData.length;
+      const message = randomBytes(32);
+      const signParams = huksKeyParams(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_SIGN);
+      const sessionHandle = await huks.initSession(alias, { properties: signParams });
+      let signature: Uint8Array;
+      try {
+        const finished = await huks.finishSession(sessionHandle.handle,
+          { properties: signParams, inData: message });
+        if (finished.outData === undefined) {
+          throw new Error('HUKS 签名失败。');
+        }
+        signature = finished.outData;
+      } catch (signError) {
+        try {
+          await huks.abortSession(sessionHandle.handle, { properties: signParams });
+        } catch (_) {
+        }
+        if (signError instanceof Error) {
+          throw signError;
+        }
+        throw new Error('HUKS 签名失败。');
+      }
+      report.signatureBytes = signature.length;
+      report.supported = true;
+      const generator = cryptoFramework.createAsyKeyGenerator('ECC256');
+      const pubBlob: cryptoFramework.DataBlob = { data: exported.outData };
+      const keyPair = await generator.convertKey(pubBlob, null);
+      const verifier = cryptoFramework.createVerify('ECC256|SHA256');
+      await verifier.init(keyPair.pubKey);
+      const msgBlob: cryptoFramework.DataBlob = { data: message };
+      const sigBlob: cryptoFramework.DataBlob = { data: signature };
+      report.verified = await verifier.verify(msgBlob, sigBlob);
+    } finally {
+      try {
+        await huks.deleteKeyItem(alias, { properties: [] });
+      } catch (_) {
+      }
+    }
+  } catch (probeError) {
+    report.error = probeError instanceof Error ? probeError.message : 'HUKS P-256 探测失败。';
+  }
+  return JSON.stringify(report);
 }
 
 export async function verifyServerPinnedSignature(expectedPinBase64: string, serverPublicKeyBase64: string,
@@ -264,6 +386,28 @@ export async function verifyServerPinnedSignature(expectedPinBase64: string, ser
 export async function signWithDevicePrivateKey(privateKeyBase64: string,
   transcript: Uint8Array): Promise<string> {
   const helper = new util.Base64Helper();
+  if (privateKeyBase64.startsWith(huksKeyPrefix)) {
+    const alias = privateKeyBase64.substring(huksKeyPrefix.length);
+    const signParams = huksKeyParams(huks.HuksKeyPurpose.HUKS_KEY_PURPOSE_SIGN);
+    const sessionHandle = await huks.initSession(alias, { properties: signParams });
+    try {
+      const finished = await huks.finishSession(sessionHandle.handle,
+        { properties: signParams, inData: transcript });
+      if (finished.outData === undefined) {
+        throw new Error('HUKS 签名失败。');
+      }
+      return helper.encodeToStringSync(finished.outData);
+    } catch (signError) {
+      try {
+        await huks.abortSession(sessionHandle.handle, { properties: signParams });
+      } catch (_) {
+      }
+      if (signError instanceof Error) {
+        throw signError;
+      }
+      throw new Error('HUKS 签名失败。');
+    }
+  }
   const generator = cryptoFramework.createAsyKeyGenerator('ECC256');
   const priBlob: cryptoFramework.DataBlob = { data: helper.decodeSync(privateKeyBase64) };
   const keyPair = await generator.convertKey(null, priBlob);
@@ -276,8 +420,6 @@ export async function signWithDevicePrivateKey(privateKeyBase64: string,
 
 async function postPinnedJson(pairing: PairingPreview, path: string, jsonBody: string,
   authBearer: string = ''): Promise<PostJsonResult> {
-  const url = 'https://' + pairing.address + ':' + pairing.port + path;
-  const caPem = caDerToPem(pairing.caDer);
   const headers: rcp.RequestHeaders = {
     'Content-Type': 'application/json',
     'Accept': 'application/json'
@@ -285,55 +427,20 @@ async function postPinnedJson(pairing: PairingPreview, path: string, jsonBody: s
   if (authBearer.length > 0) {
     headers['Authorization'] = 'Bearer ' + authBearer;
   }
-  const buffer = new Uint8Array(maxSinkBytes);
-  let size = 0;
-  let limitExceeded = false;
-  let session: rcp.Session | undefined = undefined;
-  try {
-    session = rcp.createSession({
-      requestConfiguration: {
-        proxy: 'no-proxy',
-        transfer: { autoRedirect: false, timeout: { connectMs: 4000, transferMs: 6000 } },
-        security: {
-          remoteValidation: { content: caPem },
-          certificatePinning: {
-            kind: 'public-key',
-            publicKeyHash: pairing.pin,
-            hashAlgorithm: 'SHA-256'
-          }
-        },
-        tracing: {
-          httpEventsHandler: {
-            onDataReceive: (chunk: ArrayBuffer): number => {
-              if (limitExceeded || chunk.byteLength > buffer.byteLength - size) {
-                limitExceeded = true;
-                session?.cancel();
-                return 0;
-              }
-              buffer.set(new Uint8Array(chunk), size);
-              size += chunk.byteLength;
-              return chunk.byteLength;
-            }
-          }
-        }
-      }
-    });
-    const request = new rcp.Request(url, 'POST', headers, jsonBody);
-    const response = await session.fetch(request);
-    if (limitExceeded) {
-      throw new Error('响应超出大小限制。');
-    }
-    const bodyText = util.TextDecoder.create('utf-8').decodeToString(buffer.subarray(0, size));
-    return { statusCode: response.statusCode, body: bodyText };
-  } finally {
-    session?.close();
-  }
+  const response = await fetchWithTrustedSession(pairing, 'POST', path, headers, jsonBody, 6000, 0,
+    maxSinkBytes);
+  return { statusCode: response.statusCode, body: response.result as string };
 }
 
 async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchangeResult> {
+  return await exchangeChallengeAttempt(pairing, true);
+}
+
+async function exchangeChallengeAttempt(pairing: StoredPairing,
+  allowRetry: boolean): Promise<SessionExchangeResult> {
   const privateKey = pairing.privateKey;
   if (privateKey === undefined || privateKey.length === 0) {
-    throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
+    throw new AuthUnauthorizedError('设备缺少非对称密钥凭证，请重新配对。');
   }
   const clientNonce = randomBytes(32);
   const challengeBody: ChallengeRequestBody = {
@@ -342,6 +449,9 @@ async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchang
   };
   const challengeResponse = await postPinnedJson(pairing, '/v1/auth/challenge', JSON.stringify(challengeBody));
   if (challengeResponse.statusCode === 401 || challengeResponse.statusCode === 403) {
+    if (allowRetry) {
+      return await exchangeChallengeAttempt(pairing, false);
+    }
     throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
   }
   if (challengeResponse.statusCode !== 200) {
@@ -369,7 +479,16 @@ async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchang
     signature: signature
   };
   const sessionResponse = await postPinnedJson(pairing, '/v1/auth/session', JSON.stringify(sessionBody));
+  if (sessionResponse.statusCode === 409) {
+    if (allowRetry) {
+      return await exchangeChallengeAttempt(pairing, false);
+    }
+    throw new Error('认证挑战已过期，请稍后重试。');
+  }
   if (sessionResponse.statusCode === 401 || sessionResponse.statusCode === 403) {
+    if (allowRetry) {
+      return await exchangeChallengeAttempt(pairing, false);
+    }
     throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
   }
   if (sessionResponse.statusCode !== 200) {
@@ -396,8 +515,8 @@ async function exchangeChallenge(pairing: StoredPairing): Promise<SessionExchang
 
 export async function getValidSessionToken(pairing: StoredPairing,
   forceRefresh: boolean = false): Promise<string> {
-  if (pairing.credential.length === 43 || pairing.privateKey === undefined || pairing.privateKey.length === 0) {
-    return pairing.credential;
+  if (pairing.privateKey === undefined || pairing.privateKey.length === 0) {
+    throw new AuthUnauthorizedError('设备缺少非对称密钥凭证，请重新配对。');
   }
   const key = sessionCacheKey(pairing.deviceId, pairing);
   if (!forceRefresh) {
@@ -427,32 +546,37 @@ export function invalidateSessionToken(deviceId: string): void {
 }
 
 export async function acquireWsTicket(pairing: StoredPairing): Promise<WsTicketGrant> {
-  if (pairing.credential.length === 0 && pairing.privateKey !== undefined && pairing.privateKey.length > 0) {
-    const result = await exchangeChallenge(pairing);
-    return {
-      wsTicket: result.wsTicket,
-      clientNonce: result.clientNonce,
-      serverNonce: result.serverNonce
-    };
+  if (pairing.privateKey === undefined || pairing.privateKey.length === 0) {
+    throw new AuthUnauthorizedError('设备缺少非对称密钥凭证，请重新配对。');
   }
-  const clientNonce = randomBytes(32);
-  const ticketBody: WsTicketRequestBody = { clientNonce: bytesToHex(clientNonce) };
-  const ticketResponse = await postPinnedJson(pairing, '/v1/auth/ws-ticket', JSON.stringify(ticketBody),
-    pairing.credential);
-  if (ticketResponse.statusCode === 401 || ticketResponse.statusCode === 403) {
-    throw new AuthUnauthorizedError('设备凭证已失效，请重新配对。');
+  const key = sessionCacheKey(pairing.deviceId, pairing);
+  const cached = sessionCache.get(key);
+  if (cached !== undefined && cached.expiresAt > Date.now()) {
+    const clientNonce = randomBytes(32);
+    const ticketBody: WsTicketRequestBody = { clientNonce: bytesToHex(clientNonce) };
+    const ticketResponse = await postPinnedJson(pairing, '/v1/auth/ws-ticket', JSON.stringify(ticketBody),
+      cached.sessionToken);
+    if (ticketResponse.statusCode === 200) {
+      const payload = parseWsTicketPayload(ticketResponse.body);
+      if (payload === undefined) {
+        throw new Error('WebSocket 票据响应无效。');
+      }
+      return {
+        wsTicket: payload.wsTicket,
+        clientNonce: clientNonce,
+        serverNonce: hexToBytes(payload.serverNonce)
+      };
+    }
+    if (ticketResponse.statusCode !== 401) {
+      throw new Error('获取 WebSocket 票据失败。');
+    }
+    sessionCache.delete(key);
   }
-  if (ticketResponse.statusCode !== 200) {
-    throw new Error('获取 WebSocket 票据失败。');
-  }
-  const payload = parseWsTicketPayload(ticketResponse.body);
-  if (payload === undefined) {
-    throw new Error('WebSocket 票据响应无效。');
-  }
+  const result = await exchangeChallenge(pairing);
   return {
-    wsTicket: payload.wsTicket,
-    clientNonce: clientNonce,
-    serverNonce: hexToBytes(payload.serverNonce)
+    wsTicket: result.wsTicket,
+    clientNonce: result.clientNonce,
+    serverNonce: result.serverNonce
   };
 }
 

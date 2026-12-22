@@ -1,8 +1,16 @@
+/**
+ * @file 配对信息安全存取模块。
+ * 基于鸿蒙 Asset Store 管理与 Windows 设备的配对资产，以
+ * DEVICE_FIRST_UNLOCKED 访问级别加密存取配对凭证，支持多设备配对的
+ * 独立别名持久化、默认配对切换、按设备删除与配对摘要查询。
+ */
 import { util } from '@kit.ArkTS';
 import { asset } from '@kit.AssetStoreKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { isWindowsEndpoint, PairingCredential, PairingPreview, parsePairingCredential } from './PairingCode';
+import { DeviceKeyTier, detectDeviceKeyTier, deleteDeviceKeyIfHuks, invalidateSessionToken } from './DeviceKeyAuth';
+import { evictTrustedSession } from './TrustedDeviceSession';
 
 export interface StoredPairing extends PairingPreview {
   deviceId: string;
@@ -12,6 +20,7 @@ export interface StoredPairing extends PairingPreview {
 
 export interface SavedPairingSummary extends PairingPreview {
   deviceId: string;
+  keyTier?: DeviceKeyTier;
 }
 
 interface CompactSecret {
@@ -20,14 +29,17 @@ interface CompactSecret {
   privateKey?: string;
 }
 
-const defaultAliasText = 'lan-file-transfer-windows-pairing-v1';
-const deviceAliasPrefix = 'lan-file-transfer-win-dev-';
+const defaultAliasText = 'hongchuang-link-windows-pairing-v1';
+const deviceAliasPrefix = 'hongchuang-link-win-dev-';
 const pairingMetaDirName = 'pairing-meta';
 const maxAssetSecretBytes = 1024;
 
 let pairingFilesDir: string = '';
 const previewCache: Map<string, PairingPreview> = new Map<string, PairingPreview>();
 
+/**
+ * 设置配对元数据文件的存放目录。
+ */
 export function setPairingFilesDir(dir: string): void {
   if (dir.length > 0) {
     pairingFilesDir = dir;
@@ -183,7 +195,7 @@ async function writePairingAsset(alias: Uint8Array, secret: Uint8Array): Promise
     const attributes: asset.AssetMap = new Map<asset.Tag, asset.Value>();
     attributes.set(asset.Tag.ALIAS, alias);
     attributes.set(asset.Tag.SECRET, secret);
-    attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_UNLOCKED);
+    attributes.set(asset.Tag.ACCESSIBILITY, asset.Accessibility.DEVICE_FIRST_UNLOCKED);
     attributes.set(asset.Tag.SYNC_TYPE, asset.SyncType.NEVER);
     attributes.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
     await asset.add(attributes);
@@ -278,23 +290,59 @@ async function saveRecord(aliasName: string, target: PairingPreview, device: Pai
     if (pairingFilesDir.length > 0) {
       writeMetaFile(aliasName, preview);
     }
+    let obsoleteHuksKey: string | undefined = undefined;
+    if (aliasName.startsWith(deviceAliasPrefix)) {
+      try {
+        const oldRecord = await readPairingAssetByName(aliasName);
+        if (oldRecord !== undefined) {
+          const keyChanged = oldRecord.privateKey !== device.privateKey;
+          const endpointChanged = oldRecord.address !== target.address || oldRecord.port !== target.port ||
+            oldRecord.pin !== target.pin || oldRecord.caDer !== target.caDer;
+          if (keyChanged || endpointChanged) {
+            evictTrustedSession(oldRecord);
+            invalidateSessionToken(oldRecord.deviceId);
+            if (keyChanged && oldRecord.privateKey !== undefined &&
+              device.privateKey !== undefined && device.privateKey.length > 0) {
+              obsoleteHuksKey = oldRecord.privateKey;
+            }
+          }
+        }
+      } catch (_) {
+      }
+    }
     await writePairingAsset(encodeAlias(aliasName), secret);
     previewCache.set(aliasName, preview);
+    // 仅在新记录成功写入 Asset Store 后才清理旧 HUKS 密钥，防止写入失败时旧记录悬空。
+    if (obsoleteHuksKey !== undefined) {
+      try {
+        await deleteDeviceKeyIfHuks(obsoleteHuksKey);
+      } catch (_) {
+      }
+    }
   } finally {
     secret.fill(0);
   }
 }
 
+/**
+ * 判断配对预览信息是否满足写入 Asset Store 的前提条件。
+ */
 export function canSavePairing(target: PairingPreview): boolean {
   return isWindowsEndpoint(target.address, target.port) && target.caDer.length > 0 &&
     target.caDer.length <= 7000 && target.pin.length === 44;
 }
 
+/**
+ * 将配对同时写入默认记录与设备专属记录。
+ */
 export async function savePairing(target: PairingPreview, device: PairingCredential): Promise<void> {
   await saveRecord(defaultAliasText, target, device);
   await saveRecord(deviceAliasText(device.deviceId), target, device);
 }
 
+/**
+ * 以设备专属别名保存配对，可选同步更新默认配对记录。
+ */
 export async function savePairingForDevice(target: PairingPreview, device: PairingCredential,
   setAsDefault: boolean = true): Promise<void> {
   await saveRecord(deviceAliasText(device.deviceId), target, device);
@@ -303,10 +351,16 @@ export async function savePairingForDevice(target: PairingPreview, device: Pairi
   }
 }
 
+/**
+ * 读取当前默认配对记录。
+ */
 export async function loadStoredPairing(): Promise<StoredPairing | undefined> {
   return await readPairingAssetByName(defaultAliasText);
 }
 
+/**
+ * 按设备 ID 读取配对记录，未命中时回退校验默认记录。
+ */
 export async function loadStoredPairingByDevice(deviceId: string): Promise<StoredPairing | undefined> {
   const stored = await readPairingAssetByName(deviceAliasText(deviceId));
   if (stored !== undefined) {
@@ -316,6 +370,9 @@ export async function loadStoredPairingByDevice(deviceId: string): Promise<Store
   return fallback !== undefined && fallback.deviceId === deviceId ? fallback : undefined;
 }
 
+/**
+ * 将指定设备的配对提升为默认配对。
+ */
 export async function activateDefaultPairingByDevice(deviceId: string): Promise<boolean> {
   const stored = await loadStoredPairingByDevice(deviceId);
   if (stored === undefined) {
@@ -330,7 +387,20 @@ export async function activateDefaultPairingByDevice(deviceId: string): Promise<
   return true;
 }
 
+/**
+ * 删除指定设备配对，并清理可信会话、会话令牌与设备密钥。
+ */
 export async function removeStoredPairingByDevice(deviceId: string): Promise<void> {
+  let stale: StoredPairing | undefined = undefined;
+  try {
+    stale = await loadStoredPairingByDevice(deviceId);
+  } catch (_) {
+  }
+  if (stale !== undefined) {
+    evictTrustedSession(stale);
+    invalidateSessionToken(deviceId);
+    await deleteDeviceKeyIfHuks(stale.privateKey);
+  }
   const deviceName = deviceAliasText(deviceId);
   await removePairingAsset(encodeAlias(deviceName));
   removeMetaFile(deviceName);
@@ -343,10 +413,20 @@ export async function removeStoredPairingByDevice(deviceId: string): Promise<voi
   }
 }
 
+/**
+ * 读取默认配对摘要，附带设备密钥安全等级信息。
+ */
 export async function loadPairingSummary(): Promise<SavedPairingSummary | undefined> {
   const record = await loadStoredPairing();
   if (record === undefined) {
     return undefined;
   }
-  return { address: record.address, port: record.port, caDer: record.caDer, pin: record.pin, deviceId: record.deviceId };
+  return {
+    address: record.address,
+    port: record.port,
+    caDer: record.caDer,
+    pin: record.pin,
+    deviceId: record.deviceId,
+    keyTier: detectDeviceKeyTier(record.privateKey)
+  };
 }
