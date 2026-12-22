@@ -5,9 +5,15 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="鸿窗互联 · 手机投屏">
 
-    <Grid x:Name="RootGrid" Background="#10141C" KeyDown="OnRootKeyDown" IsTabStop="True">
+    <Grid x:Name="RootGrid"
+          RequestedTheme="Dark"
+          Background="#10141C"
+          KeyDown="OnRootKeyDown"
+          IsTabStop="True"
+          KeyboardAcceleratorPlacementMode="Hidden">
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="Escape" Invoked="OnEscapeInvoked" />
+            <KeyboardAccelerator Key="D" Modifiers="Control,Shift" Invoked="OnToggleHudInvoked" />
         </Grid.KeyboardAccelerators>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -18,6 +24,7 @@
         <Grid Grid.Row="0" Background="#1A2230" Padding="12,8" ColumnSpacing="8">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
@@ -42,8 +49,14 @@
                     AutomationProperties.Name="切换全屏"
                     Click="OnToggleFullScreenClick" />
 
-            <Button x:Name="StopShareButton"
+            <Button x:Name="HudToggleButton"
                     Grid.Column="2"
+                    Content="指标 HUD (Ctrl+Shift+D)"
+                    AutomationProperties.Name="切换实时指标面板"
+                    Click="OnToggleHudClick" />
+
+            <Button x:Name="StopShareButton"
+                    Grid.Column="3"
                     Content="结束共享"
                     AutomationProperties.Name="结束屏幕共享"
                     Background="#D93025"
@@ -54,39 +67,71 @@
         <!-- 视频呈现主舞台：等比缩放 Viewbox，停止或异常时彻底隐藏画面容器 -->
         <Grid Grid.Row="1" Padding="16">
             <Viewbox x:Name="VideoStageViewbox" Stretch="Uniform" Visibility="Collapsed">
-                <Border x:Name="SyntheticFrameBorder"
-                        Width="360"
-                        Height="640"
-                        CornerRadius="14"
-                        BorderBrush="#3A6FF7"
-                        BorderThickness="3">
-                    <Border.Background>
-                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                            <GradientStop Color="#0D254C" Offset="0.0" />
-                            <GradientStop Color="#15468A" Offset="0.55" />
-                            <GradientStop Color="#1F6FEB" Offset="1.0" />
-                        </LinearGradientBrush>
-                    </Border.Background>
-                    <Grid Padding="24">
-                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="12">
-                            <Border Background="#33FFFFFF" CornerRadius="8" Padding="12,6" HorizontalAlignment="Center">
-                                <TextBlock Text="屏幕共享画面舞台" Foreground="White" FontWeight="SemiBold" />
-                            </Border>
-                            <TextBlock x:Name="FrameSpecText"
-                                       Text="720 × 1280 · 竖屏 · 30 fps · 单向无声"
-                                       Foreground="#E3F2FD"
-                                       FontSize="15"
-                                       HorizontalAlignment="Center" />
-                            <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Center">
-                                <Border Width="44" Height="44" Background="#EF5350" CornerRadius="6" />
-                                <Border Width="44" Height="44" Background="#66BB6A" CornerRadius="6" />
-                                <Border Width="44" Height="44" Background="#42A5F5" CornerRadius="6" />
-                                <Border Width="44" Height="44" Background="#FFCA28" CornerRadius="6" />
-                            </StackPanel>
+                <Grid>
+                    <Image x:Name="VideoImage" Stretch="Uniform" />
+                    <Border x:Name="PrivacyOverlayBorder"
+                            Visibility="Collapsed"
+                            Background="#F20D131D"
+                            CornerRadius="12"
+                            Padding="24">
+                        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="10">
+                            <TextBlock Text="隐私保护中"
+                                       Foreground="White"
+                                       FontWeight="SemiBold"
+                                       FontSize="22"
+                                       TextAlignment="Center" />
+                            <TextBlock Text="手机当前处于密码/隐私保护界面，画面已自动遮罩"
+                                       Foreground="#B0BEC5"
+                                       FontSize="14"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap"
+                                       MaxWidth="300" />
                         </StackPanel>
-                    </Grid>
-                </Border>
+                    </Border>
+                </Grid>
             </Viewbox>
+
+            <!-- Ctrl+Shift+D 实时指标 HUD 浮动面板 -->
+            <Border x:Name="HudPanel"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    Margin="16"
+                    Padding="12,10"
+                    CornerRadius="8"
+                    Background="#CC0B1018"
+                    BorderBrush="#4490CAF9"
+                    BorderThickness="1"
+                    IsHitTestVisible="False">
+                <StackPanel Spacing="4">
+                    <TextBlock Text="实时指标 (Ctrl+Shift+D)"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               Foreground="#90CAF9" />
+                    <TextBlock x:Name="HudResolutionText"
+                               Text="0 × 0 · 旋转 0°"
+                               FontSize="12"
+                               Foreground="#E6EDF7"
+                               FontFamily="Consolas" />
+                    <TextBlock x:Name="HudRateText"
+                               Text="接收 0.0 fps · 呈现 0.0 fps · 码率 0.00 Mbps"
+                               FontSize="12"
+                               Foreground="#E6EDF7"
+                               FontFamily="Consolas" />
+                    <TextBlock x:Name="HudCongestionText"
+                               Text="手机降级 L0 · 跳过呈现 0 · 丢弃增强层 0"
+                               FontSize="12"
+                               Foreground="#E6EDF7"
+                               FontFamily="Consolas" />
+                    <TextBlock x:Name="HudLatencyText"
+                                Text="采集→编码 0.00 ms · 解码 0.00 ms · NV12→BGRA 0.00 ms · 上屏 0.00 ms（本地总计 0.00 ms）"
+                                FontSize="12"
+                                Foreground="#C8D3E0"
+                                FontFamily="Consolas"
+                                TextWrapping="Wrap"
+                                MaxWidth="520" />
+                </StackPanel>
+            </Border>
 
             <!-- 非播放状态占位面板（等待首帧 / 断线清屏 / 已结束清屏） -->
             <StackPanel x:Name="PlaceholderPanel"
@@ -103,7 +148,7 @@
                            TextAlignment="Center"
                            TextWrapping="Wrap" />
                 <TextBlock x:Name="PlaceholderHintText"
-                           Text="无声单向投屏媒体流将在 M3 阶段接入，届时手机授权后自动呈现画面。"
+                           Text="手机发起屏幕共享并在系统弹窗点击允许后，电脑端将自动解码并呈现实时画面。"
                            FontSize="13"
                            Foreground="#90A4AE"
                            TextAlignment="Center"
