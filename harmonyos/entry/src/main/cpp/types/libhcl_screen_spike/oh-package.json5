@@ -1,0 +1,6 @@
+{
+  "name": "libhcl_screen_spike.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Screen capture H.264 spike NAPI"
+}

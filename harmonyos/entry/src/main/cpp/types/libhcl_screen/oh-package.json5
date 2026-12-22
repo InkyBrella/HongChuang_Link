@@ -1,0 +1,6 @@
+{
+  "name": "libhcl_screen.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "HongChuang-Link native screen capture and H.264 hardware encoder"
+}

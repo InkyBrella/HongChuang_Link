@@ -1,6 +1,9 @@
 {
   "name": "entry",
   "version": "1.0.0",
-  "description": "HarmonyOS LAN file transfer entry module",
-  "dependencies": {}
+  "description": "HongChuang-Link HarmonyOS entry module",
+  "dependencies": {
+    "libhcl_screen_spike.so": "file:./src/main/cpp/types/libhcl_screen_spike",
+    "libhcl_screen.so": "file:./src/main/cpp/types/libhcl_screen"
+  }
 }

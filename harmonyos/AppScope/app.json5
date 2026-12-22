@@ -1,6 +1,6 @@
 {
   "app": {
-    "bundleName": "com.example.HWtransfer",
+    "bundleName": "com.example.hongchuanglink",
     "versionCode": 1000000,
     "versionName": "0.1.0",
     "icon": "$media:layered_image",

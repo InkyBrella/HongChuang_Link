@@ -10,7 +10,9 @@
     "pages": "$profile:main_pages",
     "requestPermissions": [
       { "name": "ohos.permission.INTERNET" },
-      { "name": "ohos.permission.GET_NETWORK_INFO" }
+      { "name": "ohos.permission.GET_NETWORK_INFO" },
+      { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING" },
+      { "name": "ohos.permission.FILE_ACCESS_PERSIST" }
     ],
     "abilities": [
       {
@@ -21,11 +23,46 @@
         "label": "$string:EntryAbility_label",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
+        "backgroundModes": ["dataTransfer", "audioRecording"],
         "exported": true,
         "skills": [
           {
             "entities": ["entity.system.home"],
             "actions": ["ohos.want.action.home", "action.system.home"]
+          },
+          {
+            "actions": ["ohos.want.action.sendData"],
+            "uris": [
+              {
+                "type": "general.plain-text"
+              },
+              {
+                "type": "general.hyperlink"
+              },
+              {
+                "type": "text/plain"
+              },
+              {
+                "scheme": "https",
+                "utd": "general.hyperlink",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "http",
+                "utd": "general.hyperlink",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "general.image",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "general.object",
+                "maxFileSupported": 1
+              }
+            ]
           }
         ]
       }
