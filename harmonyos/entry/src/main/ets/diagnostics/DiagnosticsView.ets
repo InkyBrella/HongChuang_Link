@@ -1,3 +1,6 @@
+/**
+ * @file M0/M1/P1/P2/P5 开发者实验与连通性诊断总视图。
+ */
 import { BusinessError } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
@@ -16,6 +19,8 @@ import { localPhoneDisplayName } from '../discovery/PairRequestClient';
 import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { UploadPanel } from '../upload/UploadPanel';
 import { DownloadPanel } from '../download/DownloadPanel';
+import { P1SpikePanel } from './P1SpikePanel';
+import { P2DiagnosticsPanel } from './P2DiagnosticsPanel';
 
 interface HealthResponse {
   status: string;
@@ -45,8 +50,15 @@ export struct DiagnosticsView {
   @State private scanStatus: string = '';
   @State private wssStatus: string = '';
   @State private isCheckingWss: boolean = false;
+  @State private isDebug: boolean = false;
 
   async aboutToAppear(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext();
+      this.isDebug = context !== undefined && context.applicationInfo.debug === true;
+    } catch (_) {
+      this.isDebug = false;
+    }
     try {
       const stored = await loadPairingSummary();
       if (this.savedPairing === undefined) {
@@ -360,8 +372,13 @@ export struct DiagnosticsView {
         if (this.preview !== undefined) {
           Text(`Windows ${this.preview.address}:${this.preview.port}`)
             .fontWeight(FontWeight.Medium)
-          Text(`公钥 PIN ${this.preview.pin}`)
-            .fontSize(14)
+          if (!this.pairingOnly) {
+            Text(`公钥 PIN ${this.preview.pin}`)
+              .fontSize(14)
+          } else {
+            Text('安全校验：已绑定 TLS 1.3 证书与公钥指纹')
+              .fontSize(14)
+          }
           Button(this.savedPairing !== undefined ? '确认更换配对' : '确认配对')
             .id('pairing-confirm')
             .width('100%')
@@ -387,33 +404,37 @@ export struct DiagnosticsView {
           Text(`已配对 Windows ${this.savedPairing.address}:${this.savedPairing.port}`)
             .id('pairing-saved')
             .fontWeight(FontWeight.Medium)
-          Text(`设备 ID ${this.savedPairing.deviceId}`)
-            .fontSize(14)
-            .fontColor('#465367')
+          if (!this.pairingOnly) {
+            Text(`设备 ID ${this.savedPairing.deviceId}`)
+              .fontSize(14)
+              .fontColor('#465367')
+          }
           Column({ space: 10 }) {
             Text('发送文件到电脑（鸿蒙 → Windows）')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
             UploadPanel({ deviceId: this.savedPairing.deviceId, pairingBusy: this.isPairing || this.isDownloading,
-              working: $isUploading })
+              working: this.isUploading })
           }
           .width('100%')
           .padding(16)
           .borderRadius(12)
-          .backgroundColor('#FFFFFF')
+          .backgroundColor($r('app.color.card_bg'))
           .alignItems(HorizontalAlign.Start)
 
           Column({ space: 10 }) {
             Text('接收电脑分享（Windows → 鸿蒙）')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_primary'))
             DownloadPanel({ deviceId: this.savedPairing.deviceId, blocked: this.isPairing || this.isUploading,
-              working: $isDownloading })
+              working: this.isDownloading })
           }
           .width('100%')
           .padding(16)
           .borderRadius(12)
-          .backgroundColor('#FFFFFF')
+          .backgroundColor($r('app.color.card_bg'))
           .alignItems(HorizontalAlign.Start)
 
           if (!this.pairingOnly) {
@@ -429,6 +450,10 @@ export struct DiagnosticsView {
         }
         if (!this.pairingOnly) {
           this.ProbeFields()
+          P2DiagnosticsPanel()
+          if (this.isDebug) {
+            P1SpikePanel()
+          }
         }
       }
       .width('100%')
