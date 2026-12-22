@@ -151,11 +151,12 @@ export struct SendConfirmView {
             .width('100%')
         }
 
-        TextArea({ text: this.draft.content, placeholder: '在此输入文本或链接，或点击右上角粘贴手机剪贴板…' })
+        TextArea({ text: this.draft.content, placeholder: '输入文本或链接，或点击右上角粘贴' })
           .id('send-confirm-input')
           .fontSize(14)
           .fontColor($r('app.color.text_primary'))
           .backgroundColor($r('app.color.card_subtle_bg'))
+          .borderRadius(16)
           .height(104)
           .width('100%')
           .onChange((value: string) => {
@@ -171,17 +172,17 @@ export struct SendConfirmView {
         }
 
         Row({ space: 10 }) {
-          Button('清空草稿')
+          Button('清空草稿', { type: ButtonType.Capsule })
             .fontSize(13)
-            .height(38)
+            .height(40)
             .layoutWeight(1)
             .backgroundColor($r('app.color.btn_secondary_bg'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.onClearDraft(); })
-          Button(this.draft.sendStatus === 'sending' ? '发送中…' : '发送到电脑')
+          Button(this.draft.sendStatus === 'sending' ? '发送中…' : '发送到电脑', { type: ButtonType.Capsule })
             .id('send-confirm-submit')
             .fontSize(13)
-            .height(38)
+            .height(40)
             .layoutWeight(1)
             .backgroundColor(this.hasPairing ? $r('app.color.brand_primary') : $r('app.color.btn_disabled_bg'))
             .fontColor(this.hasPairing ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
@@ -218,9 +219,11 @@ export struct SendConfirmView {
         }
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
@@ -243,7 +246,7 @@ export struct SendConfirmView {
         .width('100%')
 
         if (this.inboundMessages.length === 0 && this.sentMessages.length === 0) {
-          Text('暂无收发消息记录。发往电脑的文本以及电脑发来的文本与链接（含后台离线补拉）均会显示在此处。')
+          Text('暂无收发记录')
             .fontSize(13)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
@@ -257,13 +260,13 @@ export struct SendConfirmView {
                   .fontSize(10)
                   .fontColor(item.isInbound ? $r('app.color.brand_primary') : $r('app.color.status_success_fg'))
                   .backgroundColor(item.isInbound ? $r('app.color.brand_soft_bg') : $r('app.color.status_success_bg'))
-                  .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                  .borderRadius(4)
+                  .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                  .borderRadius(999)
                 Text(`${item.deviceName} · ${formatMessageTime(item.createdAtMs)}`)
                   .fontSize(11)
                   .fontColor($r('app.color.text_secondary'))
                   .layoutWeight(1)
-                Button('复制')
+                Button('复制', { type: ButtonType.Capsule })
                   .id('inbound-copy-' + item.key)
                   .fontSize(11)
                   .height(24)
@@ -280,16 +283,18 @@ export struct SendConfirmView {
             }
             .width('100%')
             .padding(12)
-            .borderRadius(8)
+            .borderRadius(14)
             .backgroundColor($r('app.color.card_subtle_bg'))
             .alignItems(HorizontalAlign.Start)
           }, (item: CombinedMessageRow) => item.key)
         }
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
@@ -471,8 +476,8 @@ export struct SettingsPrivacyView {
       .fontSize(12)
       .fontColor(this.themeMode === option.mode ? '#FFFFFF' : $r('app.color.text_primary'))
       .backgroundColor(this.themeMode === option.mode ? $r('app.color.brand_primary') : $r('app.color.card_subtle_bg'))
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      .borderRadius(8)
+      .padding({ left: 10, right: 10, top: 9, bottom: 9 })
+      .borderRadius(999)
       .layoutWeight(1)
       .textAlign(TextAlign.Center)
       .onClick(() => {
@@ -487,8 +492,8 @@ export struct SettingsPrivacyView {
       .fontSize(12)
       .fontColor(this.autoConnectMode === option.mode ? '#FFFFFF' : $r('app.color.text_primary'))
       .backgroundColor(this.autoConnectMode === option.mode ? $r('app.color.brand_primary') : $r('app.color.card_subtle_bg'))
-      .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-      .borderRadius(8)
+      .padding({ left: 10, right: 10, top: 9, bottom: 9 })
+      .borderRadius(999)
       .layoutWeight(1)
       .textAlign(TextAlign.Center)
       .onClick(() => {
@@ -508,10 +513,6 @@ export struct SettingsPrivacyView {
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('切换白天（浅色）、黑夜（深色）或跟随鸿蒙系统深色模式设置。')
-          .fontSize(12)
-          .fontColor($r('app.color.text_secondary'))
-          .width('100%')
         Row({ space: 8 }) {
           ForEach(this.themeOptions, (option: ThemeSegmentOption) => {
             this.ThemeSegment(option)
@@ -520,9 +521,11 @@ export struct SettingsPrivacyView {
         .width('100%')
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
@@ -562,9 +565,11 @@ export struct SettingsPrivacyView {
         }
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
@@ -615,9 +620,11 @@ export struct SettingsPrivacyView {
           .width('100%')
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 10 }) {
@@ -632,7 +639,7 @@ export struct SettingsPrivacyView {
               .fontSize(14)
               .fontColor($r('app.color.text_primary'))
               .width('100%')
-            Text('开启后，应用处于前台时收到电脑发来的文本或链接将自动写入本机剪贴板（不跨设备同步）。')
+            Text('开启后前台收到消息自动写入本机剪贴板')
               .fontSize(11)
               .fontColor($r('app.color.text_secondary'))
               .width('100%')
@@ -656,7 +663,7 @@ export struct SettingsPrivacyView {
               .fontSize(14)
               .fontColor($r('app.color.text_primary'))
               .width('100%')
-            Text('在外部复制新文本再进入本应用前台时，若电脑在线或自动连接成功，将在底部弹出 5 秒确认弹窗（仅在点击后读取剪贴板，疑似验证码/密码将跳过发送）。')
+            Text('外部复制后切回前台，底部弹出 5 秒确认弹窗')
               .fontSize(11)
               .fontColor($r('app.color.text_secondary'))
               .width('100%')
@@ -683,9 +690,11 @@ export struct SettingsPrivacyView {
         }
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       Column({ space: 6 }) {
@@ -694,15 +703,17 @@ export struct SettingsPrivacyView {
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
           .width('100%')
-        Text('本应用全程仅在局域网内 TLS 1.3 直连传输数据；剪贴板双向同步默认均关闭，仅在您主动开启对应开关且应用处于前台时生效；不经过任何云端中转。')
+        Text('全程仅局域网 TLS 1.3 直连，不经云端中转；剪贴板双向同步默认关闭。')
           .fontSize(12)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
       }
       .width('100%')
-      .padding(16)
-      .borderRadius(12)
+      .padding(18)
+      .borderRadius(22)
       .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
       .alignItems(HorizontalAlign.Start)
 
       if (this.isDebug) {
