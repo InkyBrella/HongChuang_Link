@@ -1,5 +1,29 @@
 {
   "color": [
-    { "name": "start_window_background", "value": "#F5F7FB" }
+    { "name": "start_window_background", "value": "#F5F7FB" },
+    { "name": "page_bg", "value": "#F5F7FB" },
+    { "name": "card_bg", "value": "#FFFFFF" },
+    { "name": "card_subtle_bg", "value": "#F4F6FA" },
+    { "name": "card_border", "value": "#E4E8F0" },
+    { "name": "text_primary", "value": "#182431" },
+    { "name": "text_secondary", "value": "#5B6777" },
+    { "name": "text_muted", "value": "#8A96A8" },
+    { "name": "brand_primary", "value": "#0A59F7" },
+    { "name": "brand_soft_bg", "value": "#E8F1FF" },
+    { "name": "btn_secondary_bg", "value": "#E6E9EF" },
+    { "name": "btn_secondary_text", "value": "#182431" },
+    { "name": "btn_disabled_bg", "value": "#EEF1F6" },
+    { "name": "btn_disabled_text", "value": "#98A3B3" },
+    { "name": "status_success_fg", "value": "#15803D" },
+    { "name": "status_success_bg", "value": "#E8F8EC" },
+    { "name": "status_success_border", "value": "#BBF7D0" },
+    { "name": "status_warning_fg", "value": "#D97706" },
+    { "name": "status_warning_bg", "value": "#FEF6E7" },
+    { "name": "status_default_badge_fg", "value": "#8A5A00" },
+    { "name": "status_default_badge_bg", "value": "#FFF4D6" },
+    { "name": "status_danger_fg", "value": "#D93026" },
+    { "name": "status_danger_bg", "value": "#FDE8E4" },
+    { "name": "status_danger_border", "value": "#FFCCC7" },
+    { "name": "modal_card_bg", "value": "#FFFFFF" }
   ]
 }

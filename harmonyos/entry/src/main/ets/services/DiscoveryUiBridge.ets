@@ -6,16 +6,31 @@
  * 安全边界：仅暴露经过校验的操作结果，端点变更与删除均走底层认证流程。
  */
 import { common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { http } from '@kit.NetworkKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
+  AppThemeMode,
+  isAutoCopyForegroundTextLoaded,
+  loadAppThemeMode,
   loadAutoConnectMode,
+  loadAutoCopyForegroundText,
   loadAutoScanEnabled,
+  loadAutoSendClipboardOnForeground,
+  loadLastPasteboardChangeCount,
   loadOrCreateClientInstanceId,
   loadPairedComputerRecords,
   PairedComputerRecord,
+  peekAutoCopyForegroundText,
+  peekLastSelfWrittenPasteboardText,
+  recordSelfWrittenPasteboard,
   removePairedComputerRecord,
+  saveAppThemeMode,
   saveAutoConnectMode,
+  saveAutoCopyForegroundText,
   saveAutoScanEnabled,
+  saveAutoSendClipboardOnForeground,
+  saveLastPasteboardChangeCount,
   setDefaultPairedComputer
 } from '../discovery/DeviceSettingsStore';
 import {
@@ -27,21 +42,57 @@ import {
   syncPhoneDiscoveryResponder
 } from '../discovery/LanDiscoveryManager';
 import {
+  cancelPairRequest,
   DiscoverHostInfo,
+  discardPendingPairKey,
   fetchDiscoverInfo,
   finalizeConfirmedPairRequest,
   localPhoneDisplayName,
   pollPairRequestOnce,
   submitPairRequest
 } from '../discovery/PairRequestClient';
-import { ConnectOutcome, ControlOfferNotice, controlChannelManager } from '../discovery/ControlChannelManager';
+import { ClockSyncSnapshot, ConnectOutcome, ControlOfferNotice, controlChannelManager } from '../discovery/ControlChannelManager';
+import {
+  classifyTextOrLink,
+  InboundComputerMessage,
+  maxMessageUtf8Bytes,
+  resetDeviceEventSync,
+  sendOrQueueMessage,
+  subscribeInboundMessages,
+  utf8ByteLength
+} from '../messages/MessageClient';
 import { loadPairingSummary, loadStoredPairingByDevice, removeStoredPairingByDevice } from '../pairing/PairingAsset';
 import { pairedTransferRequest } from '../pairing/PairingConnection';
+import { isAbilityInBackground } from './BackgroundTransferService';
 
 export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
+export { AppThemeMode };
+
+export interface TargetComputerSummary {
+  hasPairing: boolean;
+  deviceId: string;
+  deviceName: string;
+  endpoint: string;
+  isOnline: boolean;
+  isDefault: boolean;
+  needsRepairing: boolean;
+}
+
+export type ActionModalTargetRoute = 'ReceiveShare' | 'SendConfirm' | 'DevicesTab';
+
+export interface ActionModalPrompt {
+  visible: boolean;
+  title: string;
+  detail: string;
+  confirmLabel: string;
+  targetRoute: ActionModalTargetRoute;
+}
+
+export type ActionModalPromptCallback = (prompt: ActionModalPrompt) => void;
 
 export interface NearbyComputerItem {
   instanceId: string;
+  serverId?: string;
   deviceName: string;
   address: string;
   port: number;
@@ -50,6 +101,7 @@ export interface NearbyComputerItem {
 
 export interface PairedComputerItem {
   deviceId: string;
+  serverId?: string;
   deviceName: string;
   endpoint: string;
   isDefault: boolean;
@@ -96,6 +148,18 @@ export type ConnectionNoticeKind = 'online_auto' | 'online_manual' | 'offline' |
 
 export type ConnectionNoticeCallback = (kind: ConnectionNoticeKind, message: string) => void;
 
+export interface ForegroundClipboardPrompt {
+  visible: boolean;
+  targetDeviceId: string;
+  targetDeviceName: string;
+  changeCount: number;
+  isDefaultTarget?: boolean;
+}
+
+export type ForegroundClipboardPromptCallback = (prompt: ForegroundClipboardPrompt) => void;
+
+export type ClipboardToastCallback = (message: string) => void;
+
 type ControlEventCallback = () => void;
 
 const discoveredHosts: Map<string, DiscoverHostInfo> = new Map<string, DiscoverHostInfo>();
@@ -107,6 +171,157 @@ let controlEventsBound: boolean = false;
 const connectionNoticeListeners: ConnectionNoticeCallback[] = [];
 let connectionTransitionsBound: boolean = false;
 let connectionRevokedBound: boolean = false;
+let cachedAppContext: common.Context | undefined = undefined;
+
+const clipboardPromptListeners: ForegroundClipboardPromptCallback[] = [];
+let currentClipboardPrompt: ForegroundClipboardPrompt = { visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 };
+let awaitingOnlineForForegroundClipboard: boolean = false;
+let checkingForegroundClipboard: boolean = false;
+let clipboardOnlineHookBound: boolean = false;
+let focusRetryTimer: number = -1;
+let clipboardQuickSendInFlight: boolean = false;
+
+export function clearForegroundClipboardTimers(): void {
+  awaitingOnlineForForegroundClipboard = false;
+  clearFocusRetryTimer();
+}
+
+function isLikelySensitiveClipboardText(text: string): boolean {
+  const trimmed: string = text.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  // 常见验证码、口令、私钥与 API 令牌特征（仅作本地安全提醒过滤，绝不记录明文）。
+  if (/(验证码|动态码|校验码|安全码|一次性密码|口令|密码|密钥|私钥|银行卡|信用卡|\botp\b|\b2fa\b|\bverification\s*code\b|\bone[- ]time\b|\bpassword\b|\bpasswd\b|\bcvv\b)/i.test(trimmed)) {
+    return true;
+  }
+  if (/(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9\-._~+/]+=*|\bBasic\s+[A-Za-z0-9+/]{12,}=*|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|\bsk[-_](?:live_|test_)?[A-Za-z0-9]{16,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bxox[baprs]-[A-Za-z0-9-]{16,}|\bAIza[0-9A-Za-z\-_]{20,}|\bAKIA[0-9A-Z]{16}\b)/i.test(trimmed)) {
+    return true;
+  }
+  if (/^\d{4,8}$/.test(trimmed) || /^\d{3}[ -]\d{3}$/.test(trimmed) || /\b\d{4}[ -]?\d{4}[ -]?\d{4}[ -]?\d{4}\b/.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function extractSafeClipboardText(pasteData: pasteboard.PasteData): string {
+  const primaryText: string = pasteData.getPrimaryText() ?? '';
+  if (primaryText.trim().length > 0) {
+    return primaryText;
+  }
+  const primaryUri: string = pasteData.getPrimaryUri() ?? '';
+  const trimmedUri: string = primaryUri.trim();
+  const lowerUri: string = trimmedUri.toLowerCase();
+  // 仅允许 http/https 链接回退，拒绝把本地 file:// 或 datashare:// 路径作为文本发送。
+  if (lowerUri.startsWith('http://') || lowerUri.startsWith('https://')) {
+    return trimmedUri;
+  }
+  return '';
+}
+
+function clearFocusRetryTimer(): void {
+  if (focusRetryTimer >= 0) {
+    clearTimeout(focusRetryTimer);
+    focusRetryTimer = -1;
+  }
+}
+
+function ensureClipboardOnlineHookBound(): void {
+  if (clipboardOnlineHookBound) {
+    return;
+  }
+  clipboardOnlineHookBound = true;
+  controlChannelManager().onOnlineChanged((_deviceId: string, online: boolean) => {
+    if (online && cachedAppContext !== undefined && !isAbilityInBackground()) {
+      checkForegroundClipboardRelay(cachedAppContext, false).catch(() => {});
+    }
+  });
+}
+
+function dispatchClipboardPrompt(prompt: ForegroundClipboardPrompt): void {
+  currentClipboardPrompt = prompt;
+  for (let i = 0; i < clipboardPromptListeners.length; i++) {
+    clipboardPromptListeners[i](prompt);
+  }
+}
+
+export function subscribeForegroundClipboardPrompt(cb: ForegroundClipboardPromptCallback): void {
+  if (clipboardPromptListeners.indexOf(cb) < 0) {
+    clipboardPromptListeners.push(cb);
+  }
+  if (currentClipboardPrompt.visible) {
+    cb(currentClipboardPrompt);
+  }
+}
+
+export function unsubscribeForegroundClipboardPrompt(cb: ForegroundClipboardPromptCallback): void {
+  const index: number = clipboardPromptListeners.indexOf(cb);
+  if (index >= 0) {
+    clipboardPromptListeners.splice(index, 1);
+  }
+}
+
+const clipboardToastListeners: ClipboardToastCallback[] = [];
+const actionModalListeners: ActionModalPromptCallback[] = [];
+let currentActionModal: ActionModalPrompt = {
+  visible: false,
+  title: '',
+  detail: '',
+  confirmLabel: '',
+  targetRoute: 'ReceiveShare'
+};
+
+function dispatchActionModalPrompt(prompt: ActionModalPrompt): void {
+  currentActionModal = prompt;
+  for (let i = 0; i < actionModalListeners.length; i++) {
+    actionModalListeners[i](prompt);
+  }
+}
+
+export function subscribeActionModalPrompt(cb: ActionModalPromptCallback): void {
+  if (actionModalListeners.indexOf(cb) < 0) {
+    actionModalListeners.push(cb);
+  }
+  if (currentActionModal.visible) {
+    cb(currentActionModal);
+  }
+}
+
+export function unsubscribeActionModalPrompt(cb: ActionModalPromptCallback): void {
+  const index: number = actionModalListeners.indexOf(cb);
+  if (index >= 0) {
+    actionModalListeners.splice(index, 1);
+  }
+}
+
+export function dismissActionModalPrompt(): void {
+  dispatchActionModalPrompt({
+    visible: false,
+    title: '',
+    detail: '',
+    confirmLabel: '',
+    targetRoute: 'ReceiveShare'
+  });
+}
+
+function dispatchClipboardToast(message: string): void {
+  for (let i = 0; i < clipboardToastListeners.length; i++) {
+    clipboardToastListeners[i](message);
+  }
+}
+
+export function subscribeClipboardToast(cb: ClipboardToastCallback): void {
+  if (clipboardToastListeners.indexOf(cb) < 0) {
+    clipboardToastListeners.push(cb);
+  }
+}
+
+export function unsubscribeClipboardToast(cb: ClipboardToastCallback): void {
+  const index: number = clipboardToastListeners.indexOf(cb);
+  if (index >= 0) {
+    clipboardToastListeners.splice(index, 1);
+  }
+}
 
 function ensureWakeHandlerBound(): void {
   setConnectWakeHandler((serverId: string, address: string, httpsPort: number) => {
@@ -129,8 +344,14 @@ const onlineTransitionListener = (deviceId: string, deviceName: string, online: 
   dispatchConnectionNotice('offline', '与电脑的控制连接已断开：' + deviceName);
 };
 
-const revokedNoticeListener = (deviceId: string): void => {
-  dispatchConnectionNotice('revoked', '电脑端凭证已失效，记录已标记为「需重新配对」（可在列表中重新配对或手动删除）。');
+const revokedNoticeListener = (_deviceId: string): void => {
+  dispatchActionModalPrompt({
+    visible: true,
+    title: '电脑端授权凭证已失效',
+    detail: '该电脑记录已标记为「需重新配对」，可前往设备列表重新配对或手动删除。',
+    confirmLabel: '前往设备页',
+    targetRoute: 'DevicesTab'
+  });
 };
 
 function dispatchConnectionNotice(kind: ConnectionNoticeKind, message: string): void {
@@ -149,8 +370,10 @@ function syncCachedPairedSets(records: PairedComputerRecord[]): void {
     }
     if (record.serverId.length > 0) {
       cachedPairedServerIds.add(record.serverId);
+    } else {
+      // 仅对尚未收到 hello 回填 serverId 的扫码配对记录保留端点去重，避免 DHCP IP 复用误杀全新电脑。
+      cachedPairedEndpoints.add(record.address + ':' + String(record.port));
     }
-    cachedPairedEndpoints.add(record.address + ':' + String(record.port));
   }
 }
 
@@ -182,6 +405,7 @@ function recordToPairedItem(record: PairedComputerRecord): PairedComputerItem {
   const online = controlChannelManager().isComputerOnline(record.deviceId);
   return {
     deviceId: record.deviceId,
+    serverId: record.serverId,
     deviceName: record.deviceName.length > 0 ? record.deviceName : 'Windows 电脑',
     endpoint: record.address + ':' + record.port,
     isDefault: record.isDefault,
@@ -207,6 +431,7 @@ function discoveredToHostInfo(info: DiscoveredComputerInfo): DiscoverHostInfo {
 function discoveredToNearbyItem(info: DiscoveredComputerInfo): NearbyComputerItem {
   return {
     instanceId: info.instanceId,
+    serverId: info.serverId,
     deviceName: info.deviceName.length > 0 ? info.deviceName : 'Windows 电脑',
     address: info.address,
     port: info.httpsPort,
@@ -225,6 +450,7 @@ async function resolveHostInfo(target: NearbyComputerItem): Promise<DiscoverHost
 }
 
 export async function loadDiscoveryPreferences(context: common.Context): Promise<DiscoveryPreferences> {
+  cachedAppContext = context;
   try {
     const autoScanEnabled = await loadAutoScanEnabled(context);
     const mode = await loadAutoConnectMode(context);
@@ -248,6 +474,7 @@ export async function saveDiscoveryPreferences(context: common.Context,
 }
 
 export async function syncDiscoveryResponder(context: common.Context): Promise<void> {
+  cachedAppContext = context;
   ensureWakeHandlerBound();
   let autoScanEnabled = true;
   try {
@@ -256,6 +483,7 @@ export async function syncDiscoveryResponder(context: common.Context): Promise<v
     autoScanEnabled = true;
   }
   const knownIps: string[] = [];
+  const pairedServerIds: string[] = [];
   try {
     const records = await loadPairedComputerRecords(context);
     for (let index = 0; index < records.length; index++) {
@@ -263,12 +491,17 @@ export async function syncDiscoveryResponder(context: common.Context): Promise<v
       if (address.length > 0 && knownIps.indexOf(address) < 0) {
         knownIps.push(address);
       }
+      const serverId = records[index].serverId;
+      if (serverId.length > 0 && pairedServerIds.indexOf(serverId) < 0) {
+        pairedServerIds.push(serverId);
+      }
     }
   } catch (_) {
     knownIps.length = 0;
+    pairedServerIds.length = 0;
   }
   const clientId = await loadOrCreateClientInstanceId(context);
-  await syncPhoneDiscoveryResponder(autoScanEnabled, knownIps, clientId);
+  await syncPhoneDiscoveryResponder(autoScanEnabled, knownIps, clientId, pairedServerIds);
 }
 
 export function stopDiscoveryResponder(): void {
@@ -306,6 +539,60 @@ export async function loadPairedComputers(context?: common.Context): Promise<Pai
   return items;
 }
 
+export async function resolvePrimaryTargetComputer(context?: common.Context): Promise<TargetComputerSummary> {
+  const items = await loadPairedComputers(context);
+  if (items.length > 0) {
+    let chosen: PairedComputerItem = items[0];
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].isDefault) {
+        chosen = items[i];
+        break;
+      }
+    }
+    return {
+      hasPairing: true,
+      deviceId: chosen.deviceId,
+      deviceName: chosen.deviceName.length > 0 ? chosen.deviceName : 'Windows 电脑',
+      endpoint: chosen.endpoint,
+      isOnline: chosen.isOnline,
+      isDefault: chosen.isDefault,
+      needsRepairing: chosen.needsRepairing
+    };
+  }
+  try {
+    const summary = await loadPairingSummary();
+    if (summary !== undefined) {
+      return {
+        hasPairing: true,
+        deviceId: summary.deviceId,
+        deviceName: 'Windows 电脑',
+        endpoint: summary.address + ':' + summary.port,
+        isOnline: controlChannelManager().isComputerOnline(summary.deviceId),
+        isDefault: true,
+        needsRepairing: false
+      };
+    }
+  } catch (_) {
+  }
+  return {
+    hasPairing: false,
+    deviceId: '',
+    deviceName: '',
+    endpoint: '',
+    isOnline: false,
+    isDefault: false,
+    needsRepairing: false
+  };
+}
+
+export async function loadThemePreference(context: common.Context): Promise<AppThemeMode> {
+  return await loadAppThemeMode(context);
+}
+
+export async function saveThemePreference(context: common.Context, mode: AppThemeMode): Promise<void> {
+  await saveAppThemeMode(context, mode);
+}
+
 export async function scanNearbyComputers(context: common.Context): Promise<ScanComputersResult> {
   let records: PairedComputerRecord[] = [];
   try {
@@ -315,14 +602,8 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
   }
   const knownIps: string[] = [];
   const pairedServerIds: string[] = [];
-  const pairedEndpoints: Set<string> = new Set<string>();
-  try {
-    const summary = await loadPairingSummary();
-    if (summary !== undefined) {
-      pairedEndpoints.add(summary.address + ':' + String(summary.port));
-    }
-  } catch (_) {
-  }
+  const pairedEndpointsWithoutServerId: Set<string> = new Set<string>();
+  const knownRecordDeviceIds: Set<string> = new Set<string>();
   if (records.length > 0) {
     syncCachedPairedSets(records);
   }
@@ -332,20 +613,33 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
     }
   });
   cachedPairedEndpoints.forEach((endpoint: string) => {
-    pairedEndpoints.add(endpoint);
+    pairedEndpointsWithoutServerId.add(endpoint);
   });
   for (let index = 0; index < records.length; index++) {
     const record = records[index];
+    knownRecordDeviceIds.add(record.deviceId);
     if (record.address.length > 0 && knownIps.indexOf(record.address) < 0) {
       knownIps.push(record.address);
     }
     if (record.needsRepairing === true) {
       continue;
     }
-    if (record.serverId.length > 0 && pairedServerIds.indexOf(record.serverId) < 0) {
-      pairedServerIds.push(record.serverId);
+    if (record.serverId.length > 0) {
+      if (pairedServerIds.indexOf(record.serverId) < 0) {
+        pairedServerIds.push(record.serverId);
+      }
+    } else {
+      pairedEndpointsWithoutServerId.add(record.address + ':' + String(record.port));
     }
-    pairedEndpoints.add(record.address + ':' + String(record.port));
+  }
+  try {
+    const summary = await loadPairingSummary();
+    // 仅当 records 中尚无该设备记录（例如旧版纯 Asset 配对或列表写入缺失）时才退化使用 summary 端点去重，
+    // 避免已标记 needsRepairing 的失配默认电脑被错误隐藏，妨碍用户在附近列表中重新配对。
+    if (summary !== undefined && !knownRecordDeviceIds.has(summary.deviceId)) {
+      pairedEndpointsWithoutServerId.add(summary.address + ':' + String(summary.port));
+    }
+  } catch (_) {
   }
 
   let clientId = '';
@@ -366,9 +660,11 @@ export async function scanNearbyComputers(context: common.Context): Promise<Scan
   for (let index = 0; index < discovered.length; index++) {
     const info = discovered[index];
     discoveredHosts.set(info.instanceId, discoveredToHostInfo(info));
+    // 已记录 serverId 的旧电脑绝不进入 pairedEndpointsWithoutServerId，确保 DHCP 复用旧 IP 时不误隐藏全新电脑；
+    // 刚扫码完成尚未收到 hello 的空 serverId 记录仍在 pairedEndpointsWithoutServerId 中，确保不会在附近列表中重复展示。
     const alreadyPaired = info.isPaired ||
       (info.serverId.length > 0 && pairedServerIds.indexOf(info.serverId) >= 0) ||
-      pairedEndpoints.has(info.address + ':' + String(info.httpsPort));
+      pairedEndpointsWithoutServerId.has(info.address + ':' + String(info.httpsPort));
     if (!alreadyPaired) {
       computers.push(discoveredToNearbyItem(info));
     }
@@ -411,10 +707,19 @@ async function finalizeOutgoingPair(context: common.Context, state: OutgoingPair
     await finalizeConfirmedPairRequest(context, hostInfo, state.requestId, state.pollToken,
       state.approvedDeviceId, state.approvedCredential);
     await controlChannelManager().applyAutoConnectPolicy(context);
-  } catch (_) {
+  } catch (error) {
+    const message = error instanceof Error && error.message.length > 0 ?
+      error.message : '双端核验码已确认一致，但保存配对失败，请重新扫描后再试。';
+    if (message.indexOf('请检查网络连接后重试') >= 0) {
+      next.active = true;
+      next.isError = false;
+      next.userConfirmedCode = false;
+      next.statusText = message;
+      return next;
+    }
     next.active = false;
     next.isError = true;
-    next.statusText = '双端核验码已确认一致，但保存配对失败，请重新扫描后再试。';
+    next.statusText = message;
     return next;
   }
   next.active = false;
@@ -478,7 +783,7 @@ export async function requestConnection(context: common.Context,
       targetName: target.deviceName,
       targetEndpoint: endpoint,
       verificationCode: '',
-      statusText: '发起连接请求失败，请确认电脑端仍在等待连接后重试。',
+      statusText: '发起连接请求失败，请确认电脑端允许附近手机直接配对后重试。',
       isError: true,
       requestId: '',
       targetInstanceId: target.instanceId,
@@ -520,17 +825,16 @@ export async function pollOutgoingRequest(context: common.Context,
     return retry;
   }
 
-  if (status === 'approved' && resultDeviceId.length > 0) {
+  if (status === 'approved') {
     const approved = copyOutgoingState(state);
     approved.peerApproved = true;
     approved.approvedDeviceId = resultDeviceId;
     approved.approvedCredential = resultCredential;
-    if (state.userConfirmedCode) {
-      return finalizeOutgoingPair(context, approved, hostInfo);
-    }
     approved.active = true;
     approved.isError = false;
-    approved.statusText = '电脑端已允许连接！请核对上方 6 位核验码与电脑显示一致后，点击「号码一致，确认连接」完成配对。';
+    approved.statusText = state.userConfirmedCode
+      ? '双端均已确认，正在建立安全控制连接…'
+      : '电脑端已允许连接！请核对上方 6 位核验码与电脑显示一致后，点击「号码一致，确认连接」完成配对。';
     return approved;
   }
   if (status === 'pending') {
@@ -549,9 +853,12 @@ export async function pollOutgoingRequest(context: common.Context,
     return waiting;
   }
 
+  discardPendingPairKey(state.requestId);
   let message = '电脑端处理了该连接请求，请刷新已配对设备。';
   if (status === 'rejected') {
-    message = '电脑端已拒绝本次连接请求。';
+    message = '电脑端已拒绝或取消本次连接请求。';
+  } else if (status === 'cancelled') {
+    message = '本次配对请求已取消。';
   } else if (status === 'expired') {
     message = '连接请求已超时，请重新发起。';
   } else if (status === 'redeemed') {
@@ -568,7 +875,7 @@ export async function confirmOutgoingPairCode(context: common.Context,
   state: OutgoingPairRequestState): Promise<OutgoingPairRequestState> {
   const confirmed = copyOutgoingState(state);
   confirmed.userConfirmedCode = true;
-  if (!state.peerApproved || state.approvedDeviceId.length === 0) {
+  if (!state.peerApproved) {
     confirmed.statusText = '已确认手机端核验码一致，正在等待电脑端点击「允许连接」…';
     return confirmed;
   }
@@ -584,9 +891,13 @@ export async function confirmOutgoingPairCode(context: common.Context,
 
 export function cancelOutgoingRequest(state: OutgoingPairRequestState): OutgoingPairRequestState {
   const next = copyOutgoingState(state);
+  if (state.requestId.length > 0) {
+    const hostInfo = discoveredHosts.get(state.targetInstanceId);
+    cancelPairRequest(hostInfo, state.requestId, state.pollToken).catch(() => {});
+  }
   next.active = false;
   next.verificationCode = '';
-  next.statusText = '已取消等待电脑端确认。';
+  next.statusText = '已取消本次配对请求。';
   next.isError = false;
   return next;
 }
@@ -594,19 +905,19 @@ export function cancelOutgoingRequest(state: OutgoingPairRequestState): Outgoing
 export async function setDefaultComputer(context: common.Context,
   deviceId: string): Promise<DiscoveryActionResult> {
   if (deviceId.length === 0) {
-    return { success: false, statusText: '未找到要设为默认的电脑。', isError: true };
+    return { success: false, statusText: '未找到要设为默认连接设备的电脑。', isError: true };
   }
   let applied = false;
   try {
     applied = await setDefaultPairedComputer(context, deviceId);
   } catch (_) {
-    return { success: false, statusText: '保存默认电脑失败，请稍后重试。', isError: true };
+    return { success: false, statusText: '保存默认连接设备失败，请稍后重试。', isError: true };
   }
   if (!applied) {
-    return { success: false, statusText: '未找到该电脑的配对记录，无法设为默认。', isError: true };
+    return { success: false, statusText: '未找到该电脑的配对记录，无法设为默认连接设备。', isError: true };
   }
   await controlChannelManager().applyAutoConnectPolicy(context);
-  return { success: true, statusText: '已将这台电脑设为默认电脑。', isError: false };
+  return { success: true, statusText: '已将这台电脑设为默认连接设备。', isError: false };
 }
 
 export async function removePairedComputer(context: common.Context,
@@ -623,6 +934,7 @@ export async function removePairedComputer(context: common.Context,
     }
     await removeStoredPairingByDevice(deviceId).catch(() => {});
     await removePairedComputerRecord(context, deviceId);
+    await resetDeviceEventSync(context, deviceId).catch(() => {});
     const remaining = await loadPairedComputerRecords(context).catch((): PairedComputerRecord[] => []);
     syncCachedPairedSets(remaining);
   } catch (_) {
@@ -699,15 +1011,287 @@ export async function syncAutoConnect(context: common.Context): Promise<void> {
 }
 
 export function suspendControlForBackground(): void {
+  clearFocusRetryTimer();
+  awaitingOnlineForForegroundClipboard = false;
+  dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+  dismissActionModalPrompt();
   controlChannelManager().suspendForBackground();
 }
 
 export async function resumeControlOnForeground(context: common.Context): Promise<void> {
+  cachedAppContext = context;
+  awaitingOnlineForForegroundClipboard = true;
+  loadAutoCopyForegroundText(context).catch(() => {
+  });
+  ensureClipboardOnlineHookBound();
   await controlChannelManager().resumeOnForeground(context);
+  scheduleForegroundClipboardCheck(context);
+}
+
+export function scheduleForegroundClipboardCheck(context: common.Context): void {
+  cachedAppContext = context;
+  ensureClipboardOnlineHookBound();
+  awaitingOnlineForForegroundClipboard = true;
+  checkForegroundClipboardRelay(context, true).catch(() => {
+  });
+  clearFocusRetryTimer();
+  focusRetryTimer = setTimeout(() => {
+    focusRetryTimer = -1;
+    if (!isAbilityInBackground() && awaitingOnlineForForegroundClipboard) {
+      checkForegroundClipboardRelay(context, false).catch(() => {
+      });
+    }
+  }, 320);
+}
+
+export async function loadForegroundAutoCopySetting(context: common.Context): Promise<boolean> {
+  cachedAppContext = context;
+  try {
+    return await loadAutoCopyForegroundText(context);
+  } catch (_) {
+    return false;
+  }
+}
+
+export async function saveForegroundAutoCopySetting(context: common.Context, enabled: boolean): Promise<void> {
+  cachedAppContext = context;
+  await saveAutoCopyForegroundText(context, enabled);
+}
+
+export async function loadForegroundAutoSendClipboardSetting(context: common.Context): Promise<boolean> {
+  cachedAppContext = context;
+  try {
+    return await loadAutoSendClipboardOnForeground(context);
+  } catch (_) {
+    return false;
+  }
+}
+
+export async function saveForegroundAutoSendClipboardSetting(context: common.Context, enabled: boolean): Promise<void> {
+  cachedAppContext = context;
+  if (enabled) {
+    let baselineCount: number = -1;
+    try {
+      baselineCount = pasteboard.getSystemPasteboard().getChangeCount();
+    } catch (error) {
+      hilog.warn(0x0227, 'HclClipboard', 'getChangeCount failed when enabling: %{public}s', String(error));
+      baselineCount = -1;
+    }
+    await saveAutoSendClipboardOnForeground(context, true, baselineCount);
+  } else {
+    awaitingOnlineForForegroundClipboard = false;
+    dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+    await saveAutoSendClipboardOnForeground(context, false);
+  }
+}
+
+export function markAppPasteboardWrite(context: common.Context | undefined, content: string): void {
+  let changeCount: number = -1;
+  try {
+    changeCount = pasteboard.getSystemPasteboard().getChangeCount();
+  } catch (_) {
+    changeCount = -1;
+  }
+  recordSelfWrittenPasteboard(context !== undefined ? context : cachedAppContext, changeCount, content);
+}
+
+async function resolveOnlineTargetComputer(context: common.Context): Promise<PairedComputerRecord | undefined> {
+  const records: PairedComputerRecord[] = await loadPairedComputerRecords(context);
+  for (let i = 0; i < records.length; i++) {
+    const record: PairedComputerRecord = records[i];
+    if (record.needsRepairing === true) {
+      continue;
+    }
+    if (!controlChannelManager().isComputerOnline(record.deviceId)) {
+      continue;
+    }
+    if (record.isDefault || records.length === 1) {
+      return record;
+    }
+  }
+  return undefined;
+}
+
+export async function checkForegroundClipboardRelay(context: common.Context,
+  fromForegroundEntry: boolean): Promise<void> {
+  cachedAppContext = context;
+  ensureClipboardOnlineHookBound();
+  if (fromForegroundEntry) {
+    awaitingOnlineForForegroundClipboard = true;
+  }
+  if (!awaitingOnlineForForegroundClipboard || isAbilityInBackground() || checkingForegroundClipboard) {
+    return;
+  }
+  checkingForegroundClipboard = true;
+  try {
+    let autoSendEnabled: boolean = false;
+    try {
+      autoSendEnabled = await loadAutoSendClipboardOnForeground(context);
+    } catch (_) {
+      autoSendEnabled = false;
+    }
+    if (!autoSendEnabled) {
+      awaitingOnlineForForegroundClipboard = false;
+      dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+      return;
+    }
+    const target: PairedComputerRecord | undefined = await resolveOnlineTargetComputer(context);
+    if (target === undefined) {
+      return;
+    }
+    const sysBoard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+    let currentCount: number = 0;
+    try {
+      currentCount = sysBoard.getChangeCount();
+    } catch (_) {
+      currentCount = 0;
+    }
+    const lastCount: number = await loadLastPasteboardChangeCount(context);
+    hilog.info(0x0227, 'HclClipboard', 'check target=%{public}s current=%{public}d last=%{public}d',
+      target.deviceName, currentCount, lastCount);
+    if (currentCount <= 0) {
+      return;
+    }
+    if (lastCount < 0) {
+      await saveLastPasteboardChangeCount(context, currentCount);
+      awaitingOnlineForForegroundClipboard = false;
+      return;
+    }
+    if (currentCount === lastCount) {
+      awaitingOnlineForForegroundClipboard = false;
+      return;
+    }
+    // 安全与隐私加固：严禁在窗口重获焦时利用 PasteButton 临时授权静默直读或外发剪贴板，
+    // 统一弹出底部 5 秒确认弹窗，仅在用户主动点击 PasteButton 的 onClick 内读取并过滤敏感内容。
+    hilog.info(0x0227, 'HclClipboard', 'clipboard changed, prompt confirmation count=%{public}d', currentCount);
+    awaitingOnlineForForegroundClipboard = false;
+    dispatchClipboardPrompt({
+      visible: true,
+      targetDeviceId: target.deviceId,
+      targetDeviceName: target.deviceName.length > 0 ? target.deviceName : 'Windows 电脑',
+      changeCount: currentCount,
+      isDefaultTarget: target.isDefault
+    });
+  } finally {
+    checkingForegroundClipboard = false;
+  }
+}
+
+export async function confirmForegroundClipboardQuickSend(context: common.Context, targetDeviceId: string,
+  targetDeviceName: string, changeCount: number): Promise<void> {
+  if (clipboardQuickSendInFlight) {
+    dispatchClipboardToast('正在读取剪贴板，请稍候…');
+    return;
+  }
+  clipboardQuickSendInFlight = true;
+  cachedAppContext = context;
+  try {
+    const sysBoard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+    let latestCount: number = changeCount;
+    try {
+      latestCount = sysBoard.getChangeCount();
+    } catch (_) {
+      latestCount = changeCount;
+    }
+    let directText: string = '';
+    try {
+      // 在 PasteButton 尚未卸载前先完成授权读取，避免 IPC 途中销毁安全组件导致临时授权失效。
+      const pasteData: pasteboard.PasteData = await sysBoard.getData();
+      directText = extractSafeClipboardText(pasteData);
+    } catch (_) {
+      dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+      dispatchClipboardToast('未能读取剪贴板内容，请重试。');
+      return;
+    }
+    dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+    if (directText.trim().length === 0) {
+      await saveLastPasteboardChangeCount(context, latestCount);
+      dispatchClipboardToast('当前剪贴板无可用文本或网络链接，已跳过发送。');
+      return;
+    }
+    await saveLastPasteboardChangeCount(context, latestCount);
+    if (directText === peekLastSelfWrittenPasteboardText(latestCount)) {
+      return;
+    }
+    if (isLikelySensitiveClipboardText(directText)) {
+      dispatchClipboardToast('检测到疑似验证码/密码/凭据，已取消自动发送；如需发送请在“消息”页手动确认。');
+      return;
+    }
+    if (utf8ByteLength(directText) > maxMessageUtf8Bytes) {
+      dispatchClipboardToast('剪贴板文本超过 64 KiB 上限，请改用文件分享。');
+      return;
+    }
+    const kind = classifyTextOrLink(directText);
+    const pairing = await loadStoredPairingByDevice(targetDeviceId);
+    if (pairing === undefined) {
+      dispatchClipboardToast('未找到目标电脑配对信息，发送已取消。');
+      return;
+    }
+    const outcome = await sendOrQueueMessage(context, pairing, directText, '手机剪贴板');
+    hilog.info(0x0227, 'HclClipboard', 'quick sent len=%{public}d status=%{public}s', directText.length, outcome.status);
+    if (outcome.status === 'sent') {
+      dispatchClipboardToast('已将剪贴板' + (kind === 'link' ? '链接' : '文本') + '发送至 ' + targetDeviceName);
+    } else {
+      dispatchClipboardToast(outcome.statusMessage);
+    }
+    notifyControlEvents();
+  } finally {
+    clipboardQuickSendInFlight = false;
+  }
+}
+
+export async function dismissForegroundClipboardPrompt(context: common.Context, changeCount: number): Promise<void> {
+  cachedAppContext = context;
+  dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
+  await saveLastPasteboardChangeCount(context, changeCount);
+}
+
+async function handleInboundMessageArrival(msg: InboundComputerMessage, isRealtime: boolean): Promise<void> {
+  const kindLabel: string = msg.kind === 'link' ? '链接' : '文本';
+  const preview: string = msg.content.replace(/\s+/g, ' ').trim().substring(0, 36);
+  let copied: boolean = false;
+  if (isRealtime && !isAbilityInBackground() && msg.content.length > 0) {
+    let autoCopy: boolean = peekAutoCopyForegroundText();
+    if (!isAutoCopyForegroundTextLoaded() && cachedAppContext !== undefined) {
+      try {
+        autoCopy = await loadAutoCopyForegroundText(cachedAppContext);
+      } catch (_) {
+        autoCopy = false;
+      }
+    }
+    if (autoCopy && !isAbilityInBackground()) {
+      try {
+        const pasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, msg.content);
+        const prop: pasteboard.PasteDataProperty = pasteData.getProperty();
+        prop.shareOption = pasteboard.ShareOption.LOCALDEVICE;
+        pasteData.setProperty(prop);
+        await pasteboard.getSystemPasteboard().setData(pasteData);
+        copied = true;
+        markAppPasteboardWrite(cachedAppContext, msg.content);
+      } catch (_) {
+        copied = false;
+      }
+    }
+  }
+  if (copied) {
+    dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '（已复制到剪贴板）：' + preview);
+  } else if (isRealtime && !isAbilityInBackground()) {
+    const peerLabel: string = msg.deviceName.length > 0 ? msg.deviceName : '已配对电脑';
+    dispatchActionModalPrompt({
+      visible: true,
+      title: '收到来自 ' + peerLabel + ' 的' + kindLabel,
+      detail: preview.length > 0 ? preview : '点击「查看消息」打开文本与剪贴板记录。',
+      confirmLabel: '查看消息',
+      targetRoute: 'SendConfirm'
+    });
+  } else {
+    dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '：' + preview);
+  }
 }
 
 export function subscribeControlEvents(onStateChanged: () => void): void {
   ensureWakeHandlerBound();
+  ensureClipboardOnlineHookBound();
   if (controlEventListeners.indexOf(onStateChanged) < 0) {
     controlEventListeners.push(onStateChanged);
   }
@@ -715,13 +1299,28 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
     return;
   }
   controlEventsBound = true;
+  subscribeInboundMessages((msg: InboundComputerMessage, isRealtime: boolean) => {
+    notifyControlEvents();
+    handleInboundMessageArrival(msg, isRealtime).catch(() => {
+    });
+  });
   const manager = controlChannelManager();
   manager.onOnlineChanged((_deviceId: string, _online: boolean) => {
     notifyControlEvents();
   });
   manager.onOfferChanged((notice: ControlOfferNotice) => {
     if (notice.active && notice.fileName.length > 0) {
-      dispatchConnectionNotice('online_manual', '电脑端已分享文件「' + notice.fileName + '」，请前往「传输」接收');
+      if (!isAbilityInBackground()) {
+        dispatchActionModalPrompt({
+          visible: true,
+          title: '电脑端分享了文件：「' + notice.fileName + '」',
+          detail: '是否立即前往文件接收页面查看并下载？',
+          confirmLabel: '前往接收',
+          targetRoute: 'ReceiveShare'
+        });
+      } else {
+        dispatchConnectionNotice('online_manual', '电脑端已分享文件「' + notice.fileName + '」，请前往「传输」接收');
+      }
     }
     notifyControlEvents();
   });
@@ -775,4 +1374,8 @@ export function unsubscribeConnectionNotices(cb: ConnectionNoticeCallback): void
       manager.offOnlineTransition(onlineTransitionListener);
     }
   }
+}
+
+export function getComputerClockSync(deviceId: string): ClockSyncSnapshot | undefined {
+  return controlChannelManager().getClockSyncSnapshot(deviceId);
 }
