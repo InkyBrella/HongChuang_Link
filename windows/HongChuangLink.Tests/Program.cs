@@ -9,145 +9,193 @@ using System.Text;
 using System.Text.Json;
 using HongChuangLink.Core;
 using HongChuangLink.Host;
+using HongChuangLink.Media;
 using Microsoft.AspNetCore.Builder;
+using Xunit;
 
-using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(120));
-var token = cancellation.Token;
-using var identity = ProbeIdentity.Create(IPAddress.Loopback);
-using var mismatched = ProbeIdentity.Create(IPAddress.Parse("127.0.0.2"));
-var controlProbeCount = 0;
-await using var host = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
-    () => Interlocked.Increment(ref controlProbeCount));
-await using var wrongAddressHost = ProbeHost.Build(IPAddress.Loopback, 0, mismatched.ServerCertificate);
-await host.StartAsync(token);
-await wrongAddressHost.StartAsync(token);
+namespace HongChuangLink.Tests;
 
-var origin = new Uri(host.Urls.Single());
-var wrongAddress = new Uri(wrongAddressHost.Urls.Single());
-using var trusted = new HttpClient(CreateHandler(identity.Authority));
-using var untrusted = new HttpClient(CreateHandler(mismatched.Authority));
-using var trustedWrongAddress = new HttpClient(CreateHandler(mismatched.Authority));
-
-using var uploadsDisabled = await trusted.GetAsync(new Uri(origin, "/v1/uploads/AAAAAAAAAAAAAAAAAAAAAA"), token);
-Require(uploadsDisabled.StatusCode == HttpStatusCode.NotFound, "uploads disabled without configuration");
-using var pairingDisabled = await trusted.PostAsJsonAsync(new Uri(origin, "/v1/pair"), new { token = "unused" }, token);
-Require(pairingDisabled.StatusCode == HttpStatusCode.NotFound, "pairing disabled in diagnostics mode");
-
-using var health = JsonDocument.Parse(await trusted.GetStringAsync(new Uri(origin, "/v1/health"), token));
-Require(health.RootElement.GetProperty("status").GetString() == "ok" &&
-    health.RootElement.GetProperty("protocolVersion").GetInt32() == 1, "health response");
-using var plain = await trusted.GetAsync(new Uri(origin, "/m0/control-probe"), token);
-Require(plain.StatusCode == HttpStatusCode.BadRequest, "missing WebSocket upgrade");
-await RejectTlsAsync(() => untrusted.GetStringAsync(new Uri(origin, "/v1/health"), token), "HTTPS wrong CA");
-await RejectTlsAsync(() => trustedWrongAddress.GetStringAsync(new Uri(wrongAddress, "/v1/health"), token),
-    "HTTPS wrong IP SAN");
-
-using var wsTransport = new HttpMessageInvoker(CreateHandler(identity.Authority));
-using var wrongTransport = new HttpMessageInvoker(CreateHandler(mismatched.Authority));
-using var wrongCaSocket = new ClientWebSocket();
-await RejectTlsAsync(() => wrongCaSocket.ConnectAsync(WebSocketUri(origin), wrongTransport, token), "WSS wrong CA");
-using var wrongIpSocket = new ClientWebSocket();
-await RejectTlsAsync(() => wrongIpSocket.ConnectAsync(WebSocketUri(wrongAddress), wrongTransport, token), "WSS wrong IP SAN");
-
-var probe = Encoding.UTF8.GetBytes("HongChuang-Link M0 WSS probe");
-using (var socket = new ClientWebSocket())
+/// <summary>
+/// 核心通信协议、TLS 信任校验、可恢复分块上传、设备配对、持久身份续期与非对称挑战认证集成测试套件。
+/// </summary>
+[Collection("SerialHostSuite")]
+public sealed class CoreProtocolAndPairingTests
 {
-    await socket.ConnectAsync(WebSocketUri(origin), wsTransport, token);
-    await socket.SendAsync(Encoding.UTF8.GetBytes("HongChuang"), WebSocketMessageType.Text, false, token);
-    await socket.SendAsync(Encoding.UTF8.GetBytes("-Link"), WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, Encoding.UTF8.GetBytes("HongChuang-Link"), token);
-    Require(Volatile.Read(ref controlProbeCount) == 0, "generic text does not register a receipt");
+    /// <summary>
+    /// 验证 HTTPS 健康检查、错误 CA/错误 IP SAN 握手拦截、WSS 分片回显、控制探针计数、宿主优雅停机及可恢复分块上传协议。
+    /// </summary>
+    [Fact]
+    public async Task M0HealthTlsWssProbeAndResumableUploadAsync()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        var token = cancellation.Token;
+        using var identity = ProbeIdentity.Create(IPAddress.Loopback);
+        using var mismatched = ProbeIdentity.Create(IPAddress.Parse("127.0.0.2"));
+        var controlProbeCount = 0;
+        await using var host = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
+            () => Interlocked.Increment(ref controlProbeCount));
+        await using var wrongAddressHost = ProbeHost.Build(IPAddress.Loopback, 0, mismatched.ServerCertificate);
+        await host.StartAsync(token);
+        await wrongAddressHost.StartAsync(token);
 
-    // The exact fixture is a fragment of a different message, so it must not count.
-    var suffix = Encoding.UTF8.GetBytes(" extra");
-    await socket.SendAsync(probe, WebSocketMessageType.Text, false, token);
-    await socket.SendAsync(suffix, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, [.. probe, .. suffix], token);
-    Require(Volatile.Read(ref controlProbeCount) == 0, "fixture prefix does not register a receipt");
+        var origin = new Uri(host.Urls.Single());
+        var wrongAddress = new Uri(wrongAddressHost.Urls.Single());
+        using var trusted = new HttpClient(CreateHandler(identity.Authority));
+        using var untrusted = new HttpClient(CreateHandler(mismatched.Authority));
+        using var trustedWrongAddress = new HttpClient(CreateHandler(mismatched.Authority));
 
-    var split = probe.Length / 2;
-    await socket.SendAsync(probe.AsMemory(0, split), WebSocketMessageType.Text, false, token);
-    await socket.SendAsync(probe.AsMemory(split), WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, probe, token);
-    Require(Volatile.Read(ref controlProbeCount) == 1, "fragmented control probe registers one receipt");
+        using var uploadsDisabled = await trusted.GetAsync(new Uri(origin, "/v1/uploads/AAAAAAAAAAAAAAAAAAAAAA"), token);
+        Require(uploadsDisabled.StatusCode == HttpStatusCode.NotFound, "uploads disabled without configuration");
+        using var pairingDisabled = await trusted.PostAsJsonAsync(new Uri(origin, "/v1/pair"), new { token = "unused" }, token);
+        Require(pairingDisabled.StatusCode == HttpStatusCode.NotFound, "pairing disabled in diagnostics mode");
 
-    var maxMessage = Encoding.UTF8.GetBytes(new string('a', 4096));
-    await socket.SendAsync(maxMessage, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, maxMessage, token);
-    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
-}
-await RequireCloseAsync(origin, wsTransport, new byte[4097], WebSocketMessageType.Text,
-    WebSocketCloseStatus.MessageTooBig, token);
-await RequireCloseAsync(origin, wsTransport, probe, WebSocketMessageType.Binary,
-    WebSocketCloseStatus.InvalidMessageType, token);
-Require(Volatile.Read(ref controlProbeCount) == 1, "rejected inputs do not register a receipt");
+        using var health = JsonDocument.Parse(await trusted.GetStringAsync(new Uri(origin, "/v1/health"), token));
+        Require(health.RootElement.GetProperty("status").GetString() == "ok" &&
+            health.RootElement.GetProperty("protocolVersion").GetInt32() == 1, "health response");
+        using var plain = await trusted.GetAsync(new Uri(origin, "/m0/control-probe"), token);
+        Require(plain.StatusCode == HttpStatusCode.BadRequest, "missing WebSocket upgrade");
+        await RejectTlsAsync(() => untrusted.GetStringAsync(new Uri(origin, "/v1/health"), token), "HTTPS wrong CA");
+        await RejectTlsAsync(() => trustedWrongAddress.GetStringAsync(new Uri(wrongAddress, "/v1/health"), token),
+            "HTTPS wrong IP SAN");
 
-await using var throwingHost = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
-    () => throw new InvalidOperationException("observer"));
-await throwingHost.StartAsync(token);
-var throwingOrigin = new Uri(throwingHost.Urls.Single());
-using (var socket = new ClientWebSocket())
-{
-    await socket.ConnectAsync(WebSocketUri(throwingOrigin), wsTransport, token);
-    await socket.SendAsync(probe, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, probe, token);
-    var after = Encoding.UTF8.GetBytes("after");
-    await socket.SendAsync(after, WebSocketMessageType.Text, true, token);
-    await RequireEchoAsync(socket, after, token);
-    await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
-}
-await throwingHost.StopAsync(token);
+        using var wsTransport = new HttpMessageInvoker(CreateHandler(identity.Authority));
+        using var wrongTransport = new HttpMessageInvoker(CreateHandler(mismatched.Authority));
+        using var wrongCaSocket = new ClientWebSocket();
+        await RejectTlsAsync(() => wrongCaSocket.ConnectAsync(WebSocketUri(origin), wrongTransport, token), "WSS wrong CA");
+        using var wrongIpSocket = new ClientWebSocket();
+        await RejectTlsAsync(() => wrongIpSocket.ConnectAsync(WebSocketUri(wrongAddress), wrongTransport, token), "WSS wrong IP SAN");
 
-using var idle = new ClientWebSocket();
-await idle.ConnectAsync(WebSocketUri(origin), wsTransport, token);
-using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(token);
-shutdown.CancelAfter(TimeSpan.FromSeconds(3));
-await host.StopAsync(shutdown.Token);
-Require(!shutdown.IsCancellationRequested, "shutdown with idle WebSocket");
-await wrongAddressHost.StopAsync(token);
-Console.WriteLine("PASS: HTTPS health, WSS fragmented echo, control probe receipt, TLS rejection, message limits, and host shutdown.");
+        var probe = Encoding.UTF8.GetBytes("HongChuang-Link M0 WSS probe");
+        using (var socket = new ClientWebSocket())
+        {
+            await socket.ConnectAsync(WebSocketUri(origin), wsTransport, token);
+            await socket.SendAsync(Encoding.UTF8.GetBytes("HongChuang"), WebSocketMessageType.Text, false, token);
+            await socket.SendAsync(Encoding.UTF8.GetBytes("-Link"), WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, Encoding.UTF8.GetBytes("HongChuang-Link"), token);
+            Require(Volatile.Read(ref controlProbeCount) == 0, "generic text does not register a receipt");
 
-await RunUploadTestsAsync(trusted, identity.ServerCertificate, token);
-Console.WriteLine("PASS: Resumable upload authentication, validation, chunks, idempotency, conflicts, restart recovery, integrity, completion, and cancellation.");
+            // The exact fixture is a fragment of a different message, so it must not count.
+            var suffix = Encoding.UTF8.GetBytes(" extra");
+            await socket.SendAsync(probe, WebSocketMessageType.Text, false, token);
+            await socket.SendAsync(suffix, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, [.. probe, .. suffix], token);
+            Require(Volatile.Read(ref controlProbeCount) == 0, "fixture prefix does not register a receipt");
 
-await RunPairingTestsAsync(token);
-Console.WriteLine("PASS: Session pairing, invitation expiry and replay rejection, authenticated upload, reverse offers, chunk downloads, and inbox contents.");
+            var split = probe.Length / 2;
+            await socket.SendAsync(probe.AsMemory(0, split), WebSocketMessageType.Text, false, token);
+            await socket.SendAsync(probe.AsMemory(split), WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, probe, token);
+            Require(Volatile.Read(ref controlProbeCount) == 1, "fragmented control probe registers one receipt");
 
-RunStateProtectionTests();
-Console.WriteLine("PASS: State protection round trip leaves caller buffers intact.");
+            var maxMessage = Encoding.UTF8.GetBytes(new string('a', 4096));
+            await socket.SendAsync(maxMessage, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, maxMessage, token);
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+        await RequireCloseAsync(origin, wsTransport, new byte[4097], WebSocketMessageType.Text,
+            WebSocketCloseStatus.MessageTooBig, token);
+        await RequireCloseAsync(origin, wsTransport, probe, WebSocketMessageType.Binary,
+            WebSocketCloseStatus.InvalidMessageType, token);
+        Require(Volatile.Read(ref controlProbeCount) == 1, "rejected inputs do not register a receipt");
 
-RunStateFileRecoveryTests();
-Console.WriteLine("PASS: Unreadable device table and identity files are reported and kept, not overwritten.");
+        await using var throwingHost = ProbeHost.Build(IPAddress.Loopback, 0, identity.ServerCertificate,
+            () => throw new InvalidOperationException("observer"));
+        await throwingHost.StartAsync(token);
+        var throwingOrigin = new Uri(throwingHost.Urls.Single());
+        using (var socket = new ClientWebSocket())
+        {
+            await socket.ConnectAsync(WebSocketUri(throwingOrigin), wsTransport, token);
+            await socket.SendAsync(probe, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, probe, token);
+            var after = Encoding.UTF8.GetBytes("after");
+            await socket.SendAsync(after, WebSocketMessageType.Text, true, token);
+            await RequireEchoAsync(socket, after, token);
+            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, token);
+        }
+        await throwingHost.StopAsync(token);
 
-RunPairRequestLimitTests();
-Console.WriteLine("PASS: Pairing requests are limited per source, replaced on retry, and forgotten after retention.");
+        using var idle = new ClientWebSocket();
+        await idle.ConnectAsync(WebSocketUri(origin), wsTransport, token);
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(token);
+        shutdown.CancelAfter(TimeSpan.FromSeconds(3));
+        await host.StopAsync(shutdown.Token);
+        Require(!shutdown.IsCancellationRequested, "shutdown with idle WebSocket");
+        await wrongAddressHost.StopAsync(token);
 
-await RunPersistentTestsAsync(token);
-Console.WriteLine("PASS: Persistent identity, multi-device pairing, verification-code requests, default switching, revocation, control channel, offer_changed, and auto-connect modes.");
+        await RunUploadTestsAsync(trusted, identity.ServerCertificate, token);
+    }
 
-await RunPersistentHostRegressionTestsAsync(token);
-Console.WriteLine("PASS: Device table write frequency, self-only revocation, client instance id binding, and presence across reconnects.");
+    [Fact]
+    public async Task SessionPairingAndReverseFileOffersAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunPairingTestsAsync(cts.Token);
+    }
 
-await RunCertificateRenewalTestsAsync(token);
-Console.WriteLine("PASS: A running persistent host reissues its server certificate before expiry and keeps its public-key pin.");
+    [Fact]
+    public void StateProtectionRoundTripLeavesCallerBuffersIntact() => RunStateProtectionTests();
 
-await RunAsymmetricAuthAndTicketTestsAsync(token);
-Console.WriteLine("PASS: Asymmetric P-256 device authentication, challenge replay protection, single-use WS tickets, and server proof pinning.");
+    [Fact]
+    public void CorruptedStateFilesArePreservedWithoutSilentOverwrite() => RunStateFileRecoveryTests();
 
-await RunBatch5SecurityBoundaryTestsAsync(token);
-Console.WriteLine("PASS: TLS 1.3 enforcement, zero leaked key containers, MOTW Zone.Identifier, QR operator confirmation, and discovery bounds.");
+    [Fact]
+    public void PairingRequestsEnforcePerSourceLimitsAndRetention() => RunPairRequestLimitTests();
 
-await RunBatch6TransferIoAndRecoveryTestsAsync(token);
-Console.WriteLine("PASS: Lock-free slow upload body reads, power-loss recovery fault points, orphan dir purge, inbox SHA-256 verification, 507/500 mapping, commit batching, and concurrent chunk shares.");
+    [Fact]
+    public async Task PersistentMultiDevicePairingAndControlChannelAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunPersistentTestsAsync(cts.Token);
+    }
 
-if (OperatingSystem.IsWindows())
-{
-    H264DecoderTests.Run();
-}
-else
-{
-    Console.WriteLine("SKIP: Media Foundation requires Windows.");
-}
+    [Fact]
+    public async Task PersistentHostWriteFrequencyAndSelfRevocationRegressionAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunPersistentHostRegressionTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task RunningPersistentHostReissuesLeafCertificateKeepingPinAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunCertificateRenewalTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task AsymmetricP256ChallengeReplayAndWsServerProofPinningAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunAsymmetricAuthAndTicketTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task SecurityBoundariesTls13KeyCleanupMotwAndQrApprovalAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunBatch5SecurityBoundaryTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task LockFreeUploadReadsPowerLossFaultsAndConcurrentSharesAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunBatch6TransferIoAndRecoveryTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task P1TrustMatrixProbeAndAnnexBStreamInspectionAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunP1SpikeSupportTestsAsync(cts.Token);
+    }
+
+    [Fact]
+    public async Task P2HardwareRootTierConnectionReuseAndChunkSha256Async()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+        await RunP2TrustAndConnectionTestsAsync(cts.Token);
+    }
 
 static SocketsHttpHandler CreateHandler(X509Certificate2 authority)
 {
@@ -615,17 +663,19 @@ static void RunStateFileRecoveryTests()
 
 static void RunPairRequestLimitTests()
 {
-    static (string DeviceId, string Credential) NeverIssued() =>
+    static (string DeviceId, string? Credential) NeverIssued() =>
         throw new InvalidOperationException("Failed: a credential must not be issued in this test");
 
     using var identity = ProbeIdentity.CreateForPairing(IPAddress.Loopback);
+    using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var phoneSpki = Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo());
     var npSample = RandomNumberGenerator.GetBytes(32);
     var commitSample = Sha256(npSample);
     var npHexSample = Convert.ToHexString(npSample).ToLowerInvariant();
 
     PairCreateTicket CreateAndReveal(PairRequestStore target, string name, string ip, string inst)
     {
-        var (createOut, ticket) = target.Create(name, "harmonyos", ip, inst, commitSample);
+        var (createOut, ticket) = target.Create(name, "harmonyos", ip, inst, commitSample, phoneSpki);
         Require(createOut == PairCreateOutcome.Created && ticket is not null, $"create {name}");
         Require(target.Reveal(ticket!.RequestId, ticket.PollToken, npHexSample, identity.CaDerBase64,
             identity.ServerPublicKeyPin) == PairRevealOutcome.Revealed, $"reveal {name}");
@@ -634,26 +684,73 @@ static void RunPairRequestLimitTests()
 
     var clock = new PairingTestClock();
     var store = new PairRequestStore(clock);
-    Require(store.Create("缺承诺", "harmonyos", "192.168.1.30", "inst-bad", "not-hex").Outcome ==
+    store.OpenPairingWindow(TimeSpan.FromMinutes(10));
+    Require(store.Create("缺承诺", "harmonyos", "192.168.1.30", "inst-bad", "not-hex", phoneSpki).Outcome ==
         PairCreateOutcome.InvalidCommit, "invalid commit rejected");
-    Require(store.Create("缺标识", "harmonyos", "192.168.1.30", "", commitSample).Outcome ==
+    Require(store.Create("缺标识", "harmonyos", "192.168.1.30", "", commitSample, phoneSpki).Outcome ==
         PairCreateOutcome.InvalidInstanceId, "missing clientInstanceId rejected");
+    Require(store.Create("缺公钥", "harmonyos", "192.168.1.30", "inst-nokey", commitSample, null).Outcome ==
+        PairCreateOutcome.InvalidPublicKey, "missing clientPublicKey rejected");
 
+    // Adversarial SAS grinding regression (strict explicit window mode):
+    // 1) Repeating Create->Reveal from the same (ip, instanceId) MUST count a window failure and lock out after 3 Ns.
     var first = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
     var retry = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
     Require(store.GetPending().Count == 1 && store.GetPending()[0].RequestId == retry.RequestId,
         "a repeated request from the same phone replaces its earlier one");
-    Require(store.Poll(first.RequestId, first.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
-        PairRequestStore.StatusExpired, "the replaced request reports expired");
+    Require(store.GetWindowStatus().FailureCount == 1 && store.GetWindowStatus().IssuedCount == 2,
+        "replacing an already-revealed request must record a window failure and consume an Ns slot");
+    Require(store.Poll(first.RequestId, first.PollToken, NeverIssued, "server", "电脑").Outcome ==
+        PairPollOutcome.NotFound, "the superseded request is removed immediately");
     Require(store.Poll(retry.RequestId, "wrong-token", NeverIssued, "server", "电脑").Outcome ==
         PairPollOutcome.Forbidden, "polling without matching X-Pair-Token is forbidden");
 
+    var third = CreateAndReveal(store, "手机甲", "192.168.1.30", "inst-limit-a");
+    Require(store.GetWindowStatus().FailureCount == 2 && store.GetWindowStatus().IssuedCount == 3,
+        "third revealed draw records failure #2 and reaches the 3-Ns budget");
+    var fourth = store.Create("手机甲", "harmonyos", "192.168.1.30", "inst-limit-a", commitSample, phoneSpki);
+    Require(fourth.Outcome == PairCreateOutcome.WindowClosed && fourth.Ticket is null &&
+        store.GetWindowStatus().LockedOutByAnomaly && !store.GetWindowStatus().IsOpen &&
+        store.GetPending().Count == 0,
+        "fourth Create->Reveal->Create attempt trips anomaly lockout, leaks no Ns, and clears pending prompts");
+
+    // 2) High-speed mixed grinding attack (500 attempts across reveal-replace, cancel-retry, and distinct IPs/instances):
+    //    No single pairing window may EVER issue more than MaxWindowIssuances (3) server nonces.
+    store.OpenPairingWindow(TimeSpan.FromMinutes(2));
+    var mixedIssued = 0;
+    for (var attempt = 0; attempt < 500; attempt++)
+    {
+        var ip = attempt % 3 == 0 ? "192.168.9.10" : $"192.168.{10 + (attempt / 200)}.{(attempt % 200) + 1}";
+        var inst = attempt % 3 == 0 ? "inst-grind-same" : $"inst-grind-{attempt}";
+        var (outc, tkt) = store.Create("撞码攻击端", "harmonyos", ip, inst, commitSample, phoneSpki);
+        if (outc == PairCreateOutcome.Created && tkt is not null)
+        {
+            mixedIssued++;
+            Require(store.Reveal(tkt.RequestId, tkt.PollToken, npHexSample, identity.CaDerBase64,
+                identity.ServerPublicKeyPin) == PairRevealOutcome.Revealed, "reveal inside grinding sim");
+            if (attempt % 2 == 1)
+            {
+                Require(store.CancelByClient(tkt.RequestId, tkt.PollToken).Outcome == PairPollOutcome.Ok,
+                    "cancel inside grinding sim");
+            }
+        }
+        else
+        {
+            Require(outc == PairCreateOutcome.WindowClosed && tkt is null,
+                "post-lockout grinding attempts must be refused with WindowClosed");
+        }
+    }
+    Require(mixedIssued == PairRequestStore.MaxWindowIssuances && store.GetWindowStatus().LockedOutByAnomaly &&
+        !store.GetWindowStatus().IsOpen && store.GetPending().Count == 0,
+        $"mixed 500-iteration SAS grinding attack must issue strictly {PairRequestStore.MaxWindowIssuances} Ns and lock out (issued={mixedIssued})");
+
     // 3A-S1 MITM forwarding regression: attacker with its own identity relays commit/ns/np verbatim.
+    store.OpenPairingWindow(TimeSpan.FromMinutes(10));
     using (var attackerIdentity = ProbeIdentity.CreateForPairing(IPAddress.Loopback))
     {
         var phoneNp = RandomNumberGenerator.GetBytes(32);
         var phoneCommit = Sha256(phoneNp);
-        var (_, victimTicket) = store.Create("受害手机", "harmonyos", "192.168.1.99", "inst-mitm", phoneCommit);
+        var (_, victimTicket) = store.Create("受害手机", "harmonyos", "192.168.1.99", "inst-mitm", phoneCommit, phoneSpki);
         Require(victimTicket is not null, "MITM forwarded commit accepted");
         var nsBytes = Convert.FromHexString(victimTicket!.NsHex);
         Require(store.Reveal(victimTicket.RequestId, victimTicket.PollToken,
@@ -661,49 +758,53 @@ static void RunPairRequestLimitTests()
             PairRevealOutcome.Revealed, "MITM forwarded reveal accepted");
         var serverSas = store.GetPending().Single(p => p.RequestId == victimTicket.RequestId).VerificationCode;
         var phoneSasOnAttackerCert = PairRequestStore.ComputeSasCode(attackerIdentity.CaDerBase64,
-            attackerIdentity.ServerPublicKeyPin, "inst-mitm", string.Empty, nsBytes, phoneNp);
+            attackerIdentity.ServerPublicKeyPin, "inst-mitm", phoneSpki, nsBytes, phoneNp);
         var phoneSasOnGenuineCert = PairRequestStore.ComputeSasCode(identity.CaDerBase64,
-            identity.ServerPublicKeyPin, "inst-mitm", string.Empty, nsBytes, phoneNp);
+            identity.ServerPublicKeyPin, "inst-mitm", phoneSpki, nsBytes, phoneNp);
         Require(serverSas == phoneSasOnGenuineCert && serverSas != phoneSasOnAttackerCert,
             "MITM relay with attacker certificate produces a mismatched 6-digit SAS code");
         Require(store.Reject(victimTicket.RequestId), "clean up MITM test request");
     }
 
-    // Tampered reveal nonce is rejected and invalidates the request.
+    // Tampered reveal nonce is rejected and removes the request immediately.
     {
-        var (_, tamperTicket) = store.Create("篡改手机", "harmonyos", "192.168.1.98", "inst-tamper", commitSample);
+        var (_, tamperTicket) = store.Create("篡改手机", "harmonyos", "192.168.1.98", "inst-tamper", commitSample, phoneSpki);
         var wrongNp = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         Require(store.Reveal(tamperTicket!.RequestId, tamperTicket.PollToken, wrongNp, identity.CaDerBase64,
             identity.ServerPublicKeyPin) == PairRevealOutcome.CommitMismatch, "mismatched reveal nonce rejected");
-        Require(store.Poll(tamperTicket.RequestId, tamperTicket.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
-            PairRequestStore.StatusRejected, "commit mismatch invalidates the request");
+        Require(store.Poll(tamperTicket.RequestId, tamperTicket.PollToken, NeverIssued, "server", "电脑").Outcome ==
+            PairPollOutcome.NotFound, "commit mismatch removes the request");
     }
 
-    Require(CreateAndReveal(store, "手机乙", "192.168.1.30", "inst-limit-b") is not null,
+    // Structural queue capacity & retention limits (isolated store with RequireExplicitWindow = false).
+    var capClock = new PairingTestClock();
+    var capStore = new PairRequestStore(capClock) { RequireExplicitWindow = false };
+    var capFirst = CreateAndReveal(capStore, "手机甲", "192.168.1.30", "inst-limit-a");
+    Require(CreateAndReveal(capStore, "手机乙", "192.168.1.30", "inst-limit-b") is not null,
         "a second phone behind the same address is accepted");
-    Require(store.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c", commitSample).Outcome ==
+    Require(capStore.Create("手机丙", "harmonyos", "192.168.1.30", "inst-limit-c", commitSample, phoneSpki).Outcome ==
         PairCreateOutcome.TooManyRequests, "a third pending request from one address is refused");
-    Require(CreateAndReveal(store, "手机丁", "192.168.1.31", "inst-limit-d") is not null,
+    Require(CreateAndReveal(capStore, "手机丁", "192.168.1.31", "inst-limit-d") is not null,
         "another address is not affected by the per-source limit");
 
-    for (var index = store.GetPending().Count; index < PairRequestStore.MaxPending; index++)
+    for (var index = capStore.GetPending().Count; index < PairRequestStore.MaxPending; index++)
     {
-        Require(CreateAndReveal(store, $"手机{index}", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
+        Require(CreateAndReveal(capStore, $"手机{index}", $"192.168.2.{index}", $"inst-limit-fill-{index}") is not null,
             "requests from distinct addresses fill the remaining slots");
     }
 
-    Require(store.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e", commitSample).Outcome ==
+    Require(capStore.Create("手机戊", "harmonyos", "192.168.3.1", "inst-limit-e", commitSample, phoneSpki).Outcome ==
         PairCreateOutcome.TooManyRequests, "the total number of pending requests stays capped");
 
-    Require(store.Reject(retry.RequestId), "pending request rejected");
-    clock.Advance(PairRequestStore.Lifetime + PairRequestStore.Retention - TimeSpan.FromSeconds(1));
-    Require(store.Poll(retry.RequestId, retry.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
+    Require(capStore.Reject(capFirst.RequestId), "pending request rejected");
+    capClock.Advance(PairRequestStore.Lifetime + PairRequestStore.Retention - TimeSpan.FromSeconds(1));
+    Require(capStore.Poll(capFirst.RequestId, capFirst.PollToken, NeverIssued, "server", "电脑").Response?.Status ==
         PairRequestStore.StatusRejected, "a finished request stays answerable during the retention period");
-    clock.Advance(TimeSpan.FromSeconds(2));
-    Require(store.Poll(retry.RequestId, retry.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
-        store.Poll(first.RequestId, first.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
-        store.GetPending().Count == 0,
+    capClock.Advance(TimeSpan.FromSeconds(2));
+    Require(capStore.Poll(capFirst.RequestId, capFirst.PollToken, NeverIssued, "server", "电脑").Outcome == PairPollOutcome.NotFound &&
+        capStore.GetPending().Count == 0,
         "requests are forgotten after the retention period");
+    _ = third;
 }
 
 static async Task RunPersistentTestsAsync(CancellationToken token)
@@ -727,10 +828,17 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         var pairing = new PairingSession(clock);
         var devices = new DeviceStore(stateDir);
         var pairRequests = new PairRequestStore(clock);
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var control = new ControlChannelHub();
         var shares = new ShareStore();
         using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir);
         using var authClient = new HttpClient(CreateHandler(identity.Authority));
+        using var firstPhoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var firstPhoneSpki = Convert.ToBase64String(firstPhoneKey.ExportSubjectPublicKeyInfo());
+        using var qrPhoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var qrPhoneSpki = Convert.ToBase64String(qrPhoneKey.ExportSubjectPublicKeyInfo());
+        using var victimPhoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var victimPhoneSpki = Convert.ToBase64String(victimPhoneKey.ExportSubjectPublicKeyInfo());
 
         Uri origin;
         WebApplication app;
@@ -767,7 +875,8 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         }
 
         async Task<(string RequestId, string PollToken, string ClientSas)> SubmitAndRevealSasAsync(
-            HttpClient targetClient, Uri targetOrigin, ProbeIdentity targetIdentity, string name, string instId)
+            HttpClient targetClient, Uri targetOrigin, ProbeIdentity targetIdentity, string name, string instId,
+            string clientSpki)
         {
             var np = RandomNumberGenerator.GetBytes(32);
             var commit = Sha256(np);
@@ -775,7 +884,14 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             var createResp = await SendAsync(targetClient, new HttpRequestMessage(HttpMethod.Post,
                 new Uri(targetOrigin, "/v1/pair/requests"))
             {
-                Content = JsonBody(new { clientName = name, platform = "harmonyos", clientInstanceId = instId, commit })
+                Content = JsonBody(new
+                {
+                    clientName = name,
+                    platform = "harmonyos",
+                    clientInstanceId = instId,
+                    commit,
+                    clientPublicKey = clientSpki
+                })
             }, token);
             Require(createResp.Status == HttpStatusCode.Created && Field(createResp.Body, "verificationCode") is null &&
                 Field(createResp.Body, "status") == PairRequestStore.StatusAwaitingReveal,
@@ -792,7 +908,7 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             Require(revealResp.Status == HttpStatusCode.OK && Field(revealResp.Body, "status") == "pending" &&
                 Field(revealResp.Body, "verificationCode") is null, "pair request reveal transitions to pending");
             var sas = PairRequestStore.ComputeSasCode(targetIdentity.CaDerBase64, targetIdentity.ServerPublicKeyPin,
-                instId, string.Empty, Convert.FromHexString(nsHex), np);
+                instId, clientSpki, Convert.FromHexString(nsHex), np);
             return (reqId, pToken, sas);
         }
 
@@ -811,7 +927,8 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         }
 
         // Pairing request: commit-reveal SAS, inspect pending, approve, idempotent poll before ack, scrub after ack.
-        var (requestId, pollToken, clientSas) = await SubmitAndRevealSasAsync(authClient, origin, identity, "测试手机", "inst-1");
+        var (requestId, pollToken, clientSas) = await SubmitAndRevealSasAsync(authClient, origin, identity, "测试手机",
+            "inst-1", firstPhoneSpki);
         var pendingEntry = pairRequests.GetPending().Single(p => p.RequestId == requestId);
         Require(pendingEntry.VerificationCode == clientSas && clientSas.Length == 6 && clientSas.All(char.IsAsciiDigit),
             "host and client independently derive identical 6-digit SAS code");
@@ -838,46 +955,109 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
 
         var approved = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         var approvedDeviceId = Field(approved.Body, "deviceId");
-        var approvedCredential = Field(approved.Body, "credential");
         Require(Field(approved.Body, "status") == "approved" && approvedDeviceId is { Length: 22 } &&
-            approvedCredential is { Length: 43 }, "approved poll returns credential");
+            Field(approved.Body, "credential") is null,
+            "approved asymmetric poll returns deviceId without symmetric credential");
         Require(Field(approved.Body, "serverId") == identity.ServerId && Field(approved.Body, "serverName") == "测试电脑",
             "approved poll carries server identity");
+        Require(devices.GetDevices().Count == 0,
+            "mutual confirmation: desktop approval + phone poll must not persist device before phone ack");
+        Require(pairRequests.GetPending().Any(p => p.RequestId == requestId && p.IsApprovedAwaitingPhone),
+            "approved request remains visible in awaiting-phone state until ack or cancel");
 
         // 3A-C9: retrying poll with the valid pollToken within ClaimWindow recovers lost response idempotently.
         var retryApproved = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         Require(Field(retryApproved.Body, "status") == "approved" &&
             Field(retryApproved.Body, "deviceId") == approvedDeviceId &&
-            Field(retryApproved.Body, "credential") == approvedCredential,
-            "3A-C9 retry poll within claim window returns same credential");
+            Field(retryApproved.Body, "credential") is null &&
+            devices.GetDevices().Count == 0,
+            "3A-C9 retry poll within claim window returns same candidate deviceId without persisting");
 
         var ackResp = await SendAsync(authClient, AckRequest(origin, requestId, pollToken), token);
-        Require(ackResp.Status == HttpStatusCode.OK && Field(ackResp.Body, "status") == "redeemed",
-            "ack scrubs plaintext credential");
+        Require(ackResp.Status == HttpStatusCode.OK && Field(ackResp.Body, "status") == "redeemed" &&
+            Field(ackResp.Body, "deviceId") == approvedDeviceId,
+            "ack marks pairing request redeemed and commits device record");
+        var retryAckResp = await SendAsync(authClient, AckRequest(origin, requestId, pollToken), token);
+        Require(retryAckResp.Status == HttpStatusCode.OK && Field(retryAckResp.Body, "deviceId") == approvedDeviceId &&
+            devices.GetDevices().Count == 1,
+            "retrying ack is idempotent and does not duplicate device entries");
 
         var redeemed = await SendAsync(authClient, PollRequest(origin, requestId, pollToken), token);
         Require(Field(redeemed.Body, "status") == "redeemed" && Field(redeemed.Body, "credential") is null &&
-            Field(redeemed.Body, "deviceId") == approvedDeviceId, "poll after ack does not replay credential");
+            Field(redeemed.Body, "deviceId") == approvedDeviceId, "poll after ack reports redeemed");
 
         Require(devices.GetDevices().Count == 1, "approved device persisted");
+        var approvedSessionToken = await IssueSessionTokenAsync(authClient, origin, identity, approvedDeviceId!,
+            firstPhoneKey, token);
 
-        // Authorized device can list offers; unauthorized credential rejected.
+        // Authorized device can list offers; unauthorized token rejected.
         var offers = await SendAsync(authClient, Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"),
-            approvedCredential!), token);
+            approvedSessionToken), token);
         Require(offers.Status == HttpStatusCode.OK, "approved device lists offers");
         var badCredential = await SendAsync(authClient, Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"),
-            approvedCredential + "x"), token);
-        Require(badCredential.Status == HttpStatusCode.Unauthorized, "wrong credential rejected");
+            approvedSessionToken + "x"), token);
+        Require(badCredential.Status == HttpStatusCode.Unauthorized, "wrong session token rejected");
+
+        // Mutual confirmation regression:
+        // 1) Desktop approves, then phone cancels -> neither side persists a paired device.
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
+        var (cancelAfterApproveId, cancelAfterApproveToken, _) = await SubmitAndRevealSasAsync(authClient, origin,
+            identity, "取消配对手机", "inst-cancel-after-approve", firstPhoneSpki);
+        Require(pairRequests.Approve(cancelAfterApproveId), "approve before phone cancel succeeds");
+        var polledBeforeCancel = await SendAsync(authClient,
+            PollRequest(origin, cancelAfterApproveId, cancelAfterApproveToken), token);
+        Require(Field(polledBeforeCancel.Body, "status") == "approved" && devices.GetDevices().Count == 1,
+            "polling approved request before phone decision does not add device to DeviceStore");
+        var forgedCancelMsg = new HttpRequestMessage(HttpMethod.Post,
+            new Uri(origin, $"/v1/pair/requests/{cancelAfterApproveId}/cancel"));
+        forgedCancelMsg.Headers.Add("X-Pair-Token", "wrong-token");
+        Require((await SendAsync(authClient, forgedCancelMsg, token)).Status == HttpStatusCode.Forbidden,
+            "cancel with wrong X-Pair-Token is forbidden");
+        var cancelMsg = new HttpRequestMessage(HttpMethod.Post,
+            new Uri(origin, $"/v1/pair/requests/{cancelAfterApproveId}/cancel"));
+        cancelMsg.Headers.Add("X-Pair-Token", cancelAfterApproveToken);
+        var cancelResp = await SendAsync(authClient, cancelMsg, token);
+        Require(cancelResp.Status == HttpStatusCode.OK && Field(cancelResp.Body, "status") == "cancelled",
+            "phone cancel transitions approved request to cancelled");
+        Require(!pairRequests.GetPending().Any(p => p.RequestId == cancelAfterApproveId),
+            "cancelled request immediately leaves pending banner list");
+        var ackAfterCancel = await SendAsync(authClient,
+            AckRequest(origin, cancelAfterApproveId, cancelAfterApproveToken), token);
+        Require(ackAfterCancel.Status == HttpStatusCode.Conflict && devices.GetDevices().Count == 1,
+            "ack after phone cancel is rejected and DeviceStore stays unchanged");
+
+        // 2) Desktop approves, then desktop withdraws before phone confirms -> DeviceStore stays unchanged.
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
+        var (withdrawId, withdrawToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity,
+            "被撤回手机", "inst-desktop-withdraw", firstPhoneSpki);
+        Require(pairRequests.Approve(withdrawId), "approve before desktop withdraw succeeds");
+        Require(pairRequests.Reject(withdrawId), "desktop withdraw while awaiting phone confirmation succeeds");
+        var ackAfterWithdraw = await SendAsync(authClient, AckRequest(origin, withdrawId, withdrawToken), token);
+        Require(ackAfterWithdraw.Status == HttpStatusCode.Conflict && devices.GetDevices().Count == 1,
+            "ack after desktop withdraw is rejected and DeviceStore stays unchanged");
+
+        // 3) Desktop approves, phone never confirms until ClaimWindow expires -> transitions to expired without persisting.
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
+        var (unclaimedId, unclaimedToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity,
+            "未确认超时手机", "inst-unclaimed-expire", firstPhoneSpki);
+        Require(pairRequests.Approve(unclaimedId), "approve before claim timeout succeeds");
+        clock.Advance(PairRequestStore.ClaimWindow + TimeSpan.FromSeconds(1));
+        var unclaimedPoll = await SendAsync(authClient, PollRequest(origin, unclaimedId, unclaimedToken), token);
+        Require(Field(unclaimedPoll.Body, "status") == "expired" && devices.GetDevices().Count == 1,
+            "unacknowledged approved request expires cleanly without persisting to DeviceStore");
 
         // Reject flow.
-        var (rejectId, rejectPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "被拒手机", "inst-2");
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
+        var (rejectId, rejectPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "被拒手机",
+            "inst-2", firstPhoneSpki);
         Require(pairRequests.Reject(rejectId), "reject succeeds");
         var rejected = await SendAsync(authClient, PollRequest(origin, rejectId, rejectPollToken), token);
         Require(Field(rejected.Body, "status") == "rejected" && Field(rejected.Body, "credential") is null,
             "rejected request reports rejected without credential");
 
         // Expired flow.
-        var (expireId, expirePollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "超时手机", "inst-3");
+        var (expireId, expirePollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "超时手机",
+            "inst-3", firstPhoneSpki);
         clock.Advance(PairRequestStore.Lifetime + TimeSpan.FromSeconds(1));
         var expired = await SendAsync(authClient, PollRequest(origin, expireId, expirePollToken), token);
         Require(Field(expired.Body, "status") == "expired", "expired request reports expired");
@@ -888,10 +1068,11 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         // ---- Second device via QR invitation path, multi-device + default switching ----
         var invitationToken = IssueInvitation(pairing, origin, identity);
         var redeemedPair = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/pair"))
-        { Content = JsonBody(new { token = invitationToken, clientName = "扫码手机" }) }, token);
-        Require(redeemedPair.Status == HttpStatusCode.Created, "QR invitation recorded into device store");
+        { Content = JsonBody(new { token = invitationToken, clientName = "扫码手机", clientPublicKey = qrPhoneSpki }) }, token);
+        Require(redeemedPair.Status == HttpStatusCode.Created && Field(redeemedPair.Body, "credential") is null,
+            "QR invitation recorded into device store without symmetric credential");
         var qrDeviceId = Field(redeemedPair.Body, "deviceId")!;
-        var qrCredential = Field(redeemedPair.Body, "credential")!;
+        var qrCredential = await IssueSessionTokenAsync(authClient, origin, identity, qrDeviceId, qrPhoneKey, token);
         Require(devices.GetDevices().Count == 2, "two devices after QR invitation");
 
         var pairedList = devices.GetDevices();
@@ -977,11 +1158,11 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
             var stillAuthorized = await SendAsync(authClient, Authorized(HttpMethod.Get,
                 new Uri(origin, "/v1/devices/self"), qrCredential), token);
             Require(stillAuthorized.Status == HttpStatusCode.OK,
-                "manual disconnect preserves stored pairing credential");
+                "manual disconnect preserves active session and stored pairing");
         }
 
         // ---- Revoke via HTTP DELETE closes active control socket and rejects HTTP ----
-        var survivorCredential = approvedCredential!;
+        var survivorCredential = approvedSessionToken;
         using (var revokeSocket = new ClientWebSocket())
         {
             revokeSocket.Options.SetRequestHeader("Authorization", $"Bearer {qrCredential}");
@@ -1006,35 +1187,39 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
 
             var afterRevoke = await SendAsync(authClient, Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"),
                 qrCredential), token);
-            Require(afterRevoke.Status == HttpStatusCode.Unauthorized, "revoked credential rejected");
+            Require(afterRevoke.Status == HttpStatusCode.Unauthorized, "revoked session token rejected");
         }
 
         Require(devices.GetDevices().Count == 1, "revoked device removed from store");
 
         // ---- Second device added, then it revokes itself via HTTP ----
-        var (victimId, victimPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "待撤销手机", "inst-4");
+        pairRequests.OpenPairingWindow();
+        var (victimId, victimPollToken, _) = await SubmitAndRevealSasAsync(authClient, origin, identity, "待撤销手机",
+            "inst-4", victimPhoneSpki);
         pairRequests.Approve(victimId);
         var victimApproved = await SendAsync(authClient, PollRequest(origin, victimId, victimPollToken), token);
         await SendAsync(authClient, AckRequest(origin, victimId, victimPollToken), token);
         var victimDeviceId = Field(victimApproved.Body, "deviceId")!;
+        var victimSessionToken = await IssueSessionTokenAsync(authClient, origin, identity, victimDeviceId,
+            victimPhoneKey, token);
         Require(devices.GetDevices().Count == 2, "victim device added before HTTP revoke");
 
         var victimSelfBefore = await SendAsync(authClient, Authorized(HttpMethod.Get,
-            new Uri(origin, "/v1/devices/self"), Field(victimApproved.Body, "credential")!), token);
+            new Uri(origin, "/v1/devices/self"), victimSessionToken), token);
         Require(victimSelfBefore.Status == HttpStatusCode.OK &&
             victimSelfBefore.Body.Contains(victimDeviceId), "GET /v1/devices/self returns current device");
 
         var victimDelete = await SendAsync(authClient, Authorized(HttpMethod.Delete,
-            new Uri(origin, $"/v1/devices/{victimDeviceId}"), Field(victimApproved.Body, "credential")!), token);
+            new Uri(origin, $"/v1/devices/{victimDeviceId}"), victimSessionToken), token);
         Require(victimDelete.Status == HttpStatusCode.OK, "authenticated DELETE revokes victim device");
         Require(devices.GetDevices().Count == 1, "victim device removed after HTTP revoke");
         var victimCredentialRejected = await SendAsync(authClient,
-            Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"), Field(victimApproved.Body, "credential")!), token);
-        Require(victimCredentialRejected.Status == HttpStatusCode.Unauthorized, "HTTP-revoked credential rejected");
+            Authorized(HttpMethod.Get, new Uri(origin, "/v1/offers"), victimSessionToken), token);
+        Require(victimCredentialRejected.Status == HttpStatusCode.Unauthorized, "HTTP-revoked session rejected");
 
         var victimSelfAfter = await SendAsync(authClient, Authorized(HttpMethod.Get,
-            new Uri(origin, "/v1/devices/self"), Field(victimApproved.Body, "credential")!), token);
-        Require(victimSelfAfter.Status == HttpStatusCode.Unauthorized, "GET /v1/devices/self rejects revoked credential");
+            new Uri(origin, "/v1/devices/self"), victimSessionToken), token);
+        Require(victimSelfAfter.Status == HttpStatusCode.Unauthorized, "GET /v1/devices/self rejects revoked session");
 
         var anonymousDelete = await SendAsync(authClient, new HttpRequestMessage(HttpMethod.Delete,
             new Uri(origin, $"/v1/devices/{victimDeviceId}")), token);
@@ -1043,11 +1228,12 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         await app.StopAsync(token);
         await app.DisposeAsync();
 
-        // ---- Restart: persisted survivor device authorizes without re-scanning ----
+        // ---- Restart: persisted survivor device authorizes via asymmetric challenge without re-pairing ----
         var restartedControl = new ControlChannelHub();
         var restartedShares = new ShareStore();
         var restartedDevices = new DeviceStore(stateDir);
         var restartedPairs = new PairRequestStore();
+        restartedPairs.OpenPairingWindow(TimeSpan.FromMinutes(10));
         await using (var restartedApp = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
         {
             Identity = identity,
@@ -1062,44 +1248,63 @@ static async Task RunPersistentTestsAsync(CancellationToken token)
         {
             await restartedApp.StartAsync(token);
             var restartedOrigin = new Uri(restartedApp.Urls.Single());
+            var restartedSurvivorToken = await IssueSessionTokenAsync(authClient, restartedOrigin, identity,
+                approvedDeviceId!, firstPhoneKey, token);
             var uploadBytes = "persistent upload fixture"u8.ToArray();
             var uploadHash = Sha256(uploadBytes);
-            var createdUpload = await CreateAsync(authClient, restartedOrigin, survivorCredential,
+            var createdUpload = await CreateAsync(authClient, restartedOrigin, restartedSurvivorToken,
                 RequestId(), "persistent.txt", uploadBytes.Length, uploadHash, token);
             Require(createdUpload.Status == HttpStatusCode.Created, "persisted device can create upload after restart");
             var uploadId = Field(createdUpload.Body, "uploadId")!;
-            var chunk = await PutChunkAsync(authClient, restartedOrigin, survivorCredential, uploadId, 0,
+            var chunk = await PutChunkAsync(authClient, restartedOrigin, restartedSurvivorToken, uploadId, 0,
                 uploadBytes, 0, uploadBytes.Length, token);
             Require(chunk.Status == HttpStatusCode.OK, "persisted device can upload after restart");
             var complete = await SendAsync(authClient, Authorized(HttpMethod.Post,
-                new Uri(restartedOrigin, $"/v1/uploads/{uploadId}/complete"), survivorCredential), token);
+                new Uri(restartedOrigin, $"/v1/uploads/{uploadId}/complete"), restartedSurvivorToken), token);
             Require(Field(complete.Body, "state") == "completed", "persisted device upload completes");
             Require(File.ReadAllBytes(Path.Combine(root, "inbox", "persistent.txt")).AsSpan().SequenceEqual(uploadBytes),
                 "persisted upload content matches");
 
+            using var dedupKey1 = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var dedupSpki1 = Convert.ToBase64String(dedupKey1.ExportSubjectPublicKeyInfo());
             var (dedupId1, dedupToken1, _) = await SubmitAndRevealSasAsync(authClient, restartedOrigin, identity,
-                "nova 14 Ultra #A8F2", "hm-dedup-instance-0001");
+                "nova 14 Ultra #A8F2", "hm-dedup-instance-0001", dedupSpki1);
             Require(restartedPairs.Approve(dedupId1), "first dedup pair request approved");
             var dedupPoll1 = await SendAsync(authClient, PollRequest(restartedOrigin, dedupId1, dedupToken1), token);
-            var dedupCred1 = Field(dedupPoll1.Body, "credential")!;
+            var dedupDevice1 = Field(dedupPoll1.Body, "deviceId")!;
+            Require((await SendAsync(authClient, AckRequest(restartedOrigin, dedupId1, dedupToken1), token)).Status ==
+                HttpStatusCode.OK, "first dedup pair request acknowledged");
+            var dedupCred1 = await IssueSessionTokenAsync(authClient, restartedOrigin, identity, dedupDevice1,
+                dedupKey1, token);
             Require(restartedDevices.GetDevices().Count == 2, "distinct clientInstanceId adds second device");
             Require(restartedDevices.GetPairedIdentifiers().Contains("hm-dedup-instance-0001"),
                 "paired identifiers include clientInstanceId");
 
+            restartedPairs.OpenPairingWindow(TimeSpan.FromMinutes(10));
+            using var dedupKey2 = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var dedupSpki2 = Convert.ToBase64String(dedupKey2.ExportSubjectPublicKeyInfo());
             var (dedupId2, dedupToken2, _) = await SubmitAndRevealSasAsync(authClient, restartedOrigin, identity,
-                "nova 14 Ultra #A8F2", "hm-dedup-instance-0001");
+                "nova 14 Ultra #A8F2", "hm-dedup-instance-0001", dedupSpki2);
             Require(restartedPairs.Approve(dedupId2), "second dedup pair request approved");
             var dedupPoll2 = await SendAsync(authClient, PollRequest(restartedOrigin, dedupId2, dedupToken2), token);
-            var dedupCred2 = Field(dedupPoll2.Body, "credential")!;
+            var dedupDevice2 = Field(dedupPoll2.Body, "deviceId")!;
+            var stillValidBeforeAck = await SendAsync(authClient, Authorized(HttpMethod.Get,
+                new Uri(restartedOrigin, "/v1/devices/self"), dedupCred1), token);
+            Require(stillValidBeforeAck.Status == HttpStatusCode.OK,
+                "existing pairing is not overwritten until phone sends mutual ack");
+            Require((await SendAsync(authClient, AckRequest(restartedOrigin, dedupId2, dedupToken2), token)).Status ==
+                HttpStatusCode.OK, "second dedup pair request acknowledged");
+            var dedupCred2 = await IssueSessionTokenAsync(authClient, restartedOrigin, identity, dedupDevice2,
+                dedupKey2, token);
             Require(restartedDevices.GetDevices().Count == 2,
                 "re-pairing same clientInstanceId replaces previous record in place");
             var staleSelf = await SendAsync(authClient, Authorized(HttpMethod.Get,
                 new Uri(restartedOrigin, "/v1/devices/self"), dedupCred1), token);
             Require(staleSelf.Status == HttpStatusCode.Unauthorized,
-                "replaced device credential immediately invalidated");
+                "replaced device session immediately invalidated");
             var freshSelf = await SendAsync(authClient, Authorized(HttpMethod.Get,
                 new Uri(restartedOrigin, "/v1/devices/self"), dedupCred2), token);
-            Require(freshSelf.Status == HttpStatusCode.OK, "new credential for same clientInstanceId succeeds");
+            Require(freshSelf.Status == HttpStatusCode.OK, "new session for same clientInstanceId succeeds");
 
             // 3A-C7: an offline legacy device without clientInstanceId at a given IP is NOT deleted when a
             // different phone happens to reuse that same DHCP IP address.
@@ -1139,10 +1344,12 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
 {
     var root = Directory.CreateTempSubdirectory("hcl-regress-").FullName;
     var stateDir = Path.Combine(root, "state");
+    var allocatedKeys = new List<ECDsa>();
     try
     {
         var devices = new DeviceStore(stateDir);
         var pairRequests = new PairRequestStore();
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var control = new ControlChannelHub();
         var shares = new ShareStore();
         using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir);
@@ -1163,14 +1370,27 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
         var origin = new Uri(app.Urls.Single());
         var controlUri = new UriBuilder(origin) { Scheme = "wss", Path = "/v1/control" }.Uri;
 
-        async Task<(string DeviceId, string Credential)> PairAsync(string name, string instanceId)
+        async Task<(string DeviceId, string Credential, ECDsa Key)> PairAsync(string name, string instanceId)
         {
+            pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
+            var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            allocatedKeys.Add(key);
+            var spki = Convert.ToBase64String(key.ExportSubjectPublicKeyInfo());
             var np = RandomNumberGenerator.GetBytes(32);
             var commit = Sha256(np);
             var npHex = Convert.ToHexString(np).ToLowerInvariant();
             var created = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post,
                 new Uri(origin, "/v1/pair/requests"))
-            { Content = JsonBody(new { clientName = name, platform = "harmonyos", clientInstanceId = instanceId, commit }) }, token);
+            {
+                Content = JsonBody(new
+                {
+                    clientName = name,
+                    platform = "harmonyos",
+                    clientInstanceId = instanceId,
+                    commit,
+                    clientPublicKey = spki
+                })
+            }, token);
             Require(created.Status == HttpStatusCode.Created, $"pair request for {name}");
             var requestId = Field(created.Body, "requestId")!;
             var pToken = Field(created.Body, "pollToken")!;
@@ -1186,7 +1406,9 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
             var ackMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{requestId}/ack"));
             ackMsg.Headers.Add("X-Pair-Token", pToken);
             await SendAsync(client, ackMsg, token);
-            return (Field(polled.Body, "deviceId")!, Field(polled.Body, "credential")!);
+            var pairedId = Field(polled.Body, "deviceId")!;
+            var sessionToken = await IssueSessionTokenAsync(client, origin, identity, pairedId, key, token);
+            return (pairedId, sessionToken, key);
         }
 
         async Task<ClientWebSocket> OpenControlAsync(string credential)
@@ -1265,9 +1487,12 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
         }
 
         // ---- hello records a missing client instance id once ----
-        var legacy = devices.AddDevice("旧版手机", "harmonyos", null)
+        using var legacyKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var legacySpki = Convert.ToBase64String(legacyKey.ExportSubjectPublicKeyInfo());
+        var legacy = devices.AddDevice("旧版手机", "harmonyos", null, clientInstanceId: null, publicKeySpki: legacySpki)
             ?? throw new InvalidOperationException("Failed: legacy device added without a client instance id");
-        using (var legacySocket = await OpenControlAsync(legacy.Credential))
+        var legacySessionToken = await IssueSessionTokenAsync(client, origin, identity, legacy.DeviceId, legacyKey, token);
+        using (var legacySocket = await OpenControlAsync(legacySessionToken))
         {
             await legacySocket.SendAsync(Encoding.UTF8.GetBytes(
                     "{\"type\":\"hello\",\"deviceName\":\"旧版手机\",\"clientInstanceId\":\"inst-regress-legacy\"}"),
@@ -1326,10 +1551,12 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
             await idleApp.StartAsync(token);
             var idleOrigin = new Uri(idleApp.Urls.Single());
             var idleControlUri = new UriBuilder(idleOrigin) { Scheme = "wss", Path = "/v1/control" }.Uri;
+            var idlePhoneToken = await IssueSessionTokenAsync(client, idleOrigin, identity, phone.DeviceId, phone.Key, token);
+            var idleOtherToken = await IssueSessionTokenAsync(client, idleOrigin, identity, other.DeviceId, other.Key, token);
 
             using (var silentClient = new ClientWebSocket())
             {
-                silentClient.Options.SetRequestHeader("Authorization", $"Bearer {phone.Credential}");
+                silentClient.Options.SetRequestHeader("Authorization", $"Bearer {idlePhoneToken}");
                 await silentClient.ConnectAsync(idleControlUri, invoker, token);
                 Require((await ReceiveJsonAsync(silentClient, token)).GetProperty("type").GetString() == "hello",
                     "3A-C5 silent client receives hello");
@@ -1344,7 +1571,7 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
             // 3A-C8: revoking a peer that never replies with a WebSocket close handshake still tears down promptly.
             using (var uncooperative = new ClientWebSocket())
             {
-                uncooperative.Options.SetRequestHeader("Authorization", $"Bearer {other.Credential}");
+                uncooperative.Options.SetRequestHeader("Authorization", $"Bearer {idleOtherToken}");
                 await uncooperative.ConnectAsync(idleControlUri, invoker, token);
                 await ReceiveJsonAsync(uncooperative, token);
                 Require(idleControl.IsOnline(other.DeviceId), "3A-C8 uncooperative peer online before revoke");
@@ -1362,6 +1589,11 @@ static async Task RunPersistentHostRegressionTestsAsync(CancellationToken token)
     }
     finally
     {
+        foreach (var key in allocatedKeys)
+        {
+            key.Dispose();
+        }
+
         try
         {
             Directory.Delete(root, true);
@@ -1797,6 +2029,7 @@ static async Task RunAsymmetricAuthAndTicketTestsAsync(CancellationToken token)
         using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, clock);
         var devices = new DeviceStore(stateDir, clock);
         var pairRequests = new PairRequestStore(clock);
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var control = new ControlChannelHub();
         using var shares = new ShareStore();
         var pairing = new PairingSession(clock);
@@ -1918,14 +2151,15 @@ static async Task RunAsymmetricAuthAndTicketTestsAsync(CancellationToken token)
             }, token);
             Require(badSess.Status == HttpStatusCode.Unauthorized, "B-S1: wrong private key signature rejected");
 
-            // Replaying the consumed challenge with the real key must also fail (single-use challenge).
+            // Replaying the consumed challenge with the real key must also fail (single-use challenge -> 409 challenge_expired).
             var realSigOnConsumed = Convert.ToBase64String(phoneKey.SignData(cliTranscript, HashAlgorithmName.SHA256,
                 DSASignatureFormat.Rfc3279DerSequence));
             var replaySess = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
             {
                 Content = JsonBody(new { challengeId, deviceId, signature = realSigOnConsumed })
             }, token);
-            Require(replaySess.Status == HttpStatusCode.Unauthorized, "B-S1: consumed challenge cannot be replayed");
+            Require(replaySess.Status == HttpStatusCode.Conflict && Code(replaySess.Body) == "challenge_expired",
+                "B-S1: consumed challenge cannot be replayed");
         }
 
         // Fresh challenge signed with the real device key mints sessionToken + single-use wsTicket.
@@ -1947,12 +2181,13 @@ static async Task RunAsymmetricAuthAndTicketTestsAsync(CancellationToken token)
         var sessionToken = Field(sessResp.Body, "sessionToken")!;
         var wsTicket = Field(sessResp.Body, "wsTicket")!;
 
-        // Replaying the same valid signature + challengeId a second time is rejected.
+        // Replaying the same valid signature + challengeId a second time is rejected as 409 challenge_expired.
         var replayValid = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
         {
             Content = JsonBody(new { challengeId = challengeId2, deviceId, signature = realSig })
         }, token);
-        Require(replayValid.Status == HttpStatusCode.Unauthorized, "B-S1: challenge replay after success rejected");
+        Require(replayValid.Status == HttpStatusCode.Conflict && Code(replayValid.Body) == "challenge_expired",
+            "B-S1: challenge replay after success rejected");
 
         // Short-lived sessionToken authenticates /v1/devices/self.
         var selfResp = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/devices/self"), sessionToken), token);
@@ -2093,6 +2328,7 @@ static async Task RunBatch5SecurityBoundaryTestsAsync(CancellationToken token)
         using var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir, clock);
         var devices = new DeviceStore(stateDir, clock);
         var pairRequests = new PairRequestStore(clock);
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
         var control = new ControlChannelHub();
         using var shares = new ShareStore();
         var pairing = new PairingSession(clock) { RequireOperatorApproval = true };
@@ -2174,10 +2410,12 @@ static async Task RunBatch5SecurityBoundaryTestsAsync(CancellationToken token)
             Field(okPoll.Body, "credential") is null, "B-S2: approved asymmetric QR poll returns approved without plaintext credential");
 
         // Operator rejection path.
+        using var strangerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var strangerSpki = Convert.ToBase64String(strangerKey.ExportSubjectPublicKeyInfo());
         var qrJson2 = pairing.Issue(origin.ToString().TrimEnd('/'), identity.CaDerBase64, identity.ServerPublicKeyPin)!;
         var redeem2 = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/pair"))
         {
-            Content = JsonBody(new { token = Field(qrJson2, "token")!, clientName = "陌生偷拍手机" })
+            Content = JsonBody(new { token = Field(qrJson2, "token")!, clientName = "陌生偷拍手机", clientPublicKey = strangerSpki })
         }, token);
         var redId2 = Field(redeem2.Body, "redemptionId")!;
         var pollTok2 = Field(redeem2.Body, "pollToken")!;
@@ -2524,8 +2762,9 @@ static async Task RunBatch6TransferIoAndRecoveryTestsAsync(CancellationToken tok
         using var p7Identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, p7State, p7Clock);
         var p7Devices = new DeviceStore(p7State, p7Clock);
         var p7DeviceId = RequestId();
-        var p7Credential = RequestId() + RequestId();
-        Require(p7Devices.RecordDevice(p7DeviceId, p7Credential, "P7-Phone", "harmonyos", "127.0.0.1", "inst-p7"),
+        using var p7Key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var p7Spki = Convert.ToBase64String(p7Key.ExportSubjectPublicKeyInfo());
+        Require(p7Devices.RecordDevice(p7DeviceId, null, "P7-Phone", "harmonyos", "127.0.0.1", "inst-p7", p7Spki),
             "B-P7: record test device");
         using var shares = new ShareStore();
         await shares.PublishAsync(shareSource, token);
@@ -2548,6 +2787,7 @@ static async Task RunBatch6TransferIoAndRecoveryTestsAsync(CancellationToken tok
         await app.StartAsync(token);
         var p7Origin = new Uri(app.Urls.Single());
         using var client = new HttpClient(CreateHandler(p7Identity.Authority));
+        var p7Credential = await IssueSessionTokenAsync(client, p7Origin, p7Identity, p7DeviceId, p7Key, token);
 
         var listResp = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(p7Origin, "/v1/offers"), p7Credential), token);
         Require(listResp.Status == HttpStatusCode.OK, "B-P7: list offers succeeds");
@@ -2587,6 +2827,382 @@ static async Task RunBatch6TransferIoAndRecoveryTestsAsync(CancellationToken tok
     {
         Directory.Delete(p7Root, recursive: true);
     }
+}
+
+static async Task RunP1SpikeSupportTestsAsync(CancellationToken token)
+{
+    using var identityA = ProbeIdentity.Create(IPAddress.Loopback);
+    using var identityB = ProbeIdentity.Create(IPAddress.Loopback);
+    var tracker = new ProbeConnectionTracker();
+    await using var app = ProbeHost.BuildTrustMatrixProbe(IPAddress.Loopback, 0, identityA.ServerCertificate,
+        identityA.ServerPublicKeyPin, tracker);
+    await app.StartAsync(token);
+    var origin = new Uri(app.Urls.Single());
+
+    async Task<(long Tcp, long Http)> StatsAsync(HttpClient target)
+    {
+        using var document = JsonDocument.Parse(
+            await target.GetStringAsync(new Uri(origin, "/v1/probe/conn-stats"), token));
+        var root = document.RootElement;
+        Require(root.GetProperty("status").GetString() == "ok" &&
+            root.GetProperty("protocolVersion").GetInt32() == 1 &&
+            root.GetProperty("serverPin").GetString() == identityA.ServerPublicKeyPin, "conn-stats schema");
+        return (root.GetProperty("tcpConnections").GetInt64(), root.GetProperty("httpRequests").GetInt64());
+    }
+
+    using (var shared = new HttpClient(CreateHandler(identityA.Authority)))
+    {
+        var first = await StatsAsync(shared);
+        var second = await StatsAsync(shared);
+        var third = await StatsAsync(shared);
+        Require(second.Tcp == 1 && third.Tcp == 1, "one TCP connection is reused across sequential requests");
+        Require(first.Http == 1 && second.Http == 2 && third.Http == 3, "HTTP requests are counted per call");
+    }
+
+    using (var fresh = new HttpClient(CreateHandler(identityA.Authority)))
+    {
+        var afterFresh = await StatsAsync(fresh);
+        Require(afterFresh.Tcp == 2, "a second client handler opens a new TCP connection");
+    }
+
+    using (var untrusted = new HttpClient(CreateHandler(identityB.Authority)))
+    {
+        await RejectTlsAsync(() => untrusted.GetStringAsync(new Uri(origin, "/v1/health"), token),
+            "P1 trust matrix: client trusting a different CA is rejected");
+    }
+
+    var split = MediaFoundationH264.SplitAccessUnits(H264DecoderTests.CombinedAnnexB());
+    Require(split.Count >= 2 && split.All(unit => unit.AsSpan(0, 4).SequenceEqual(new byte[] { 0, 0, 0, 1 })),
+        "Annex B stream splits into self-contained access units with start codes preserved");
+
+    if (OperatingSystem.IsWindows())
+    {
+        var bmpRoot = Directory.CreateTempSubdirectory("hcl-p1-bmp-").FullName;
+        try
+        {
+            var bmpPath = Path.Combine(bmpRoot, "first-frame.bmp");
+            var inspection = MediaFoundationH264.InspectAnnexBStream(H264DecoderTests.CombinedAnnexB(), 60, bmpPath);
+            Require(inspection.DecodedFrameCount >= 2 && inspection.SpsCount >= 1 && inspection.PpsCount >= 1 &&
+                inspection.IdrCount >= 1 && inspection.HasNonZeroLuma, "stream inspection summary");
+            Require(new FileInfo(bmpPath) is { Exists: true, Length: > 54 }, "exported BMP has a header and pixels");
+            await using var bmp = File.OpenRead(bmpPath);
+            var header = new byte[2];
+            Require(await bmp.ReadAsync(header, token) == 2 && header[0] == (byte)'B' && header[1] == (byte)'M',
+                "exported BMP starts with the BM signature");
+        }
+        finally
+        {
+            Directory.Delete(bmpRoot, recursive: true);
+        }
+    }
+    else
+    {
+        Console.WriteLine("SKIP: Media Foundation stream inspection requires Windows.");
+    }
+
+    await app.StopAsync(token);
+}
+
+static async Task RunP2TrustAndConnectionTestsAsync(CancellationToken token)
+{
+    // ---- Hardware root tier: TPM 2.0 when available, DPAPI otherwise; identity survives reload ----
+    var identityRoot = Directory.CreateTempSubdirectory("hcl-p2-identity-").FullName;
+    var stateDir = Path.Combine(identityRoot, "state");
+    try
+    {
+        string serverId;
+        string caDer;
+        using (var hardwareIdentity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir,
+                   preferHardwareRoot: true))
+        {
+            Require(hardwareIdentity.KeyStorageTier is ProbeIdentity.TierTpm2 or ProbeIdentity.TierDpapi,
+                $"hardware root reports a persistent tier (got {hardwareIdentity.KeyStorageTier})");
+            serverId = hardwareIdentity.ServerId;
+            caDer = hardwareIdentity.CaDerBase64;
+        }
+
+        using (var reloaded = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, stateDir,
+                   preferHardwareRoot: true))
+        {
+            Require(reloaded.ServerId == serverId && reloaded.CaDerBase64 == caDer,
+                "hardware root identity survives reload with the same ServerId and CA");
+        }
+
+        using (var oneShot = ProbeIdentity.Create(IPAddress.Loopback))
+        {
+            Require(oneShot.KeyStorageTier == ProbeIdentity.TierEphemeral,
+                "one-shot identity reports the ephemeral tier");
+        }
+    }
+    finally
+    {
+        ProbeIdentity.TryDeletePersistentHardwareKey(stateDir);
+        try
+        {
+            Directory.Delete(identityRoot, recursive: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    // ---- Build a persistent host and pair a phone that reports HUKS TEE key storage ----
+    var hostRoot = Directory.CreateTempSubdirectory("hcl-p2-host-").FullName;
+    var hostState = Path.Combine(hostRoot, "state");
+    ProbeIdentity? persistentIdentity = null;
+    try
+    {
+        var identity = ProbeIdentity.CreateOrLoadPersistent(IPAddress.Loopback, hostState,
+            preferHardwareRoot: true);
+        persistentIdentity = identity;
+        var devices = new DeviceStore(hostState);
+        var pairRequests = new PairRequestStore();
+        pairRequests.OpenPairingWindow(TimeSpan.FromMinutes(10));
+        var control = new ControlChannelHub();
+        using var shares = new ShareStore();
+        var sessions = new DeviceSessionAuth();
+
+        await using var app = ProbeHost.BuildForPersistent(IPAddress.Loopback, 0, new HostContext
+        {
+            Identity = identity,
+            DeviceName = "P2 信任测试电脑",
+            Devices = devices,
+            PairRequests = pairRequests,
+            Control = control,
+            Shares = shares,
+            StorageRoot = hostRoot,
+            Sessions = sessions
+        });
+        await app.StartAsync(token);
+        var origin = new Uri(app.Urls.Single());
+        using var client = new HttpClient(CreateHandler(identity.Authority));
+
+        using var phoneKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var phoneSpki = Convert.ToBase64String(phoneKey.ExportSubjectPublicKeyInfo());
+        var np = RandomNumberGenerator.GetBytes(32);
+        var npHex = Convert.ToHexString(np).ToLowerInvariant();
+        var created = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post,
+            new Uri(origin, "/v1/pair/requests"))
+        {
+            Content = JsonBody(new
+            {
+                clientName = "HUKS 手机",
+                platform = "harmonyos",
+                clientInstanceId = "p2-huks-inst-1",
+                commit = Sha256(np),
+                clientPublicKey = phoneSpki,
+                clientKeyTier = "huks_tee"
+            })
+        }, token);
+        Require(created.Status == HttpStatusCode.Created, "P2: asymmetric pair request with keyTier created");
+        var reqId = Field(created.Body, "requestId")!;
+        var nsHex = Field(created.Body, "ns")!;
+        var pollToken = Field(created.Body, "pollToken")!;
+
+        var revealMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{reqId}/reveal"))
+        {
+            Content = JsonBody(new { np = npHex })
+        };
+        revealMsg.Headers.Add("X-Pair-Token", pollToken);
+        Require((await SendAsync(client, revealMsg, token)).Status == HttpStatusCode.OK,
+            "P2: pair request reveal accepted");
+        Require(pairRequests.Approve(reqId), "P2: operator approves pair request");
+
+        var pollMsg = new HttpRequestMessage(HttpMethod.Get, new Uri(origin, $"/v1/pair/requests/{reqId}"));
+        pollMsg.Headers.Add("X-Pair-Token", pollToken);
+        var polled = await SendAsync(client, pollMsg, token);
+        var deviceId = Field(polled.Body, "deviceId")!;
+        Require(polled.Status == HttpStatusCode.OK && Field(polled.Body, "status") == "approved",
+            "P2: approved poll returns candidate device id");
+        Require(devices.GetDevice(deviceId) is null,
+            "P2: candidate device is not persisted before phone ack");
+        var p2AckMsg = new HttpRequestMessage(HttpMethod.Post, new Uri(origin, $"/v1/pair/requests/{reqId}/ack"));
+        p2AckMsg.Headers.Add("X-Pair-Token", pollToken);
+        Require((await SendAsync(client, p2AckMsg, token)).Status == HttpStatusCode.OK,
+            "P2: phone ack commits approved pair request");
+        Require(devices.GetDevice(deviceId)?.KeyTier == DeviceStore.KeyTierHuksTee,
+            "P2: stored device keeps the reported huks_tee key tier");
+
+        using (var discoverDenied = JsonDocument.Parse(
+                   await client.GetStringAsync(new Uri(origin, "/v1/discover/info"), token)))
+        {
+            Require(discoverDenied.RootElement.GetProperty("serverKeyTier").GetString() ==
+                    identity.KeyStorageTier, "P2: discover info exposes the server key tier");
+        }
+
+        // Challenge / session so a bearer token exists for authenticated endpoints.
+        var clientNonce = RandomNumberGenerator.GetBytes(32);
+        var clientNonceHex = Convert.ToHexString(clientNonce).ToLowerInvariant();
+        var chal = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/challenge"))
+        {
+            Content = JsonBody(new { deviceId, clientNonce = clientNonceHex })
+        }, token);
+        Require(chal.Status == HttpStatusCode.OK &&
+            Field(chal.Body, "serverKeyTier") == identity.KeyStorageTier,
+            "P2: challenge response exposes the server key tier");
+        var challengeId = Field(chal.Body, "challengeId")!;
+        var serverNonce = Convert.FromHexString(Field(chal.Body, "serverNonce")!);
+        var transcript = DeviceSessionAuth.BuildClientChallengeTranscript(deviceId, clientNonce, serverNonce,
+            Convert.FromBase64String(identity.ServerPublicKeyPin));
+        var signature = Convert.ToBase64String(phoneKey.SignData(transcript, HashAlgorithmName.SHA256,
+            DSASignatureFormat.Rfc3279DerSequence));
+        var session = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+        {
+            Content = JsonBody(new { challengeId, deviceId, signature })
+        }, token);
+        Require(session.Status == HttpStatusCode.OK, "P2: device signature mints a session");
+        var sessionToken = Field(session.Body, "sessionToken")!;
+
+        var selfResp = await SendAsync(client, Authorized(HttpMethod.Get, new Uri(origin, "/v1/devices/self"),
+            sessionToken), token);
+        Require(selfResp.Status == HttpStatusCode.OK &&
+            Field(selfResp.Body, "serverKeyTier") == identity.KeyStorageTier &&
+            Field(selfResp.Body, "clientKeyTier") == DeviceStore.KeyTierHuksTee,
+            "P2: /v1/devices/self reports server and client key tiers");
+
+        // ---- Connection accounting: pooled reuse vs short-lived connections ----
+        async Task<(long Tcp, long Http, string? Tier)> StatsAsync(HttpClient target, string bearer)
+        {
+            var resp = await SendAsync(target, Authorized(HttpMethod.Get,
+                new Uri(origin, "/v1/diagnostics/conn-stats"), bearer), token);
+            Require(resp.Status == HttpStatusCode.OK, "P2: diagnostics conn-stats authorized");
+            using var document = JsonDocument.Parse(resp.Body);
+            var root = document.RootElement;
+            return (root.GetProperty("tcpConnections").GetInt64(),
+                root.GetProperty("httpRequests").GetInt64(),
+                root.GetProperty("serverKeyTier").GetString());
+        }
+
+        using (var pooled = new HttpClient(CreateHandler(identity.Authority)))
+        {
+            var baseline = await StatsAsync(pooled, sessionToken);
+            Require(baseline.Tier == identity.KeyStorageTier, "P2: conn-stats server key tier");
+            for (var i = 0; i < 5; i++)
+            {
+                await StatsAsync(pooled, sessionToken);
+            }
+
+            var afterPooled = await StatsAsync(pooled, sessionToken);
+            Require(afterPooled.Tcp == baseline.Tcp,
+                $"P2: pooled requests reuse one TCP connection (before {baseline.Tcp}, after {afterPooled.Tcp})");
+            Require(afterPooled.Http - baseline.Http == 6,
+                $"P2: each pooled request counts one HTTP request (delta {afterPooled.Http - baseline.Http})");
+
+            var beforeClose = afterPooled.Tcp;
+            for (var i = 0; i < 3; i++)
+            {
+                using var closeRequest = Authorized(HttpMethod.Get,
+                    new Uri(origin, "/v1/diagnostics/conn-stats"), sessionToken);
+                closeRequest.Headers.ConnectionClose = true;
+                using var closeResponse = await pooled.SendAsync(closeRequest, token);
+                Require(closeResponse.StatusCode == HttpStatusCode.OK, "P2: short-lived conn-stats succeeds");
+            }
+
+            var afterClose = await StatsAsync(pooled, sessionToken);
+            Require(afterClose.Tcp - beforeClose >= 2,
+                $"P2: closed connections open new TCP sockets (delta {afterClose.Tcp - beforeClose})");
+        }
+
+        // ---- X-Chunk-Sha256 enforcement on the HTTP upload path ----
+        var chunkData = RandomNumberGenerator.GetBytes(4096);
+        var uploadCreate = await SendAsync(client, Authorized(HttpMethod.Post, new Uri(origin, "/v1/uploads"),
+            sessionToken, JsonBody(new
+            {
+                requestId = RequestId(),
+                fileName = "p2-chunk.bin",
+                size = chunkData.Length,
+                sha256 = Sha256(chunkData)
+            })), token);
+        Require(uploadCreate.Status == HttpStatusCode.Created, "P2: upload created");
+        var uploadId = Field(uploadCreate.Body, "uploadId")!;
+
+        var wrongChunk = new ByteArrayContent(chunkData, 0, chunkData.Length);
+        wrongChunk.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        var wrongRequest = Authorized(HttpMethod.Put, new Uri(origin, $"/v1/uploads/{uploadId}/chunks/0"),
+            sessionToken, wrongChunk);
+        wrongRequest.Headers.Add("X-Chunk-Sha256", Sha256([0, 1, 2, 3]));
+        var wrongPut = await SendAsync(client, wrongRequest, token);
+        Require(wrongPut.Status == HttpStatusCode.UnprocessableEntity &&
+            Code(wrongPut.Body) == "chunk_integrity_check_failed",
+            $"P2: wrong X-Chunk-Sha256 rejected ({(int)wrongPut.Status} {wrongPut.Body})");
+
+        var rightChunk = new ByteArrayContent(chunkData, 0, chunkData.Length);
+        rightChunk.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+        var rightRequest = Authorized(HttpMethod.Put, new Uri(origin, $"/v1/uploads/{uploadId}/chunks/0"),
+            sessionToken, rightChunk);
+        rightRequest.Headers.Add("X-Chunk-Sha256", Sha256(chunkData));
+        var rightPut = await SendAsync(client, rightRequest, token);
+        Require(rightPut.Status == HttpStatusCode.OK, "P2: matching X-Chunk-Sha256 accepted");
+
+        // Cancel the completed chunk upload so a fresh transfer can start for the purge check.
+        Require((await SendAsync(client, Authorized(HttpMethod.Delete, new Uri(origin, $"/v1/uploads/{uploadId}"),
+            sessionToken), token)).Status == HttpStatusCode.OK, "P2: cancel first upload releases the slot");
+
+        // A second device owns an incomplete upload; revoking it purges that device's partial data.
+        using var victimKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var victimSpki = Convert.ToBase64String(victimKey.ExportSubjectPublicKeyInfo());
+        var victim = devices.AddDevice("待撤销手机", "harmonyos", null, "p2-victim-inst", victimSpki) ??
+                     throw new InvalidOperationException("P2: second device add failed");
+        var victimSessionToken = await IssueSessionTokenAsync(client, origin, identity, victim.DeviceId, victimKey, token);
+        var victimData = RandomNumberGenerator.GetBytes(1024);
+        var victimCreate = await SendAsync(client, Authorized(HttpMethod.Post, new Uri(origin, "/v1/uploads"),
+            victimSessionToken, JsonBody(new
+            {
+                requestId = RequestId(),
+                fileName = "p2-victim.bin",
+                size = victimData.Length,
+                sha256 = Sha256(victimData)
+            })), token);
+        Require(victimCreate.Status == HttpStatusCode.Created, "P2: victim upload created");
+        var victimUploadId = Field(victimCreate.Body, "uploadId")!;
+        Require(Directory.Exists(Path.Combine(hostRoot, "uploads", victimUploadId)),
+            "P2: victim incomplete upload directory present before revoke");
+
+        var revokeResp = await SendAsync(client, Authorized(HttpMethod.Delete,
+            new Uri(origin, $"/v1/devices/{victim.DeviceId}"), victimSessionToken), token);
+        Require(revokeResp.Status == HttpStatusCode.OK, "P2: victim revokes itself");
+        Require(!Directory.Exists(Path.Combine(hostRoot, "uploads", victimUploadId)),
+            "P2: revoking a device purges its incomplete upload");
+
+        await app.StopAsync(token);
+        devices.Dispose();
+    }
+    finally
+    {
+        persistentIdentity?.Dispose();
+        ProbeIdentity.TryDeletePersistentHardwareKey(hostState);
+        try
+        {
+            Directory.Delete(hostRoot, recursive: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+}
+
+static async Task<string> IssueSessionTokenAsync(HttpClient client, Uri origin, ProbeIdentity identity,
+    string deviceId, ECDsa deviceKey, CancellationToken token)
+{
+    var clientNonce = RandomNumberGenerator.GetBytes(32);
+    var clientNonceHex = Convert.ToHexString(clientNonce).ToLowerInvariant();
+    var chal = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/challenge"))
+    {
+        Content = JsonBody(new { deviceId, clientNonce = clientNonceHex })
+    }, token);
+    Require(chal.Status == HttpStatusCode.OK, $"challenge for {deviceId} ({(int)chal.Status} {chal.Body})");
+    var challengeId = Field(chal.Body, "challengeId")!;
+    var serverNonce = Convert.FromHexString(Field(chal.Body, "serverNonce")!);
+    var transcript = DeviceSessionAuth.BuildClientChallengeTranscript(deviceId, clientNonce, serverNonce,
+        Convert.FromBase64String(identity.ServerPublicKeyPin));
+    var signature = Convert.ToBase64String(deviceKey.SignData(transcript, HashAlgorithmName.SHA256,
+        DSASignatureFormat.Rfc3279DerSequence));
+    var session = await SendAsync(client, new HttpRequestMessage(HttpMethod.Post, new Uri(origin, "/v1/auth/session"))
+    {
+        Content = JsonBody(new { challengeId, deviceId, signature })
+    }, token);
+    Require(session.Status == HttpStatusCode.OK, $"session exchange for {deviceId} ({(int)session.Status} {session.Body})");
+    return Field(session.Body, "sessionToken")!;
 }
 
 static Task<(HttpStatusCode Status, string Body)> PutChunkAsync(HttpClient client, Uri origin, string bearer,
@@ -2687,4 +3303,5 @@ sealed class BlockingChunkStream(byte[] payload) : Stream
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
     public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
 }
