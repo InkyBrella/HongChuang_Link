@@ -20,13 +20,14 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- 顶部全局工作栏：遵循系统浅色/深色与高对比度主题 -->
-        <Border Grid.Row="0"
+        <!-- 顶部全局工作栏：雪灰星河蓝过渡 + 居中实况胶囊状态条 -->
+        <Border x:Name="TopChromeBorder"
+                Grid.Row="0"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="0,0,0,1"
-                Padding="20,12">
-            <Grid ColumnSpacing="12">
+                Padding="22,12">
+            <Grid ColumnSpacing="14">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
@@ -35,28 +36,47 @@
                 </Grid.ColumnDefinitions>
 
                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                    <Image x:Name="BrandLogoImage"
-                           Width="28"
-                           Height="28"
-                           Stretch="Uniform"
-                           VerticalAlignment="Center"
-                           AutomationProperties.Name="鸿窗互联应用图标" />
+                    <Border CornerRadius="8">
+                        <Image x:Name="BrandLogoImage"
+                               Width="30"
+                               Height="30"
+                               Stretch="Uniform"
+                               VerticalAlignment="Center"
+                               AutomationProperties.Name="鸿窗互联应用图标" />
+                    </Border>
                     <TextBlock Text="鸿窗互联" FontSize="20" FontWeight="Bold" VerticalAlignment="Center" />
                 </StackPanel>
 
-                <Border Grid.Column="1"
+                <!-- 鸿蒙流体云 / 实况窗风格居中连接状态胶囊 -->
+                <Border x:Name="ScenarioBannerBorder"
+                        Grid.Column="1"
+                        HorizontalAlignment="Center"
+                        MaxWidth="520"
                         Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                        CornerRadius="6"
-                        Padding="12,6"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        BorderThickness="1"
+                        CornerRadius="18"
+                        Padding="14,7"
                         VerticalAlignment="Center">
-                    <TextBlock x:Name="ScenarioBannerText"
-                               Text="未启动连接会话 · 点击「配对二维码」开始连接鸿蒙手机"
-                               FontSize="12"
-                               TextTrimming="CharacterEllipsis" />
+                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                        <Ellipse x:Name="ScenarioStatusDot"
+                                 Width="8"
+                                 Height="8"
+                                 Fill="#94A3B8"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="ScenarioBannerText"
+                                   Text="未启动 · 点击配对"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
                 </Border>
 
                 <Button x:Name="TopPairQrButton"
                         Grid.Column="2"
+                        CornerRadius="16"
+                        Padding="16,7"
                         Content="配对二维码"
                         Style="{StaticResource AccentButtonStyle}"
                         AutomationProperties.Name="显示配对二维码弹窗"
@@ -64,6 +84,8 @@
 
                 <Button x:Name="TopScreenShareButton"
                         Grid.Column="3"
+                        CornerRadius="16"
+                        Padding="16,7"
                         Content="独立投屏窗口"
                         AutomationProperties.Name="打开独立投屏窗口"
                         Click="OnOpenScreenShareWindowClick" />
@@ -91,7 +113,7 @@
                 <Grid MaxWidth="980" HorizontalAlignment="Stretch">
                     <!-- 1. 设备页 -->
                     <StackPanel x:Name="DevicesSection" Spacing="16">
-                        <TextBlock Text="设备工作区" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock Text="设备工作区" FontSize="24" FontWeight="Bold" />
 
                         <!-- 宿主异常或公用网络广播抑制提示条 -->
                         <InfoBar x:Name="HostAlertInfoBar"
@@ -108,7 +130,7 @@
 
                         <!-- 本机监听网卡与配对入口 -->
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -168,7 +190,7 @@
                         <!-- 免扫码配对安全窗口控制：默认关闭以阻断静默探测，按需开启 2 分钟时间窗 -->
                         <Border x:Name="SasPairingWindowCard"
                                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16,14">
@@ -183,14 +205,14 @@
                                         <TextBlock Text="免扫码配对安全窗口" FontWeight="SemiBold" VerticalAlignment="Center" />
                                         <Border x:Name="SasWindowStateBadgeBorder"
                                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                                CornerRadius="4"
+                                                CornerRadius="10"
                                                 Padding="8,2"
                                                 VerticalAlignment="Center">
                                             <TextBlock x:Name="SasWindowStateBadgeText" Text="默认已关闭" FontSize="11" />
                                         </Border>
                                     </StackPanel>
                                     <TextBlock x:Name="SasWindowStatusText"
-                                               Text="免扫码配对窗口默认关闭，可防止局域网内未经授权的配对探测。需要免扫码连接时，请点击右侧按钮开启 2 分钟配对窗口。"
+                                               Text="默认关闭，按需开启 2 分钟免扫码配对窗口。"
                                                FontSize="13"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -209,7 +231,7 @@
                         <!-- 待审批手机连接请求横幅：仅在有挂起请求时展开 -->
                         <Border x:Name="PendingPairRequestBanner"
                                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="#E8A33D"
                                 BorderThickness="1"
                                 Padding="18,16"
@@ -263,7 +285,7 @@
 
                         <!-- 附近发现的鸿蒙设备 -->
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -278,7 +300,7 @@
                                         <TextBlock Text="附近发现的设备" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
                                         <Border x:Name="AutoScanBadgeBorder"
                                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                                CornerRadius="4"
+                                                CornerRadius="10"
                                                 Padding="8,2"
                                                 VerticalAlignment="Center">
                                             <TextBlock x:Name="AutoScanBadgeText" Text="自动扫描已开启" FontSize="11" />
@@ -296,7 +318,7 @@
                                 </Grid>
 
                                 <TextBlock x:Name="NearbyDevicesEmptyText"
-                                           Text="暂未发现同一局域网内正在等待连接的鸿蒙设备。请确认手机已打开鸿窗互联并同意局域网发现，或点击「生成配对二维码」手动扫码连接。"
+                                           Text="暂未发现等待连接的鸿蒙设备，可尝试「立即扫描」或「生成配对二维码」。"
                                            FontSize="13"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
@@ -306,7 +328,7 @@
 
                         <!-- 已连接过的设备 -->
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -314,14 +336,14 @@
                                 <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <TextBlock Text="已连接过的设备" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
                                     <Border Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                            CornerRadius="4"
+                                            CornerRadius="10"
                                             Padding="8,2"
                                             VerticalAlignment="Center">
                                         <TextBlock x:Name="PairedDevicesCountText" Text="0 台" FontSize="11" />
                                     </Border>
                                 </StackPanel>
                                 <TextBlock x:Name="PairedDevicesEmptyText"
-                                           Text="还没有已保存的配对设备。完成一次扫码或请求连接审批后，已授权的手机会保存在这里，重启后无需重新扫码。"
+                                           Text="暂无已配对设备，完成扫码或连接审批后会保存在这里。"
                                            FontSize="13"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
@@ -333,10 +355,10 @@
 
                     <!-- 2. 传输页 -->
                     <StackPanel x:Name="TransfersSection" Spacing="16" Visibility="Collapsed">
-                        <TextBlock Text="文件传输与完整性校验" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock Text="文件传输" FontSize="24" FontWeight="Bold" />
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -351,7 +373,7 @@
                                         <TextBlock Text="向手机分享文件（Windows → 鸿蒙）" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
                                         <Border x:Name="ReverseShareBadgeBorder"
                                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                                CornerRadius="4"
+                                                CornerRadius="10"
                                                 Padding="8,2"
                                                 VerticalAlignment="Center">
                                             <TextBlock x:Name="ReverseShareBadgeText" Text="未配对" FontSize="11" />
@@ -386,7 +408,7 @@
                                 <!-- 待确认分享预览区 -->
                                 <Border x:Name="PendingSharePanel"
                                         Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        CornerRadius="8"
+                                        CornerRadius="14"
                                         Padding="14,12"
                                         Visibility="Collapsed">
                                     <Grid ColumnSpacing="12" RowSpacing="8">
@@ -427,7 +449,7 @@
                                 <!-- 当前活动分享区 -->
                                 <Border x:Name="ActiveSharePanel"
                                         Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        CornerRadius="8"
+                                        CornerRadius="14"
                                         Padding="14,12"
                                         Visibility="Collapsed">
                                     <Grid ColumnSpacing="12" RowSpacing="8">
@@ -472,7 +494,7 @@
                         </Border>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -488,7 +510,7 @@
                                             <TextBlock Text="手机 → 电脑文件接收" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
                                             <Border x:Name="InboundUploadBadgeBorder"
                                                     Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                                    CornerRadius="4"
+                                                    CornerRadius="10"
                                                     Padding="8,2"
                                                     Visibility="Collapsed"
                                                     VerticalAlignment="Center">
@@ -514,7 +536,7 @@
                                 <!-- 实时接收手机上传进度面板 -->
                                 <Border x:Name="ActiveUploadPanel"
                                         Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                        CornerRadius="8"
+                                        CornerRadius="14"
                                         Padding="14,12"
                                         Visibility="Collapsed">
                                     <StackPanel Spacing="6">
@@ -538,7 +560,7 @@
                                         Background="#FFFDE8E4"
                                         BorderBrush="#FFFFCCC7"
                                         BorderThickness="1"
-                                        CornerRadius="8"
+                                        CornerRadius="14"
                                         Padding="14,10"
                                         Visibility="Collapsed">
                                     <Grid ColumnSpacing="12">
@@ -567,11 +589,11 @@
 
                     <!-- 3. 收件箱页 -->
                     <StackPanel x:Name="InboxSection" Spacing="16" Visibility="Collapsed">
-                        <TextBlock Text="收件箱" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock Text="收件箱" FontSize="24" FontWeight="Bold" />
 
                         <!-- 卡片 A：向手机发送文本与链接 -->
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -628,7 +650,7 @@
 
                         <!-- 卡片 B：文本与链接消息记录 -->
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -666,7 +688,7 @@
                         </Border>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -705,17 +727,17 @@
 
                     <!-- 4. 设置页 -->
                     <StackPanel x:Name="SettingsSection" Spacing="16" Visibility="Collapsed">
-                        <TextBlock Text="设置与隐私" FontSize="22" FontWeight="SemiBold" />
+                        <TextBlock Text="设置与隐私" FontSize="24" FontWeight="Bold" />
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
                             <StackPanel Spacing="12">
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="外观与主题" FontWeight="SemiBold" />
-                                    <TextBlock Text="切换桌面端白天（浅色）、黑夜（深色）或跟随 Windows 系统外观设置；改动立即生效并自动保存。"
+                                    <TextBlock Text="切换浅色、深色或跟随系统外观，改动立即保存。"
                                                FontSize="12"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -730,14 +752,14 @@
                         </Border>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
                             <StackPanel Spacing="14">
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="局域网发现与自动连接" FontWeight="SemiBold" />
-                                    <TextBlock Text="控制两端在同一局域网内的设备发现与自动连接策略；改动会立即保存。"
+                                    <TextBlock Text="控制局域网设备发现与自动连接策略。"
                                                FontSize="12"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -765,14 +787,14 @@
                         </Border>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
                             <StackPanel Spacing="14">
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="消息与剪贴板协同" FontWeight="SemiBold" />
-                                    <TextBlock Text="控制收到鸿蒙手机发来的文本与链接消息时是否自动写入本机剪贴板（默认关闭，不写入云同步或剪贴板历史；开启后将自动覆盖当前剪贴板且可能包含验证码等明文）；改动会立即保存。"
+                                    <TextBlock Text="收到手机文本时自动写入本机剪贴板（默认关闭，不跨设备同步）。"
                                                FontSize="12"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -788,7 +810,7 @@
                         </Border>
 
                         <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                                CornerRadius="10"
+                                CornerRadius="18"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
@@ -812,7 +834,7 @@
                             <StackPanel Spacing="10" Margin="0,8,0,0">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <TextBlock Text="开发连接诊断" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                    <Border x:Name="ProbeBadgeBorder" Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="4" Padding="8,2">
+                                    <Border x:Name="ProbeBadgeBorder" Background="{ThemeResource SubtleFillColorSecondaryBrush}" CornerRadius="10" Padding="8,2">
                                         <TextBlock x:Name="ProbeStateBadgeText" Text="未运行" FontSize="11" />
                                     </Border>
                                 </StackPanel>
@@ -866,7 +888,7 @@
                 Background="#FF282D37"
                 BorderBrush="#FF464F5E"
                 BorderThickness="1"
-                CornerRadius="10"
+                CornerRadius="18"
                 Padding="16,12">
             <Border.Shadow>
                 <ThemeShadow />
@@ -882,7 +904,7 @@
 
                 <Border x:Name="ConnectionNoticeBadgeBorder"
                         Background="#2563EB"
-                        CornerRadius="4"
+                        CornerRadius="10"
                         Padding="10,4"
                         VerticalAlignment="Center">
                     <TextBlock x:Name="ConnectionNoticeBadgeText"

@@ -52,12 +52,12 @@ internal static class WindowTitleBarThemeHelper
             var titleBar = window.AppWindow.TitleBar;
             if (isDark)
             {
-                var bg = customDarkBackground ?? Color.FromArgb(0xFF, 0x20, 0x20, 0x20);
+                var bg = customDarkBackground ?? Color.FromArgb(0xFF, 0x10, 0x18, 0x28);
                 var inactiveBg = customDarkBackground.HasValue
-                    ? Color.FromArgb(0xFF, 0x10, 0x14, 0x1C)
-                    : Color.FromArgb(0xFF, 0x1A, 0x1A, 0x1A);
+                    ? Color.FromArgb(0xFF, 0x0C, 0x11, 0x19)
+                    : Color.FromArgb(0xFF, 0x0B, 0x10, 0x18);
                 var fg = Color.FromArgb(0xFF, 0xF1, 0xF5, 0xF9);
-                var inactiveFg = Color.FromArgb(0xFF, 0x8E, 0x96, 0xA4);
+                var inactiveFg = Color.FromArgb(0xFF, 0x8E, 0x99, 0xAB);
 
                 titleBar.BackgroundColor = bg;
                 titleBar.InactiveBackgroundColor = inactiveBg;
@@ -68,15 +68,15 @@ internal static class WindowTitleBarThemeHelper
                 titleBar.ButtonInactiveBackgroundColor = inactiveBg;
                 titleBar.ButtonForegroundColor = fg;
                 titleBar.ButtonInactiveForegroundColor = inactiveFg;
-                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0x35, 0x3A, 0x45);
+                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0x24, 0x33, 0x4D);
                 titleBar.ButtonHoverForegroundColor = Colors.White;
-                titleBar.ButtonPressedBackgroundColor = Color.FromArgb(0xFF, 0x45, 0x4C, 0x59);
+                titleBar.ButtonPressedBackgroundColor = Color.FromArgb(0xFF, 0x31, 0x45, 0x66);
                 titleBar.ButtonPressedForegroundColor = Colors.White;
             }
             else
             {
-                var bg = Color.FromArgb(0xFF, 0xF3, 0xF3, 0xF3);
-                var inactiveBg = Color.FromArgb(0xFF, 0xEB, 0xED, 0xF0);
+                var bg = Color.FromArgb(0xFF, 0xE7, 0xEE, 0xFA);
+                var inactiveBg = Color.FromArgb(0xFF, 0xE4, 0xEA, 0xF2);
                 var fg = Color.FromArgb(0xFF, 0x18, 0x24, 0x31);
                 var inactiveFg = Color.FromArgb(0xFF, 0x6E, 0x77, 0x85);
 
@@ -89,9 +89,9 @@ internal static class WindowTitleBarThemeHelper
                 titleBar.ButtonInactiveBackgroundColor = inactiveBg;
                 titleBar.ButtonForegroundColor = fg;
                 titleBar.ButtonInactiveForegroundColor = inactiveFg;
-                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0xE2, 0xE5, 0xEC);
+                titleBar.ButtonHoverBackgroundColor = Color.FromArgb(0xFF, 0xD5, 0xE0, 0xF2);
                 titleBar.ButtonHoverForegroundColor = Colors.Black;
-                titleBar.ButtonPressedBackgroundColor = Color.FromArgb(0xFF, 0xD2, 0xD7, 0xE0);
+                titleBar.ButtonPressedBackgroundColor = Color.FromArgb(0xFF, 0xC4, 0xD3, 0xEB);
                 titleBar.ButtonPressedForegroundColor = Colors.Black;
             }
         }

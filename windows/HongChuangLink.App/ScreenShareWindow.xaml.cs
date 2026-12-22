@@ -79,7 +79,7 @@ public sealed partial class ScreenShareWindow : Window
     {
         InitializeComponent();
         ApplyBrandIcons();
-        WindowTitleBarThemeHelper.Apply(this, isDark: true, Windows.UI.Color.FromArgb(0xFF, 0x14, 0x1A, 0x24));
+        WindowTitleBarThemeHelper.Apply(this, isDark: true, Windows.UI.Color.FromArgb(0xFF, 0x14, 0x1C, 0x2A));
         _onStopCommand = onStopCommand;
         DeviceTitleText.Text = deviceName;
         ResizeWindowForDpi(860, 680);

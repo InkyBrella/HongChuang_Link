@@ -410,13 +410,15 @@ public sealed partial class MainWindow : Window
 
         if (!_diagnostics.IsRunning)
         {
-            PairingSessionSummaryText.Text = "当前连接会话：未启动（点击「生成配对二维码」即可开启收发会话）";
-            ScenarioBannerText.Text = "未启动连接会话 · 点击「配对二维码」开始连接鸿蒙手机";
+            PairingSessionSummaryText.Text = "会话未启动 · 点击「生成配对二维码」开始连接";
+            ScenarioBannerText.Text = "未启动 · 点击配对";
+            ScenarioStatusDot.Fill = BrushOf(0x94, 0xA3, 0xB8);
         }
         else if (_diagnostics.Pairing is null)
         {
-            PairingSessionSummaryText.Text = $"当前连接会话：仅诊断探针运行中（{_diagnostics.EndpointText}），如需配对收发请先点击「停止连接会话」。";
-            ScenarioBannerText.Text = $"开发诊断探针运行中（{_diagnostics.EndpointText}）";
+            PairingSessionSummaryText.Text = $"仅诊断探针运行中（{_diagnostics.EndpointText}）";
+            ScenarioBannerText.Text = $"诊断模式 · {_diagnostics.EndpointText}";
+            ScenarioStatusDot.Fill = BrushOf(0x3B, 0x82, 0xF6);
         }
         else if (onlineDevices.Count > 0)
         {
@@ -424,23 +426,25 @@ public sealed partial class MainWindow : Window
                 ? "鸿蒙手机"
                 : onlineDevices[0].DeviceName;
             PairingSessionSummaryText.Text =
-                $"已在线连接 {primaryName}（{_diagnostics.EndpointText}）· 可双向收发文件";
-            ScenarioBannerText.Text =
-                $"已在线连接 {primaryName}（{_diagnostics.EndpointText}）· 可双向收发文件";
+                $"已互联 · {primaryName}（{_diagnostics.EndpointText}）";
+            ScenarioBannerText.Text = $"已互联 · {primaryName}";
+            ScenarioStatusDot.Fill = BrushOf(0x16, 0xA3, 0x4A);
         }
         else if (pairedDevices.Count > 0 || _diagnostics.HasSavedPairedDevice || qrSessionPaired)
         {
             var savedCount = Math.Max(pairedDevices.Count, 1);
             PairingSessionSummaryText.Text =
-                $"已保存 {savedCount} 台已授权手机（监听 {_diagnostics.EndpointText}），打开手机端应用将自动恢复在线连接，当前也可直接传输文件。";
-            ScenarioBannerText.Text =
-                $"已保存 {savedCount} 台已授权手机（{_diagnostics.EndpointText}）· 待重连";
+                $"已保存 {savedCount} 台手机（{_diagnostics.EndpointText}），打开手机应用将自动重连";
+            ScenarioBannerText.Text = $"待重连 · {savedCount} 台已授权";
+            ScenarioStatusDot.Fill = BrushOf(0xF5, 0x9E, 0x0B);
         }
         else
         {
-            PairingSessionSummaryText.Text = $"当前连接会话：已监听 {_diagnostics.EndpointText}，等待鸿蒙手机扫码确认配对。";
-            ScenarioBannerText.Text = $"监听中（{_diagnostics.EndpointText}）· 等待鸿蒙手机扫码确认";
+            PairingSessionSummaryText.Text = $"正在监听 {_diagnostics.EndpointText}，等待手机扫码配对";
+            ScenarioBannerText.Text = $"监听中 · {_diagnostics.EndpointText}";
+            ScenarioStatusDot.Fill = BrushOf(0x0A, 0x59, 0xF7);
         }
+        ApplyLivePillThemeBrush(onlineDevices.Count > 0);
     }
 
     private void UpdateHostAlertBar()
@@ -809,6 +813,7 @@ public sealed partial class MainWindow : Window
         }
 
         var isDark = IsEffectiveDarkTheme();
+        ApplyHarmonyChromeTheme(isDark);
         ApplyNoticeBannerThemeBrush();
         ApplyCancelledUploadThemeBrush();
         WindowTitleBarThemeHelper.Apply(this, isDark);
@@ -818,12 +823,64 @@ public sealed partial class MainWindow : Window
         PairedDevicesHost.Children.Clear();
         _lastNearbySignature = "<theme-refresh>";
 
+        UpdateSessionSummaryAndTopBanner();
         RenderDiscoveredDevices();
         RenderPairedDevices();
         RefreshSasWindowUi();
         RefreshReverseShareUi();
         RefreshReceivedFiles();
         RefreshMessagesUi();
+    }
+
+    private void ApplyHarmonyChromeTheme(bool isDark)
+    {
+        // HarmonyOS 风格顶部星河蓝微光渐变背景（静态渲染，零性能开销）。
+        var bgBrush = new LinearGradientBrush
+        {
+            StartPoint = new Windows.Foundation.Point(0, 0),
+            EndPoint = new Windows.Foundation.Point(0, 1),
+        };
+        if (isDark)
+        {
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x13, 0x22, 0x3D), Offset = 0.0 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x0E, 0x13, 0x1B), Offset = 0.34 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x0E, 0x13, 0x1B), Offset = 1.0 });
+
+            TopChromeBorder.Background = BrushOf(0x10, 0x18, 0x28);
+            TopChromeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF));
+        }
+        else
+        {
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xE2, 0xEC, 0xFC), Offset = 0.0 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xF1, 0xF3, 0xF5), Offset = 0.34 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xF1, 0xF3, 0xF5), Offset = 1.0 });
+
+            TopChromeBorder.Background = BrushOf(0xE7, 0xEE, 0xFA);
+            TopChromeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x14, 0x0F, 0x17, 0x2A));
+        }
+
+        RootLayout.Background = bgBrush;
+    }
+
+    private void ApplyLivePillThemeBrush(bool isOnline)
+    {
+        var isDark = IsEffectiveDarkTheme();
+        if (isOnline)
+        {
+            ScenarioBannerBorder.Background = isDark ? BrushOf(0x13, 0x30, 0x24) : BrushOf(0xE8, 0xF8, 0xEC);
+            ScenarioBannerBorder.BorderBrush = isDark ? BrushOf(0x1F, 0x51, 0x37) : BrushOf(0xBB, 0xF7, 0xD0);
+            ScenarioBannerText.Foreground = isDark ? BrushOf(0x4A, 0xDE, 0x80) : BrushOf(0x15, 0x80, 0x3D);
+        }
+        else
+        {
+            ScenarioBannerBorder.Background = isDark
+                ? new SolidColorBrush(Color.FromArgb(0xCC, 0x1E, 0x29, 0x3B))
+                : new SolidColorBrush(Color.FromArgb(0xDD, 0xFF, 0xFF, 0xFF));
+            ScenarioBannerBorder.BorderBrush = isDark
+                ? new SolidColorBrush(Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF))
+                : new SolidColorBrush(Color.FromArgb(0x18, 0x0F, 0x17, 0x2A));
+            ScenarioBannerText.Foreground = PrimaryTextBrush();
+        }
     }
 
     private void ApplyNoticeBannerThemeBrush()
@@ -2065,7 +2122,7 @@ public sealed partial class MainWindow : Window
         {
             ReverseShareStatusText.Text = _reverseShareNotice;
             ReverseShareStatusText.Foreground = _reverseShareNoticeIsError
-                ? BrushOf(0xFF, 0x6B, 0x6B)
+                ? (IsEffectiveDarkTheme() ? BrushOf(0xF8, 0x71, 0x71) : BrushOf(0xD9, 0x30, 0x26))
                 : SecondaryTextBrush();
         }
         else if (shareStatus.IsActive)
@@ -2952,21 +3009,21 @@ public sealed partial class MainWindow : Window
     private Border CreateCardBorder() => new()
     {
         Background = CardBackgroundBrush(),
-        CornerRadius = new CornerRadius(10),
+        CornerRadius = new CornerRadius(18),
         BorderBrush = CardStrokeBrush(),
         BorderThickness = new Thickness(1),
-        Padding = new Thickness(16),
+        Padding = new Thickness(18),
     };
 
     private Brush CardBackgroundBrush() =>
         IsEffectiveDarkTheme()
-            ? new SolidColorBrush(Color.FromArgb(0x10, 0xFF, 0xFF, 0xFF))
+            ? BrushOf(0x17, 0x1F, 0x2C)
             : BrushOf(0xFF, 0xFF, 0xFF);
 
     private Brush SecondaryTextBrush() =>
         IsEffectiveDarkTheme()
-            ? BrushOf(0x9E, 0xAB, 0xBD)
-            : BrushOf(0x52, 0x5E, 0x70);
+            ? BrushOf(0x94, 0xA3, 0xB8)
+            : BrushOf(0x5A, 0x66, 0x78);
 
     private Brush PrimaryTextBrush() =>
         IsEffectiveDarkTheme()
@@ -2975,8 +3032,8 @@ public sealed partial class MainWindow : Window
 
     private Brush CardStrokeBrush() =>
         IsEffectiveDarkTheme()
-            ? new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF))
-            : new SolidColorBrush(Color.FromArgb(0x24, 0x0F, 0x17, 0x2A));
+            ? new SolidColorBrush(Color.FromArgb(0x20, 0xFF, 0xFF, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x14, 0x0F, 0x17, 0x2A));
 
     private static Border CreateBadge(string text, SolidColorBrush bg, SolidColorBrush fg) =>
         CreateBadge(new TextBlock { Text = text, FontSize = 11, Foreground = fg }, bg);
@@ -2984,8 +3041,8 @@ public sealed partial class MainWindow : Window
     private static Border CreateBadge(UIElement content, SolidColorBrush bg) => new()
     {
         Background = bg,
-        CornerRadius = new CornerRadius(4),
-        Padding = new Thickness(8, 2, 8, 2),
+        CornerRadius = new CornerRadius(10),
+        Padding = new Thickness(9, 2, 9, 2),
         VerticalAlignment = VerticalAlignment.Center,
         Child = content,
     };
