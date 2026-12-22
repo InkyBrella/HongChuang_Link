@@ -16,6 +16,26 @@ public sealed class DeviceStore : IDisposable
     public const string ModeDefaultOnly = "defaultOnly";
     public const string ModeAllPaired = "allPaired";
 
+    public const string ThemeSystem = "system";
+    public const string ThemeLight = "light";
+    public const string ThemeDark = "dark";
+
+    public const string KeyTierHuksTee = "huks_tee";
+    public const string KeyTierSoftware = "software";
+    public const string KeyTierSymmetric = "symmetric";
+
+    public static string NormalizeKeyTier(string? keyTier, bool hasPublicKey)
+    {
+        if (!hasPublicKey)
+        {
+            return KeyTierSymmetric;
+        }
+
+        return string.Equals(keyTier?.Trim(), KeyTierHuksTee, StringComparison.OrdinalIgnoreCase)
+            ? KeyTierHuksTee
+            : KeyTierSoftware;
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly object _gate = new();
     private readonly TimeProvider _clock;
@@ -78,11 +98,29 @@ public sealed class DeviceStore : IDisposable
         get { lock (_gate) return _state.AutoConnectMode; }
     }
 
+    public bool AutoCopyInboundText
+    {
+        get { lock (_gate) return _state.AutoCopyInboundText; }
+    }
+
+    public string AppThemeMode
+    {
+        get { lock (_gate) return _state.AppThemeMode; }
+    }
+
     public static bool IsValidMode(string? mode) =>
         mode is ModeNever or ModeDefaultOnly or ModeAllPaired;
 
     public static string NormalizeMode(string? mode) =>
         IsValidMode(mode) ? mode! : ModeDefaultOnly;
+
+    public static string NormalizeThemeMode(string? themeMode) =>
+        themeMode?.Trim().ToLowerInvariant() switch
+        {
+            ThemeLight => ThemeLight,
+            ThemeDark => ThemeDark,
+            _ => ThemeSystem,
+        };
 
     public IReadOnlyList<PairedDeviceInfo> GetDevices()
     {
@@ -173,7 +211,7 @@ public sealed class DeviceStore : IDisposable
     }
 
     public (string DeviceId, string Credential)? AddDevice(string deviceName, string platform, string? lastKnownIp,
-        string? clientInstanceId = null, string? publicKeySpki = null)
+        string? clientInstanceId = null, string? publicKeySpki = null, string? keyTier = null)
     {
         string? normalizedKey = null;
         if (!string.IsNullOrEmpty(publicKeySpki))
@@ -186,6 +224,9 @@ public sealed class DeviceStore : IDisposable
             normalizedKey = normKey;
         }
 
+        List<DeviceEntry> removed;
+        string deviceId;
+        string credential;
         lock (_gate)
         {
             if (_disposed)
@@ -193,23 +234,27 @@ public sealed class DeviceStore : IDisposable
                 return null;
             }
 
+            var previousDevices = _state.Devices.ToList();
+            var previousDefaults = previousDevices.Select(d => d.IsDefault).ToArray();
             var cleanClient = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
             var normIp = NormalizeIp(lastKnownIp);
-            var removed = new List<DeviceEntry>();
+            removed = [];
             var inheritDefault = false;
             if (cleanClient is not null)
             {
                 (removed, inheritDefault) = DetachSupersededLocked(cleanClient, normIp);
             }
 
-            var credential = normalizedKey is null ? NewSecret(32) : string.Empty;
-            var deviceId = NewSecret(16);
+            credential = normalizedKey is null ? NewSecret(32) : string.Empty;
+            deviceId = NewSecret(16);
             var device = CreateEntry(deviceId, credential, deviceName, platform, lastKnownIp);
             if (normalizedKey is not null)
             {
                 device.PublicKeySpki = normalizedKey;
                 device.CredentialHash = string.Empty;
             }
+
+            device.KeyTier = NormalizeKeyTier(keyTier, normalizedKey is not null);
 
             if (cleanClient is not null)
             {
@@ -227,20 +272,26 @@ public sealed class DeviceStore : IDisposable
             }
 
             _state.Devices.Add(device);
-            SaveLocked();
-            foreach (var old in removed)
+            try
             {
-                try
-                {
-                    DeviceReplaced?.Invoke(old.DeviceId);
-                }
-                catch (Exception)
-                {
-                }
+                PersistLocked();
             }
+            catch
+            {
+                _state.Devices.Clear();
+                for (var i = 0; i < previousDevices.Count; i++)
+                {
+                    previousDevices[i].IsDefault = previousDefaults[i];
+                    _state.Devices.Add(previousDevices[i]);
+                }
 
-            return (deviceId, credential);
+                throw;
+            }
         }
+
+        NotifyReplaced(removed);
+        NotifyChanged();
+        return (deviceId, credential);
     }
 
     /// <summary>
@@ -248,7 +299,7 @@ public sealed class DeviceStore : IDisposable
     /// The credential is stored only as a hash.
     /// </summary>
     public bool RecordDevice(string deviceId, string? credential, string? deviceName, string? platform,
-        string? lastKnownIp, string? clientInstanceId = null, string? publicKeySpki = null)
+        string? lastKnownIp, string? clientInstanceId = null, string? publicKeySpki = null, string? keyTier = null)
     {
         string? normalizedKey = null;
         if (!string.IsNullOrEmpty(publicKeySpki))
@@ -270,6 +321,7 @@ public sealed class DeviceStore : IDisposable
             return false;
         }
 
+        List<DeviceEntry> removed;
         lock (_gate)
         {
             if (_disposed)
@@ -282,9 +334,11 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousDevices = _state.Devices.ToList();
+            var previousDefaults = previousDevices.Select(d => d.IsDefault).ToArray();
             var cleanClient = string.IsNullOrWhiteSpace(clientInstanceId) ? null : clientInstanceId.Trim();
             var normIp = NormalizeIp(lastKnownIp);
-            var removed = new List<DeviceEntry>();
+            removed = [];
             var inheritDefault = false;
             if (cleanClient is not null)
             {
@@ -297,6 +351,8 @@ public sealed class DeviceStore : IDisposable
                 device.PublicKeySpki = normalizedKey;
                 device.CredentialHash = string.Empty;
             }
+
+            device.KeyTier = NormalizeKeyTier(keyTier, normalizedKey is not null);
 
             if (cleanClient is not null)
             {
@@ -314,20 +370,26 @@ public sealed class DeviceStore : IDisposable
             }
 
             _state.Devices.Add(device);
-            SaveLocked();
-            foreach (var old in removed)
+            try
             {
-                try
-                {
-                    DeviceReplaced?.Invoke(old.DeviceId);
-                }
-                catch (Exception)
-                {
-                }
+                PersistLocked();
             }
+            catch
+            {
+                _state.Devices.Clear();
+                for (var i = 0; i < previousDevices.Count; i++)
+                {
+                    previousDevices[i].IsDefault = previousDefaults[i];
+                    _state.Devices.Add(previousDevices[i]);
+                }
 
-            return true;
+                throw;
+            }
         }
+
+        NotifyReplaced(removed);
+        NotifyChanged();
+        return true;
     }
 
     private DeviceEntry CreateEntry(string deviceId, string credential, string? deviceName, string? platform,
@@ -358,18 +420,34 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousDefaults = _state.Devices.Select(d => d.IsDefault).ToArray();
             foreach (var device in _state.Devices)
             {
                 device.IsDefault = ReferenceEquals(device, target);
             }
 
-            SaveLocked();
-            return true;
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                for (var i = 0; i < _state.Devices.Count; i++)
+                {
+                    _state.Devices[i].IsDefault = previousDefaults[i];
+                }
+
+                throw;
+            }
         }
+
+        NotifyChanged();
+        return true;
     }
 
     public bool Revoke(string? deviceId)
     {
+        string revokedDeviceId;
         lock (_gate)
         {
             var target = FindLocked(deviceId);
@@ -378,24 +456,36 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            revokedDeviceId = target.DeviceId;
+            var targetIndex = _state.Devices.IndexOf(target);
             var wasDefault = target.IsDefault;
-            _state.Devices.Remove(target);
-            if (wasDefault && _state.Devices.Count > 0)
+            _state.Devices.RemoveAt(targetIndex);
+            var promoted = wasDefault && _state.Devices.Count > 0 ? _state.Devices[0] : null;
+            if (promoted is not null)
             {
-                _state.Devices[0].IsDefault = true;
+                promoted.IsDefault = true;
             }
 
-            SaveLocked();
             try
             {
-                DeviceRevoked?.Invoke(target.DeviceId);
+                PersistLocked();
             }
-            catch (Exception)
+            catch
             {
-            }
+                // Roll back in-memory removal if disk persistence fails so trust state never diverges across restarts.
+                if (promoted is not null)
+                {
+                    promoted.IsDefault = false;
+                }
 
-            return true;
+                _state.Devices.Insert(targetIndex, target);
+                throw;
+            }
         }
+
+        NotifyRevoked(revokedDeviceId);
+        NotifyChanged();
+        return true;
     }
 
     public bool UpdatePreferences(bool autoScanEnabled, string? autoConnectMode)
@@ -408,11 +498,77 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousScan = _state.AutoScanEnabled;
+            var previousMode = _state.AutoConnectMode;
             _state.AutoScanEnabled = autoScanEnabled;
             _state.AutoConnectMode = normalized;
-            SaveLocked();
-            return true;
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.AutoScanEnabled = previousScan;
+                _state.AutoConnectMode = previousMode;
+                throw;
+            }
         }
+
+        NotifyChanged();
+        return true;
+    }
+
+    public bool UpdateAutoCopyInboundText(bool enabled)
+    {
+        lock (_gate)
+        {
+            if (_state.AutoCopyInboundText == enabled)
+            {
+                return false;
+            }
+
+            var previous = _state.AutoCopyInboundText;
+            _state.AutoCopyInboundText = enabled;
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.AutoCopyInboundText = previous;
+                throw;
+            }
+        }
+
+        NotifyChanged();
+        return true;
+    }
+
+    public bool UpdateAppThemeMode(string? themeMode)
+    {
+        var normalized = NormalizeThemeMode(themeMode);
+        lock (_gate)
+        {
+            if (string.Equals(_state.AppThemeMode, normalized, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var previous = _state.AppThemeMode;
+            _state.AppThemeMode = normalized;
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                _state.AppThemeMode = previous;
+                throw;
+            }
+        }
+
+        NotifyChanged();
+        return true;
     }
 
     /// <summary>
@@ -439,8 +595,11 @@ public sealed class DeviceStore : IDisposable
             }
 
             device.LastKnownIp = normalized;
-            SaveActivityLocked();
+            _activityPending = true;
+            PersistActivityLocked();
         }
+
+        NotifyChanged();
     }
 
     /// <summary>
@@ -462,19 +621,15 @@ public sealed class DeviceStore : IDisposable
             {
                 device.LastSeenUtc = _clock.GetUtcNow();
                 _activityPending = true;
-                NotifyChanged();
             }
             else if (_activityPending)
             {
-                SaveActivityLocked();
+                PersistActivityLocked();
             }
-            else
-            {
-                NotifyChanged();
-            }
-
-            return true;
         }
+
+        NotifyChanged();
+        return true;
     }
 
     public bool RenameDevice(string? deviceId, string? name)
@@ -493,10 +648,21 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
+            var previousName = device.DeviceName;
             device.DeviceName = cleaned;
-            SaveLocked();
-            return true;
+            try
+            {
+                PersistLocked();
+            }
+            catch
+            {
+                device.DeviceName = previousName;
+                throw;
+            }
         }
+
+        NotifyChanged();
+        return true;
     }
 
     public IReadOnlyList<string> GetPairedIdentifiers()
@@ -515,6 +681,74 @@ public sealed class DeviceStore : IDisposable
 
             return identifiers.ToArray();
         }
+    }
+
+    /// <summary>
+    /// 判断局域网 UDP 发现到的候选设备是否已在本机配对信任表中。
+    /// 除匹配持久 DeviceId / ClientInstanceId 外，针对手机端隐私模式使用会话随机临时发现 ID（hm-xxxx）的场景：
+    /// 若某台已配对设备当前正处于在线连接且 IP 一致，或离线但最近连接 IP、平台与基础设备名均一致，则判定为同一已配对设备。
+    /// </summary>
+    public bool MatchesDiscoveredDevice(string? instanceId, string? ipAddress, string? deviceName, string? platform)
+    {
+        lock (_gate)
+        {
+            foreach (var device in _state.Devices)
+            {
+                if (!string.IsNullOrWhiteSpace(instanceId) &&
+                    (string.Equals(device.DeviceId, instanceId, StringComparison.Ordinal) ||
+                     (!string.IsNullOrWhiteSpace(device.ClientInstanceId) &&
+                      string.Equals(device.ClientInstanceId, instanceId, StringComparison.Ordinal))))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrWhiteSpace(ipAddress) &&
+                    !string.IsNullOrWhiteSpace(device.LastKnownIp) &&
+                    string.Equals(device.LastKnownIp, ipAddress.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    if (device.IsOnline)
+                    {
+                        return true;
+                    }
+
+                    var platformMatches = string.IsNullOrWhiteSpace(platform) ||
+                                          string.Equals(device.Platform, platform.Trim(), StringComparison.OrdinalIgnoreCase);
+                    if (platformMatches && BaseDeviceNameMatches(device.DeviceName, deviceName))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+    }
+
+    private static bool BaseDeviceNameMatches(string? storedName, string? discoveredName)
+    {
+        if (string.IsNullOrWhiteSpace(storedName) || string.IsNullOrWhiteSpace(discoveredName))
+        {
+            return false;
+        }
+
+        var storedTrimmed = storedName.Trim();
+        var discoveredTrimmed = discoveredName.Trim();
+        if (string.Equals(storedTrimmed, discoveredTrimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var suffixIndex = storedTrimmed.IndexOf(" · #", StringComparison.Ordinal);
+        if (suffixIndex > 0)
+        {
+            var baseStored = storedTrimmed[..suffixIndex].Trim();
+            if (string.Equals(baseStored, discoveredTrimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -548,6 +782,7 @@ public sealed class DeviceStore : IDisposable
     /// </summary>
     public bool BindClientInstance(string deviceId, string? clientInstanceId, string? deviceName = null)
     {
+        var changed = false;
         lock (_gate)
         {
             var target = FindLocked(deviceId);
@@ -556,7 +791,8 @@ public sealed class DeviceStore : IDisposable
                 return false;
             }
 
-            var changed = false;
+            var previousName = target.DeviceName;
+            var previousClientInstanceId = target.ClientInstanceId;
             if (!string.IsNullOrWhiteSpace(deviceName))
             {
                 var cleaned = CleanName(deviceName, target.Platform);
@@ -577,11 +813,25 @@ public sealed class DeviceStore : IDisposable
 
             if (changed)
             {
-                SaveLocked();
+                try
+                {
+                    PersistLocked();
+                }
+                catch
+                {
+                    target.DeviceName = previousName;
+                    target.ClientInstanceId = previousClientInstanceId;
+                    throw;
+                }
             }
-
-            return changed;
         }
+
+        if (changed)
+        {
+            NotifyChanged();
+        }
+
+        return changed;
     }
 
     private DeviceEntry? FindLocked(string? deviceId)
@@ -597,7 +847,8 @@ public sealed class DeviceStore : IDisposable
 
     private static PairedDeviceInfo ToInfoLocked(DeviceEntry device) =>
         new(device.DeviceId, device.DeviceName, device.Platform, device.LastKnownIp ?? string.Empty, device.IsDefault,
-            device.IsOnline, device.PairedAtUtc, device.LastSeenUtc);
+            device.IsOnline, device.PairedAtUtc, device.LastSeenUtc,
+            NormalizeKeyTier(device.KeyTier, !string.IsNullOrEmpty(device.PublicKeySpki)));
 
     private static string? NormalizeIp(string? ip)
     {
@@ -643,7 +894,9 @@ public sealed class DeviceStore : IDisposable
                     var state = new DeviceState
                     {
                         AutoScanEnabled = parsed.AutoScanEnabled,
-                        AutoConnectMode = NormalizeMode(parsed.AutoConnectMode)
+                        AutoConnectMode = NormalizeMode(parsed.AutoConnectMode),
+                        AutoCopyInboundText = parsed.AutoCopyInboundText,
+                        AppThemeMode = NormalizeThemeMode(parsed.AppThemeMode)
                     };
                     foreach (var device in parsed.Devices ?? [])
                     {
@@ -669,6 +922,8 @@ public sealed class DeviceStore : IDisposable
                             // A malformed hash would otherwise look like a real one; only asymmetric auth applies.
                             device.CredentialHash = string.Empty;
                         }
+
+                        device.KeyTier = NormalizeKeyTier(device.KeyTier, hasPublicKey);
 
                         device.Platform = NormalizePlatform(device.Platform);
                         device.DeviceName = CleanName(device.DeviceName, device.Platform);
@@ -703,6 +958,8 @@ public sealed class DeviceStore : IDisposable
     {
         AutoScanEnabled = true,
         AutoConnectMode = ModeDefaultOnly,
+        AutoCopyInboundText = false,
+        AppThemeMode = ThemeSystem,
         Devices = []
     };
 
@@ -727,24 +984,17 @@ public sealed class DeviceStore : IDisposable
         state.Devices[0].IsDefault = true;
     }
 
-    private void SaveLocked()
-    {
-        PersistLocked();
-        NotifyChanged();
-    }
-
     /// <summary>
-    /// Saves activity-only changes. A disposed store belongs to a host that has stopped; a successor may
-    /// already own the file, so late callbacks from old connections must not write over it.
+    /// Persists activity-only changes while holding <see cref="_gate"/>. A disposed store belongs to a host
+    /// that has stopped; a successor may already own the file, so late callbacks from old connections must
+    /// not write over it.
     /// </summary>
-    private void SaveActivityLocked()
+    private void PersistActivityLocked()
     {
         if (!_disposed)
         {
             PersistLocked();
         }
-
-        NotifyChanged();
     }
 
     private void PersistLocked()
@@ -768,6 +1018,33 @@ public sealed class DeviceStore : IDisposable
         }
 
         _activityPending = false;
+    }
+
+    private void NotifyReplaced(List<DeviceEntry> removed)
+    {
+        foreach (var old in removed)
+        {
+            try
+            {
+                DeviceReplaced?.Invoke(old.DeviceId);
+            }
+            catch (Exception)
+            {
+                // Observers must not break persistence.
+            }
+        }
+    }
+
+    private void NotifyRevoked(string deviceId)
+    {
+        try
+        {
+            DeviceRevoked?.Invoke(deviceId);
+        }
+        catch (Exception)
+        {
+            // Observers must not break persistence.
+        }
     }
 
     private void NotifyChanged()
@@ -817,6 +1094,8 @@ public sealed class DeviceStore : IDisposable
     {
         public bool AutoScanEnabled { get; set; } = true;
         public string AutoConnectMode { get; set; } = ModeDefaultOnly;
+        public bool AutoCopyInboundText { get; set; }
+        public string AppThemeMode { get; set; } = ThemeSystem;
         public List<DeviceEntry> Devices { get; set; } = [];
     }
 
@@ -828,6 +1107,7 @@ public sealed class DeviceStore : IDisposable
         public string? ClientInstanceId { get; set; }
         public string CredentialHash { get; set; } = string.Empty;
         public string? PublicKeySpki { get; set; }
+        public string? KeyTier { get; set; }
         public string? LastKnownIp { get; set; }
         public bool IsDefault { get; set; }
         public DateTimeOffset PairedAtUtc { get; set; }

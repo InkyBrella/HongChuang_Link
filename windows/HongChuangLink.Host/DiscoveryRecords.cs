@@ -10,10 +10,11 @@ public sealed record DiscoveredLanDevice(string InstanceId, string DeviceName, s
 /// A device that has completed pairing and is persisted across host restarts.
 /// </summary>
 public sealed record PairedDeviceInfo(string DeviceId, string DeviceName, string Platform, string LastKnownIp,
-    bool IsDefault, bool IsOnline, DateTimeOffset PairedAtUtc, DateTimeOffset LastSeenUtc);
+    bool IsDefault, bool IsOnline, DateTimeOffset PairedAtUtc, DateTimeOffset LastSeenUtc,
+    string KeyTier = "software");
 
 /// <summary>
-/// A pending verification-code pairing request awaiting operator approval.
+/// A pending verification-code pairing request awaiting operator approval or peer confirmation.
 /// </summary>
 public sealed record PendingPairRequestInfo(string RequestId, string ClientName, string Platform, string RemoteIp,
-    string VerificationCode, DateTimeOffset ExpiresAtUtc);
+    string VerificationCode, DateTimeOffset ExpiresAtUtc, bool IsApprovedAwaitingPhone = false);

@@ -11,6 +11,15 @@ namespace HongChuangLink.Host;
 public delegate bool DeviceSignatureVerifier(string deviceId, ReadOnlySpan<byte> message,
     ReadOnlySpan<byte> signature);
 
+public enum SessionExchangeStatus
+{
+    Issued,
+    ChallengeExpired,
+    Unauthorized
+}
+
+public readonly record struct SessionExchangeAttempt(SessionExchangeStatus Status, SessionResult? Session);
+
 /// <summary>
 /// In-memory challenge/session authority for asymmetric device authentication. Device private keys never
 /// leave the device: the host proves its own identity with a signature over a transcript, and the device
@@ -118,6 +127,12 @@ public sealed class DeviceSessionAuth
         return buffer;
     }
 
+    public static bool IsValidChallengeRequestFormat(string? deviceId, string? clientNonceHex) =>
+        !string.IsNullOrWhiteSpace(deviceId) &&
+        deviceId.Length <= 64 &&
+        !deviceId.Contains('\0') &&
+        TryParseHex32(clientNonceHex, out _);
+
     public ChallengeResult? IssueChallenge(string? deviceId, string? clientNonceHex, string remoteIp,
         ProbeIdentity identity)
     {
@@ -132,6 +147,8 @@ public sealed class DeviceSessionAuth
         }
 
         var now = _clock.GetUtcNow();
+        string challengeId;
+        byte[] serverNonceBytes;
         lock (_gate)
         {
             PruneExpiredLocked(now);
@@ -155,12 +172,8 @@ public sealed class DeviceSessionAuth
                 EvictOldestLocked();
             }
 
-            var challengeId = NewSecret(18);
-            var serverNonceBytes = RandomNumberGenerator.GetBytes(32);
-            var serverNonceHex = Convert.ToHexString(serverNonceBytes).ToLowerInvariant();
-            var transcript = BuildServerChallengeTranscript(deviceId, clientNonceBytes, serverNonceBytes);
-            var (algorithm, publicKey, signature) = identity.SignServerAuth(transcript);
-
+            challengeId = NewSecret(18);
+            serverNonceBytes = RandomNumberGenerator.GetBytes(32);
             _challenges[challengeId] = new Challenge
             {
                 ChallengeId = challengeId,
@@ -170,94 +183,99 @@ public sealed class DeviceSessionAuth
                 RemoteIp = remoteIp,
                 ExpiresAtUtc = now + ChallengeLifetime
             };
-
-            return new ChallengeResult
-            {
-                ChallengeId = challengeId,
-                ServerNonceHex = serverNonceHex,
-                ServerAlgorithm = algorithm,
-                ServerPublicKey = publicKey,
-                ServerSignature = signature,
-                ExpiresInSeconds = (int)ChallengeLifetime.TotalSeconds
-            };
         }
+
+        var serverNonceHex = Convert.ToHexString(serverNonceBytes).ToLowerInvariant();
+        var transcript = BuildServerChallengeTranscript(deviceId, clientNonceBytes, serverNonceBytes);
+        var (algorithm, publicKey, signature) = identity.SignServerAuth(transcript);
+
+        return new ChallengeResult
+        {
+            ChallengeId = challengeId,
+            ServerNonceHex = serverNonceHex,
+            ServerAlgorithm = algorithm,
+            ServerPublicKey = publicKey,
+            ServerSignature = signature,
+            ExpiresInSeconds = (int)ChallengeLifetime.TotalSeconds
+        };
     }
 
     public SessionResult? ExchangeSession(string? challengeId, string? deviceId, string? signatureBase64,
-        ProbeIdentity identity, DeviceSignatureVerifier verifyDeviceSignature)
+        ProbeIdentity identity, DeviceSignatureVerifier verifyDeviceSignature) =>
+        ExchangeSessionDetailed(challengeId, deviceId, signatureBase64, identity, verifyDeviceSignature).Session;
+
+    public SessionExchangeAttempt ExchangeSessionDetailed(string? challengeId, string? deviceId,
+        string? signatureBase64, ProbeIdentity identity, DeviceSignatureVerifier verifyDeviceSignature)
     {
         if (string.IsNullOrEmpty(challengeId) || string.IsNullOrWhiteSpace(deviceId) ||
             string.IsNullOrWhiteSpace(signatureBase64) || signatureBase64.Length > 256)
         {
-            return null;
+            return new SessionExchangeAttempt(SessionExchangeStatus.Unauthorized, null);
         }
 
         var now = _clock.GetUtcNow();
+        Challenge? entry;
         lock (_gate)
         {
             PruneExpiredLocked(now);
 
             // Single-use regardless of outcome: the challenge is gone the moment it is looked up.
-            if (!_challenges.Remove(challengeId, out var entry))
+            if (!_challenges.Remove(challengeId, out entry) || now >= entry.ExpiresAtUtc)
             {
-                return null;
+                return new SessionExchangeAttempt(SessionExchangeStatus.ChallengeExpired, null);
             }
 
-            if (!string.Equals(entry.DeviceId, deviceId, StringComparison.Ordinal) || now >= entry.ExpiresAtUtc)
+            if (!string.Equals(entry.DeviceId, deviceId, StringComparison.Ordinal))
             {
-                return null;
+                return new SessionExchangeAttempt(SessionExchangeStatus.Unauthorized, null);
             }
+        }
 
-            byte[] signatureBytes;
-            try
-            {
-                signatureBytes = Convert.FromBase64String(signatureBase64);
-            }
-            catch (FormatException)
-            {
-                return null;
-            }
+        byte[] signatureBytes;
+        byte[] serverPinBytes;
+        try
+        {
+            signatureBytes = Convert.FromBase64String(signatureBase64);
+            serverPinBytes = Convert.FromBase64String(identity.ServerPublicKeyPin);
+        }
+        catch (FormatException)
+        {
+            return new SessionExchangeAttempt(SessionExchangeStatus.Unauthorized, null);
+        }
 
-            byte[] serverPinBytes;
-            try
-            {
-                serverPinBytes = Convert.FromBase64String(identity.ServerPublicKeyPin);
-            }
-            catch (FormatException)
-            {
-                return null;
-            }
+        var transcript = BuildClientChallengeTranscript(deviceId!, entry.ClientNonceBytes,
+            entry.ServerNonceBytes, serverPinBytes);
+        if (!verifyDeviceSignature(deviceId!, transcript, signatureBytes))
+        {
+            return new SessionExchangeAttempt(SessionExchangeStatus.Unauthorized, null);
+        }
 
-            var transcript = BuildClientChallengeTranscript(deviceId!, entry.ClientNonceBytes,
-                entry.ServerNonceBytes, serverPinBytes);
-            if (!verifyDeviceSignature(deviceId!, transcript, signatureBytes))
-            {
-                return null;
-            }
-
-            var sessionToken = NewSecret(32);
-            var wsTicket = NewSecret(32);
+        var issuedAt = _clock.GetUtcNow();
+        var sessionToken = NewSecret(32);
+        var wsTicket = NewSecret(32);
+        lock (_gate)
+        {
             _sessions[sessionToken] = new Session
             {
                 DeviceId = deviceId!,
-                ExpiresAtUtc = now + SessionLifetime
+                ExpiresAtUtc = issuedAt + SessionLifetime
             };
             _wsTickets[wsTicket] = new WsTicket
             {
                 DeviceId = deviceId!,
                 ClientNonceBytes = entry.ClientNonceBytes,
                 ServerNonceBytes = entry.ServerNonceBytes,
-                ExpiresAtUtc = now + WsTicketLifetime
-            };
-
-            return new SessionResult
-            {
-                SessionToken = sessionToken,
-                ExpiresInSeconds = (int)SessionLifetime.TotalSeconds,
-                WsTicket = wsTicket,
-                WsTicketExpiresInSeconds = (int)WsTicketLifetime.TotalSeconds
+                ExpiresAtUtc = issuedAt + WsTicketLifetime
             };
         }
+
+        return new SessionExchangeAttempt(SessionExchangeStatus.Issued, new SessionResult
+        {
+            SessionToken = sessionToken,
+            ExpiresInSeconds = (int)SessionLifetime.TotalSeconds,
+            WsTicket = wsTicket,
+            WsTicketExpiresInSeconds = (int)WsTicketLifetime.TotalSeconds
+        });
     }
 
     public WsTicketResult? IssueWsTicketFromSession(string? sessionToken, string? clientNonceHex)
@@ -370,21 +388,22 @@ public sealed class DeviceSessionAuth
         }
 
         var now = _clock.GetUtcNow();
+        WsTicket? entry;
         lock (_gate)
         {
             // Single-use: the ticket is removed whether or not it turns out to be usable.
-            if (!_wsTickets.Remove(ticket, out var entry) || now >= entry.ExpiresAtUtc)
+            if (!_wsTickets.Remove(ticket, out entry) || now >= entry.ExpiresAtUtc)
             {
                 return false;
             }
-
-            var transcript = BuildWsHelloTranscript(entry.DeviceId, entry.ClientNonceBytes, entry.ServerNonceBytes);
-            var (_, publicKey, signature) = identity.SignServerAuth(transcript);
-            deviceId = entry.DeviceId;
-            serverPublicKey = publicKey;
-            serverProof = signature;
-            return true;
         }
+
+        var transcript = BuildWsHelloTranscript(entry.DeviceId, entry.ClientNonceBytes, entry.ServerNonceBytes);
+        var (_, publicKey, signature) = identity.SignServerAuth(transcript);
+        deviceId = entry.DeviceId;
+        serverPublicKey = publicKey;
+        serverProof = signature;
+        return true;
     }
 
     public void RevokeDevice(string? deviceId)

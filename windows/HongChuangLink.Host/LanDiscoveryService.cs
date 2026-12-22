@@ -31,6 +31,7 @@ public sealed class LanDiscoveryService : IDisposable
     private readonly Func<bool> _autoScanEnabled;
     private readonly Func<IReadOnlyList<string>> _knownIpAddresses;
     private readonly Func<IReadOnlyList<string>> _pairedDeviceIds;
+    private readonly Func<string, string, string, string, bool>? _isPairedDevice;
     private readonly IPAddress? _boundAddress;
     private readonly Func<bool>? _allowActiveBroadcast;
     private readonly string _instanceId;
@@ -50,7 +51,8 @@ public sealed class LanDiscoveryService : IDisposable
     public LanDiscoveryService(string instanceId, string deviceName, int httpsPort, Func<bool> autoScanEnabled,
         Func<IReadOnlyList<string>> knownIpAddresses, Func<IReadOnlyList<string>> pairedDeviceIds,
         TimeProvider? clock = null, ILogger? logger = null, IPAddress? boundAddress = null,
-        Func<bool>? allowActiveBroadcast = null)
+        Func<bool>? allowActiveBroadcast = null,
+        Func<string, string, string, string, bool>? isPairedDevice = null)
     {
         _instanceId = instanceId;
         _deviceName = deviceName;
@@ -62,6 +64,7 @@ public sealed class LanDiscoveryService : IDisposable
         _logger = logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
         _boundAddress = boundAddress;
         _allowActiveBroadcast = allowActiveBroadcast;
+        _isPairedDevice = isPairedDevice;
     }
 
     private bool HasBoundAddress =>
@@ -153,8 +156,10 @@ public sealed class LanDiscoveryService : IDisposable
                 continue;
             }
 
+            var isPaired = paired.Contains(entry.InstanceId) ||
+                           (_isPairedDevice?.Invoke(entry.InstanceId, entry.IpAddress, entry.DeviceName, entry.Platform) ?? false);
             results.Add(new DiscoveredLanDevice(entry.InstanceId, entry.DeviceName, entry.Platform, entry.IpAddress,
-                entry.HttpsPort, entry.LastSeenUtc, paired.Contains(entry.InstanceId)));
+                entry.HttpsPort, entry.LastSeenUtc, isPaired));
         }
 
         return results.OrderByDescending(device => device.LastSeenUtc).ToArray();
@@ -659,10 +664,14 @@ public sealed class LanDiscoveryService : IDisposable
         httpsPort = _httpsPort
     }, JsonOptions);
 
-    private static byte[] BuildProbeBytes() => JsonSerializer.SerializeToUtf8Bytes(new
+    private byte[] BuildProbeBytes() => JsonSerializer.SerializeToUtf8Bytes(new
     {
         type = "hcl_probe",
-        version = 1
+        version = 1,
+        instanceId = _instanceId,
+        deviceName = _deviceName,
+        platform = "windows",
+        httpsPort = _httpsPort
     }, JsonOptions);
 
     private IEnumerable<IPEndPoint> GetBroadcastEndpoints()
