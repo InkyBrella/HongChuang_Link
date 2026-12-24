@@ -11,6 +11,7 @@ import { PairedResponse, pairedTransferRequest } from '../pairing/PairingConnect
 import { closeAllTrustedSessions, isSessionReuseEnabled, setSessionReuseEnabled } from '../pairing/TrustedDeviceSession';
 import { runLinkThroughputBenchmark, ThroughputResult } from './ThroughputBenchmark';
 import { runCrossPlatformVectorSelfTest, VectorSelfTestReport } from './ProtocolVectorSelfTest';
+import { pillGlass } from '../components/ImmersiveGlass';
 
 interface ConnStatsRaw {
   tcpConnections?: number;
@@ -356,6 +357,8 @@ export struct P2DiagnosticsPanel {
         Button('测试 HUKS P-256 硬件密钥签名')
           .id('p2-huks-probe')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isProbingHuks ? 'primary' : 'disabled'))
+          .fontColor(!this.isProbingHuks ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isProbingHuks)
           .onClick(() => {
             this.probeHuksKey();
@@ -369,6 +372,8 @@ export struct P2DiagnosticsPanel {
         Button('读取双端信任根档位')
           .id('p2-check-peer-tier')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isCheckingTier ? 'secondary' : 'disabled'))
+          .fontColor(!this.isCheckingTier ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
           .enabled(!this.isCheckingTier)
           .onClick(() => {
             this.checkPeerTrustTier();
@@ -406,6 +411,8 @@ export struct P2DiagnosticsPanel {
         Button('运行 E1：20×V1 vs 20×V2')
           .id('p2-run-e1-bench')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isRunningE1 ? 'primary' : 'disabled'))
+          .fontColor(!this.isRunningE1 ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isRunningE1)
           .onClick(() => {
             this.runE1Bench();
@@ -434,6 +441,8 @@ export struct P2DiagnosticsPanel {
         Button('运行 16 MiB 上下行吞吐测速')
           .id('p4-run-throughput')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isRunningP4 ? 'primary' : 'disabled'))
+          .fontColor(!this.isRunningP4 ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isRunningP4)
           .onClick(() => {
             this.runThroughputBench();
@@ -462,6 +471,8 @@ export struct P2DiagnosticsPanel {
         Button('运行协议向量自检')
           .id('p5-run-vector-selftest')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isRunningP5 ? 'primary' : 'disabled'))
+          .fontColor(!this.isRunningP5 ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isRunningP5)
           .onClick(() => {
             this.runVectorSelfTest();

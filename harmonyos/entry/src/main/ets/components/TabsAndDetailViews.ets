@@ -3,6 +3,7 @@
  */
 import { common } from '@kit.AbilityKit';
 import { HarmonyIcon } from './HarmonyIcons';
+import { pillGlass } from './ImmersiveGlass';
 import { DownloadPanel } from '../download/DownloadPanel';
 import { UploadPanel } from '../upload/UploadPanel';
 import { ScreenShareStatus } from '../model/FrontendModels';
@@ -110,7 +111,7 @@ export struct TargetComputerHeaderCard {
             .layoutWeight(1)
             .height(38)
             .fontSize(13)
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass('primary'))
             .fontColor('#FFFFFF')
             .onClick(() => this.onGoManageDevices())
           Button('扫码配对', { type: ButtonType.Capsule })
@@ -118,7 +119,7 @@ export struct TargetComputerHeaderCard {
             .layoutWeight(1)
             .height(38)
             .fontSize(13)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => this.onGoQrPair())
         }
@@ -202,9 +203,8 @@ export struct TargetComputerHeaderCard {
               .fontSize(12)
               .height(30)
               .padding({ left: 12, right: 12 })
-              .backgroundColor($r('app.color.card_bg'))
+              .attributeModifier(pillGlass('cardOutline'))
               .fontColor($r('app.color.text_primary'))
-              .border({ width: 0.8, color: $r('app.color.card_border') })
               .onClick(() => this.onGoManageDevices())
           }
         }
@@ -310,7 +310,7 @@ export struct FileTransferHistoryCard {
             .id(`history-clear-${this.transferDirection}`)
             .fontSize(12)
             .height(28)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.clearAll(); })
         }
@@ -345,7 +345,7 @@ export struct FileTransferHistoryCard {
               Button('移除', { type: ButtonType.Capsule })
                 .fontSize(11)
                 .height(24)
-                .backgroundColor($r('app.color.btn_secondary_bg'))
+                .attributeModifier(pillGlass('secondary'))
                 .fontColor($r('app.color.btn_secondary_text'))
                 .onClick(() => { this.removeItem(item.id); })
             }
@@ -953,7 +953,7 @@ export struct DevicesTabView {
           .id(`nearby-request-${item.instanceId}`)
           .fontSize(12)
           .height(30)
-          .backgroundColor($r('app.color.brand_primary'))
+          .attributeModifier(pillGlass(!this.outgoing.active ? 'primary' : 'disabled'))
           .fontColor('#FFFFFF')
           .enabled(!this.outgoing.active)
           .onClick(() => { this.beginRequest(item); })
@@ -1023,7 +1023,7 @@ export struct DevicesTabView {
             .fontSize(12)
             .height(30)
             .margin({ right: 8, bottom: 6 })
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.makeDefault(item.deviceId); })
         }
@@ -1032,7 +1032,7 @@ export struct DevicesTabView {
           .fontSize(12)
           .height(30)
           .margin({ right: 8, bottom: 6 })
-          .backgroundColor($r('app.color.btn_secondary_bg'))
+          .attributeModifier(pillGlass('secondary'))
           .fontColor($r('app.color.btn_secondary_text'))
           .onClick(() => { this.toggleEditEndpoint(item); })
 
@@ -1041,9 +1041,9 @@ export struct DevicesTabView {
           .fontSize(12)
           .height(30)
           .margin({ right: 8, bottom: 6 })
-          .backgroundColor((!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
-            ? $r('app.color.brand_primary')
-            : $r('app.color.btn_disabled_bg'))
+          .attributeModifier(pillGlass((!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
+            ? 'primary'
+            : 'disabled'))
           .fontColor((!item.isOnline && !item.needsRepairing && this.connectingDeviceId.length === 0)
             ? '#FFFFFF'
             : $r('app.color.btn_disabled_text'))
@@ -1055,9 +1055,9 @@ export struct DevicesTabView {
           .fontSize(12)
           .height(30)
           .margin({ right: 8, bottom: 6 })
-          .backgroundColor((item.isOnline && this.connectingDeviceId.length === 0)
-            ? $r('app.color.btn_secondary_bg')
-            : $r('app.color.btn_disabled_bg'))
+          .attributeModifier(pillGlass((item.isOnline && this.connectingDeviceId.length === 0)
+            ? 'secondary'
+            : 'disabled'))
           .fontColor((item.isOnline && this.connectingDeviceId.length === 0)
             ? $r('app.color.btn_secondary_text')
             : $r('app.color.btn_disabled_text'))
@@ -1069,7 +1069,7 @@ export struct DevicesTabView {
           .fontSize(12)
           .height(30)
           .margin({ right: 8, bottom: 6 })
-          .backgroundColor($r('app.color.status_danger_bg'))
+          .attributeModifier(pillGlass('dangerSoft'))
           .fontColor($r('app.color.status_danger_fg'))
           .onClick(() => { this.deletePairing(item.deviceId); })
       }
@@ -1089,7 +1089,7 @@ export struct DevicesTabView {
             .id('paired-addr-save-' + item.deviceId)
             .fontSize(12)
             .height(34)
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass(this.savingEndpointDeviceId.length === 0 ? 'primary' : 'disabled'))
             .fontColor('#FFFFFF')
             .enabled(this.savingEndpointDeviceId.length === 0)
             .onClick(() => { this.submitEndpointUpdate(item); })
@@ -1115,7 +1115,7 @@ export struct DevicesTabView {
             .id('outgoing-cancel')
             .fontSize(12)
             .height(28)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.cancelWaiting(); })
         }
@@ -1141,7 +1141,7 @@ export struct DevicesTabView {
             .fontSize(12)
             .height(32)
             .layoutWeight(1)
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass((!this.outgoing.userConfirmedCode && !this.confirmingCode) ? 'primary' : 'disabled'))
             .fontColor('#FFFFFF')
             .enabled(!this.outgoing.userConfirmedCode && !this.confirmingCode)
             .onClick(() => { this.confirmCodeMatch(); })
@@ -1149,7 +1149,7 @@ export struct DevicesTabView {
             .id('outgoing-cancel-code')
             .fontSize(12)
             .height(32)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass(!this.confirmingCode ? 'secondary' : 'disabled'))
             .fontColor($r('app.color.btn_secondary_text'))
             .enabled(!this.confirmingCode)
             .onClick(() => { this.cancelWaiting(); })
@@ -1181,14 +1181,14 @@ export struct DevicesTabView {
           Button(this.scanning ? '正在扫描…' : '扫描附近电脑')
             .id('devices-scan-nearby')
             .layoutWeight(1)
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass(!this.scanning ? 'primary' : 'disabled'))
             .fontColor('#FFFFFF')
             .enabled(!this.scanning)
             .onClick(() => { this.startScan(); })
           Button('扫码配对')
             .id('devices-pair-qr')
             .layoutWeight(1)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => this.onOpenRoute('QrPair'))
         }
@@ -1427,7 +1427,7 @@ export struct DeviceDetailView {
             .fontColor($r('app.color.text_secondary'))
           Button('去扫码配对')
             .width('100%')
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass('primary'))
             .fontColor('#FFFFFF')
             .onClick(() => this.onOpenRoute('QrPair'))
         }
@@ -1447,17 +1447,17 @@ export struct DeviceDetailView {
             .fontColor($r('app.color.text_secondary'))
           Button('发送文件到电脑')
             .width('100%')
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass('primary'))
             .fontColor('#FFFFFF')
             .onClick(() => this.onOpenRoute('SendFile'))
           Button('接收电脑分享')
             .width('100%')
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => this.onOpenRoute('ReceiveShare'))
           Button('扫码配对新电脑')
             .width('100%')
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => this.onOpenRoute('QrPair'))
         }

@@ -6,6 +6,7 @@ import { http } from '@kit.NetworkKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ScreenShareStatus } from '../model/FrontendModels';
 import { TargetComputerHeaderCard } from './TabsAndDetailViews';
+import { pillGlass } from './ImmersiveGlass';
 import { canSavePairing, savePairing, setPairingFilesDir } from '../pairing/PairingAsset';
 import { PairingInvitation, parsePairedDeviceResponse, parsePairingCode } from '../pairing/PairingCode';
 import {
@@ -341,7 +342,7 @@ export struct QrPairView {
           .id('qr-pair-scan')
           .width('100%')
           .height(44)
-          .backgroundColor($r('app.color.brand_primary'))
+          .attributeModifier(pillGlass((!this.isScanning && !this.isPairing) ? 'primary' : 'disabled'))
           .fontColor('#FFFFFF')
           .enabled(!this.isScanning && !this.isPairing)
           .onClick(() => { this.scanPairingCode(); })
@@ -372,14 +373,14 @@ export struct QrPairView {
               .id('qr-pair-confirm')
               .layoutWeight(1)
               .height(42)
-              .backgroundColor($r('app.color.brand_primary'))
+              .attributeModifier(pillGlass(!this.isPairing ? 'primary' : 'disabled'))
               .fontColor('#FFFFFF')
               .enabled(!this.isPairing)
               .onClick(() => { this.confirmPairing(); })
             Button('取消', { type: ButtonType.Capsule })
               .layoutWeight(1)
               .height(42)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .attributeModifier(pillGlass(!this.isPairing ? 'secondary' : 'disabled'))
               .fontColor($r('app.color.btn_secondary_text'))
               .enabled(!this.isPairing)
               .onClick(() => { this.preview = undefined; })
@@ -559,7 +560,7 @@ export struct ScreenShareView {
             .id('stop-screen-share')
             .width('100%')
             .height(44)
-            .backgroundColor('#D93026')
+            .attributeModifier(pillGlass('dangerSolid'))
             .fontColor('#FFFFFF')
             .onClick(() => this.onStopShare())
         } else {
@@ -567,7 +568,7 @@ export struct ScreenShareView {
             .id('request-screen-share')
             .width('100%')
             .height(44)
-            .backgroundColor(this.hasPairing ? $r('app.color.brand_primary') : $r('app.color.btn_disabled_bg'))
+            .attributeModifier(pillGlass(this.hasPairing ? 'primary' : 'disabled'))
             .fontColor(this.hasPairing ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
             .enabled(this.hasPairing)
             .onClick(() => this.onRequestShare())
@@ -592,7 +593,9 @@ export struct ScreenShareView {
             .layoutWeight(1)
             .fontSize(12)
             .height(38)
-            .backgroundColor(this.resolutionPreset === '720p' ? $r('app.color.brand_primary') : $r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass(this.presetSwitchable()
+              ? (this.resolutionPreset === '720p' ? 'primary' : 'secondary')
+              : 'disabled'))
             .fontColor(this.resolutionPreset === '720p' ? '#FFFFFF' : $r('app.color.btn_secondary_text'))
             .enabled(this.presetSwitchable())
             .onClick(() => {
@@ -603,7 +606,9 @@ export struct ScreenShareView {
             .layoutWeight(1)
             .fontSize(12)
             .height(38)
-            .backgroundColor(this.resolutionPreset === '1080p' ? $r('app.color.brand_primary') : $r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass(this.presetSwitchable()
+              ? (this.resolutionPreset === '1080p' ? 'primary' : 'secondary')
+              : 'disabled'))
             .fontColor(this.resolutionPreset === '1080p' ? '#FFFFFF' : $r('app.color.btn_secondary_text'))
             .enabled(this.presetSwitchable())
             .onClick(() => {

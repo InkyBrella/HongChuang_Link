@@ -5,6 +5,7 @@ import { common } from '@kit.AbilityKit';
 import { AutoConnectOption, createAutoConnectOptions, SendDraft } from '../model/FrontendModels';
 import { InboundComputerMessage, SentComputerMessage } from '../messages/MessageClient';
 import { TargetComputerHeaderCard } from './TabsAndDetailViews';
+import { pillGlass } from './ImmersiveGlass';
 import {
   AppThemeMode,
   AutoConnectMode,
@@ -176,7 +177,7 @@ export struct SendConfirmView {
             .fontSize(13)
             .height(40)
             .layoutWeight(1)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.onClearDraft(); })
           Button(this.draft.sendStatus === 'sending' ? '发送中…' : '发送到电脑', { type: ButtonType.Capsule })
@@ -184,7 +185,7 @@ export struct SendConfirmView {
             .fontSize(13)
             .height(40)
             .layoutWeight(1)
-            .backgroundColor(this.hasPairing ? $r('app.color.brand_primary') : $r('app.color.btn_disabled_bg'))
+            .attributeModifier(pillGlass((this.hasPairing && this.draft.sendStatus !== 'sending') ? 'primary' : 'disabled'))
             .fontColor(this.hasPairing ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
             .enabled(this.hasPairing && this.draft.sendStatus !== 'sending')
             .onClick(() => { this.onSendDraft(); })
@@ -201,14 +202,14 @@ export struct SendConfirmView {
               .id('send-queue-flush')
               .fontSize(11)
               .height(28)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .attributeModifier(pillGlass('secondary'))
               .fontColor($r('app.color.btn_secondary_text'))
               .onClick(() => { this.onRetryQueue(); })
             Button('清空')
               .id('send-queue-clear')
               .fontSize(11)
               .height(28)
-              .backgroundColor($r('app.color.status_danger_bg'))
+              .attributeModifier(pillGlass('dangerSoft'))
               .fontColor($r('app.color.status_danger_fg'))
               .onClick(() => { this.onClearQueue(); })
           }
@@ -238,7 +239,7 @@ export struct SendConfirmView {
               .id('inbound-msg-clear')
               .fontSize(12)
               .height(28)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .attributeModifier(pillGlass('secondary'))
               .fontColor($r('app.color.btn_secondary_text'))
               .onClick(() => { this.onClearAllHistory(); })
           }
@@ -270,7 +271,7 @@ export struct SendConfirmView {
                   .id('inbound-copy-' + item.key)
                   .fontSize(11)
                   .height(24)
-                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .attributeModifier(pillGlass('secondary'))
                   .fontColor($r('app.color.btn_secondary_text'))
                   .onClick(() => { this.onCopyInbound(item.content); })
               }
@@ -471,15 +472,13 @@ export struct SettingsPrivacyView {
 
   @Builder
   ThemeSegment(option: ThemeSegmentOption) {
-    Text(option.label)
+    Button(option.label, { type: ButtonType.Capsule })
       .id(`theme-mode-${option.mode}`)
       .fontSize(12)
       .fontColor(this.themeMode === option.mode ? '#FFFFFF' : $r('app.color.text_primary'))
-      .backgroundColor(this.themeMode === option.mode ? $r('app.color.brand_primary') : $r('app.color.card_subtle_bg'))
+      .attributeModifier(pillGlass(this.themeMode === option.mode ? 'primary' : 'secondary'))
       .padding({ left: 10, right: 10, top: 9, bottom: 9 })
-      .borderRadius(999)
       .layoutWeight(1)
-      .textAlign(TextAlign.Center)
       .onClick(() => {
         this.switchTheme(option.mode);
       })
@@ -487,15 +486,13 @@ export struct SettingsPrivacyView {
 
   @Builder
   ModeSegment(option: AutoConnectOption) {
-    Text(option.label)
+    Button(option.label, { type: ButtonType.Capsule })
       .id(`auto-connect-${option.mode}`)
       .fontSize(12)
       .fontColor(this.autoConnectMode === option.mode ? '#FFFFFF' : $r('app.color.text_primary'))
-      .backgroundColor(this.autoConnectMode === option.mode ? $r('app.color.brand_primary') : $r('app.color.card_subtle_bg'))
+      .attributeModifier(pillGlass(this.autoConnectMode === option.mode ? 'primary' : 'secondary'))
       .padding({ left: 10, right: 10, top: 9, bottom: 9 })
-      .borderRadius(999)
       .layoutWeight(1)
-      .textAlign(TextAlign.Center)
       .onClick(() => {
         if (this.autoConnectMode === option.mode) {
           return;
@@ -543,7 +540,7 @@ export struct SettingsPrivacyView {
             .fontSize(13)
             .height(36)
             .width('100%')
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass('primary'))
             .fontColor('#FFFFFF')
             .onClick(() => { this.onOpenQrPair(); })
         } else {
@@ -559,7 +556,7 @@ export struct SettingsPrivacyView {
           Button('扫码添加或更换电脑')
             .fontSize(12)
             .height(32)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass('secondary'))
             .fontColor($r('app.color.btn_secondary_text'))
             .onClick(() => { this.onOpenQrPair(); })
         }
@@ -740,7 +737,7 @@ export struct SettingsPrivacyView {
               .id('settings-open-diagnostics')
               .fontSize(13)
               .width('100%')
-              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .attributeModifier(pillGlass('secondary'))
               .fontColor($r('app.color.btn_secondary_text'))
               .onClick(() => { this.onOpenDiagnostics(); })
           }

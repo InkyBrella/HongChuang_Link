@@ -6,6 +6,7 @@
 import { BusinessError } from '@kit.BasicServicesKit';
 import { picker } from '@kit.CoreFileKit';
 import { DownloadOffer, findDownloadOffer } from './DownloadConnection';
+import { pillGlass } from '../components/ImmersiveGlass';
 import { formatTransferBytes, recordFileTransferHistory } from '../services/TransferHistoryStore';
 import {
   acquireDirectDownloadDirectory,
@@ -415,7 +416,7 @@ export struct DownloadPanel {
           .id('download-find')
           .width('100%')
           .height(40)
-          .backgroundColor($r('app.color.brand_primary'))
+          .attributeModifier(pillGlass((!this.working && !this.blocked && !this.loading) ? 'primary' : 'disabled'))
           .fontColor('#FFFFFF')
           .enabled(!this.working && !this.blocked && !this.loading)
           .onClick(() => { this.findShare(); })
@@ -433,7 +434,7 @@ export struct DownloadPanel {
               .id('download-refresh')
               .fontSize(12)
               .height(28)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .attributeModifier(pillGlass((!this.working && !this.blocked && !this.loading) ? 'secondary' : 'disabled'))
               .fontColor($r('app.color.btn_secondary_text'))
               .enabled(!this.working && !this.blocked && !this.loading)
               .onClick(() => { this.findShare(); })
@@ -467,7 +468,7 @@ export struct DownloadPanel {
               .id('download-save')
               .layoutWeight(1)
               .height(38)
-              .backgroundColor($r('app.color.brand_primary'))
+              .attributeModifier(pillGlass((!this.working && !this.blocked) ? 'primary' : 'disabled'))
               .fontColor('#FFFFFF')
               .enabled(!this.working && !this.blocked)
               .onClick(() => { this.chooseDestination(); })
@@ -476,7 +477,7 @@ export struct DownloadPanel {
               .id('download-start')
               .layoutWeight(1)
               .height(38)
-              .backgroundColor($r('app.color.brand_primary'))
+              .attributeModifier(pillGlass((!this.working && !this.blocked) ? 'primary' : 'disabled'))
               .fontColor('#FFFFFF')
               .enabled(!this.working && !this.blocked)
               .onClick(() => { this.startDownload(); })
@@ -485,7 +486,7 @@ export struct DownloadPanel {
             .id('download-cancel')
             .layoutWeight(1)
             .height(38)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass(((this.downloading && !this.cancelling) || (!this.working && !this.blocked)) ? 'secondary' : 'disabled'))
             .fontColor($r('app.color.btn_secondary_text'))
             .enabled((this.downloading && !this.cancelling) || (!this.working && !this.blocked))
             .onClick(() => { this.cancelDownload(); })

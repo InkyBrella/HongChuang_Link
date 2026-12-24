@@ -21,6 +21,7 @@ import { UploadPanel } from '../upload/UploadPanel';
 import { DownloadPanel } from '../download/DownloadPanel';
 import { P1SpikePanel } from './P1SpikePanel';
 import { P2DiagnosticsPanel } from './P2DiagnosticsPanel';
+import { pillGlass } from '../components/ImmersiveGlass';
 
 interface HealthResponse {
   status: string;
@@ -367,6 +368,12 @@ export struct DiagnosticsView {
         Button('扫描配对码')
           .id('pairing-scan')
           .width('100%')
+          .attributeModifier(pillGlass(
+            (!this.isScanning && !this.isChecking && !this.isPairing && !this.isUploading && !this.isDownloading)
+              ? 'primary' : 'disabled'))
+          .fontColor(
+            (!this.isScanning && !this.isChecking && !this.isPairing && !this.isUploading && !this.isDownloading)
+              ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isScanning && !this.isChecking && !this.isPairing && !this.isUploading && !this.isDownloading)
           .onClick(() => { this.scanPairingCode(); })
         if (this.preview !== undefined) {
@@ -382,15 +389,25 @@ export struct DiagnosticsView {
           Button(this.savedPairing !== undefined ? '确认更换配对' : '确认配对')
             .id('pairing-confirm')
             .width('100%')
+            .attributeModifier(pillGlass(
+              (!this.isChecking && !this.isPairing && !this.isUploading && !this.isDownloading)
+                ? 'primary' : 'disabled'))
+            .fontColor(
+              (!this.isChecking && !this.isPairing && !this.isUploading && !this.isDownloading)
+                ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
             .enabled(!this.isChecking && !this.isPairing && !this.isUploading && !this.isDownloading)
             .onClick(() => { this.confirmPairing(); })
           Row({ space: 12 }) {
             if (!this.pairingOnly) {
               Button('用于连接测试')
+                .attributeModifier(pillGlass(!this.isChecking ? 'secondary' : 'disabled'))
+                .fontColor(!this.isChecking ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
                 .enabled(!this.isChecking)
                 .onClick(() => { this.usePairingPreview(); })
             }
             Button('取消')
+              .attributeModifier(pillGlass(!this.isPairing ? 'secondary' : 'disabled'))
+              .fontColor(!this.isPairing ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
               .enabled(!this.isPairing)
               .onClick(() => { this.preview = undefined; })
           }
@@ -439,6 +456,11 @@ export struct DiagnosticsView {
 
           if (!this.pairingOnly) {
             Button('使用已保存连接')
+              .attributeModifier(pillGlass(
+                (!this.isChecking && !this.isPairing && !this.isScanning) ? 'secondary' : 'disabled'))
+              .fontColor(
+                (!this.isChecking && !this.isPairing && !this.isScanning)
+                  ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
               .enabled(!this.isChecking && !this.isPairing && !this.isScanning)
               .onClick(() => {
                 const saved = this.savedPairing;
@@ -544,6 +566,11 @@ export struct DiagnosticsView {
         Button('测试连接')
           .id('health-check')
           .width('100%')
+          .attributeModifier(pillGlass(
+            (!this.isChecking && !this.isScanning && !this.isPairing) ? 'primary' : 'disabled'))
+          .fontColor(
+            (!this.isChecking && !this.isScanning && !this.isPairing)
+              ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isChecking && !this.isScanning && !this.isPairing)
           .onClick(() => { this.checkHealth(); })
         if (this.status.length > 0) {
@@ -555,6 +582,13 @@ export struct DiagnosticsView {
           Button(this.isCheckingWss ? '正在测试 WSS…' : '测试控制通道（WSS）')
             .id('m0-wss-check')
             .width('100%')
+            .attributeModifier(pillGlass(
+              (!this.isCheckingWss && !this.isChecking && !this.isPairing &&
+                !this.isScanning && !this.isUploading && !this.isDownloading) ? 'primary' : 'disabled'))
+            .fontColor(
+              (!this.isCheckingWss && !this.isChecking && !this.isPairing &&
+                !this.isScanning && !this.isUploading && !this.isDownloading)
+                ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
             .enabled(!this.isCheckingWss && !this.isChecking && !this.isPairing &&
               !this.isScanning && !this.isUploading && !this.isDownloading)
             .onClick(() => { this.checkM0ControlWebSocket(); })

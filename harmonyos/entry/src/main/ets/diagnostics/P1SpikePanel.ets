@@ -12,6 +12,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import * as hclScreenSpike from 'libhcl_screen_spike.so';
 import { testM0ControlWebSocket } from '../pairing/M0WebSocketProbe';
+import { pillGlass } from '../components/ImmersiveGlass';
 
 interface SpikeStatsPayload {
   running?: boolean;
@@ -655,6 +656,8 @@ export struct P1SpikePanel {
         Button('探测编码器与 TSVC')
           .id('p1-probe-encoder')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isSpiking ? 'secondary' : 'disabled'))
+          .fontColor(!this.isSpiking ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
           .enabled(!this.isSpiking)
           .onClick(() => {
             this.probeEncoders();
@@ -679,6 +682,8 @@ export struct P1SpikePanel {
         Button('开始录屏硬编预研')
           .id('p1-start-spike')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isSpiking ? 'primary' : 'disabled'))
+          .fontColor(!this.isSpiking ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isSpiking)
           .onClick(() => {
             this.startScreenSpikeProbe();
@@ -686,6 +691,8 @@ export struct P1SpikePanel {
         Button('停止录屏并落盘报告')
           .id('p1-stop-spike')
           .width('100%')
+          .attributeModifier(pillGlass(this.isSpiking ? 'secondary' : 'disabled'))
+          .fontColor(this.isSpiking ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
           .enabled(this.isSpiking)
           .onClick(() => {
             this.stopScreenSpikeProbe();
@@ -715,6 +722,8 @@ export struct P1SpikePanel {
         Button('测试通知授权与 15s 后台任务')
           .id('p1-bg-datatransfer')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isTestingBg ? 'secondary' : 'disabled'))
+          .fontColor(!this.isTestingBg ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
           .enabled(!this.isTestingBg)
           .onClick(() => {
             this.runDataTransferProbe();
@@ -741,6 +750,8 @@ export struct P1SpikePanel {
         Button('运行 8 步信任隔离矩阵')
           .id('p1-trust-matrix')
           .width('100%')
+          .attributeModifier(pillGlass(!this.isRunningMatrix ? 'secondary' : 'disabled'))
+          .fontColor(!this.isRunningMatrix ? $r('app.color.btn_secondary_text') : $r('app.color.btn_disabled_text'))
           .enabled(!this.isRunningMatrix)
           .onClick(() => {
             this.runTrustMatrix();

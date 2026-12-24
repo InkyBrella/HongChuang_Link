@@ -4,6 +4,7 @@
  * 按钮可用性控制，以及 Windows 已确认偏移量的进度展示。
  */
 import { picker } from '@kit.CoreFileKit';
+import { pillGlass } from '../components/ImmersiveGlass';
 import {
   ActiveUploadSnapshot,
   cancelUpload,
@@ -278,7 +279,7 @@ export struct UploadPanel {
           .id('upload-choose')
           .width('100%')
           .height(40)
-          .backgroundColor($r('app.color.brand_primary'))
+          .attributeModifier(pillGlass((!this.working && !this.pairingBusy && !this.restoring) ? 'primary' : 'disabled'))
           .fontColor('#FFFFFF')
           .enabled(!this.working && !this.pairingBusy && !this.restoring)
           .onClick(() => { this.chooseFile(); })
@@ -295,7 +296,7 @@ export struct UploadPanel {
             Button('重选新文件')
               .fontSize(12)
               .height(28)
-              .backgroundColor($r('app.color.btn_secondary_bg'))
+              .attributeModifier(pillGlass((!this.working && !this.pairingBusy && !this.restoring) ? 'secondary' : 'disabled'))
               .fontColor($r('app.color.btn_secondary_text'))
               .enabled(!this.working && !this.pairingBusy && !this.restoring)
               .onClick(() => { this.chooseFile(); })
@@ -329,7 +330,7 @@ export struct UploadPanel {
             .id('upload-send')
             .layoutWeight(1)
             .height(38)
-            .backgroundColor($r('app.color.brand_primary'))
+            .attributeModifier(pillGlass((!this.working && !this.pairingBusy) ? 'primary' : 'disabled'))
             .fontColor('#FFFFFF')
             .enabled(!this.working && !this.pairingBusy)
             .onClick(() => { this.startUpload(); })
@@ -337,7 +338,7 @@ export struct UploadPanel {
             .id('upload-cancel')
             .layoutWeight(1)
             .height(38)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass(((this.uploading && !this.cancelling) || (!this.working && !this.pairingBusy && !this.restoring)) ? 'secondary' : 'disabled'))
             .fontColor($r('app.color.btn_secondary_text'))
             .enabled((this.uploading && !this.cancelling) || (!this.working && !this.pairingBusy && !this.restoring))
             .onClick(() => { this.discardUpload(); })
@@ -349,7 +350,7 @@ export struct UploadPanel {
             .id('upload-reselect')
             .width('100%')
             .height(36)
-            .backgroundColor($r('app.color.btn_secondary_bg'))
+            .attributeModifier(pillGlass((!this.working && !this.pairingBusy) ? 'secondary' : 'disabled'))
             .fontColor($r('app.color.btn_secondary_text'))
             .enabled(!this.working && !this.pairingBusy)
             .onClick(() => { this.chooseFile(this.draft); })
