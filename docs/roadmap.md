@@ -59,6 +59,23 @@
 - HarmonyOS 系统分享接入：手机系统分享面板可将内容直接投递到已配对电脑。
 - 验收：多文件与文件夹打包后可断点续传且完整性一致；系统分享来源与去重可核验。
 
+## V0.2.0 阶段开发与验收进度
+
+- [x] **HarmonyOS API 26 正式升级**：基于 API 变更助手扫描结果（1,406 条去重后核查 4 处行为变更均已有安全保护），将 `compatibleSdkVersion` 升至 `26.0.0` 并精简冗余 `deviceInfo.apiAvailable('26.0.0')` 门控。
+  - 验证环境：DevEco Studio `hvigorw.bat assembleHap --no-daemon` 编译通过（0 error）。
+- [x] **修复底部悬浮胶囊双机选中指示差异**：引入 `TabsController` 统一 `selectTab()` 驱动消除 `openRoute` / `onGoDevicesTab` 导致的选中态脱节；调整 `barWidth`（`small: 300 / medium: 320 / large: 360`）与 `barSideMargin: 12` 以适配窄屏（如 Mate 60 Pro ~360vp）并采用 `ImmersiveStyle.REGULAR` 保持文字图标清晰居中、零省略号。
+  - 验证环境：**实体手机 `nova 14 Ultra`（`MRT-AL10` / HarmonyOS `7.0.0.130` / API 26）** 实测冷启动及深浅色切换，「设备 / 传输 / 设置」三页签蓝色高亮与当前页 100% 同步，截图核查零断层、零省略号、Faultlogger `jscrash` 新增 `0` 条。（注：API 26 `barFloatingStyle` 静态选中态本身不常驻椭圆滑块；`Mate 60 Pro` 窄屏实机待复测。）
+- [x] **HarmonyOS 系统分享直投默认电脑（3C）**：`module.json5` 扩充 `general.image / video / audio / file / object` 至 `maxFileSupported: 50`；`SystemShareBridge.ets` 汇总全部记录并支持多文件 URI 去重；`UploadPanel.ets` 新增 `enqueueIncomingUploadUris`（空闲立即直投、传输中追加队尾不中断当前任务）；`Index.ets` 支持文件多图与文本链接直投默认电脑及 Toast 状态反馈。
+  - 验证环境：DevEco `arkts_check` 与 `hvigorw.bat assembleHap --no-daemon` 通过；真实相册/文件管理器分享直投双端联调待手动复测。
+- [x] **Windows → HarmonyOS 对等多文件/文件夹打包分享（3C）**：新增 `SharePackageBuilder` 流式无压缩 ZIP 打包器（`ArrayPool`、跳过符号链接/重解析点、路径穿越防护、重名去重、8 GiB 上限、引用计数延迟删临时包与 24h 孤儿清理）；WinUI「向手机分享文件」支持多选文件与选择文件夹，并展示打包进度；单文件保持零拷贝原路直通。
+  - 验证环境：**Windows 本机**（.NET SDK 10.0.405）Release `-warnaserror` 构建 0 警告 0 错误，`SharePackageTests`（含修复后的 24h 孤儿清理测试顺序）随全量 `95 / 95` xUnit 测试通过。
+- [x] **Windows 纯 Win32 系统托盘常驻与可选开机自启**：新增 `DesktopPreferencesStore`（`MinimizeToTrayEnabled` 默认开）、`StartupRegistrationService`（HKCU Run `--minimized`，默认关）、`SystemTrayService`（纯 Win32 `Shell_NotifyIconW`，支持 `TaskbarCreated` 重建与右键菜单）；拦截 `AppWindow.Closing` 隐藏进托盘并首次弹气泡；「设置与隐私」新增「系统与常驻」卡片与托盘菜单实时同步。
+  - 验证环境：**Windows 本机** Release 构建 0 警告 0 错误，冷启动冒烟存活正常且 `crash.log` 零新增；托盘气泡、`explorer.exe` 重启图标恢复与开机 `--minimized` 静默自启待桌面人工复测。
+- [x] **无线触控板 + PPT 演示翻页器 + 媒体键遥控**：复用现有加密 `WSS /v1/control` 通道，零新端口/防火墙规则。Windows 新增 `RemoteInputProtocol`（严格 11 键白名单、`move [-320,320]` / `scroll [-600,600]` 限幅与频次限流）、`Win32RemoteInputInjector`（`SendInput` 默认关闭、遵循 UIPI、急停释放 `LEFTUP`）；设备页与设置页新增同步授权开关、全页常驻红色警示条与「一键急停」按钮，断连/撤销/停宿主自动急停。HarmonyOS 新增 `ControlChannelManager` 遥控收发、`RemoteControlView` 专页及「传输」页通栏「遥控触控」卡片。
+  - 验证环境：**Windows 本机** Release 构建 0 警告 0 错误，`RemoteInputProtocolTests` 随全量 `95 / 95` xUnit 测试通过；**实体手机 `nova 14 Ultra`（API 26）** 实拍「传输」页入口与「无线触控与 PPT 遥控」专页渲染正常、零崩溃。真实双端在线触控板/PPT 翻页/UIPI 拦截待联调复测。
+- [ ] **待人工/双端复测项**：`Mate 60 Pro` 窄屏胶囊复测；相册/文件管理器多文件分享直投实测；Windows 多文件/文件夹打包供手机下载完整性复测；桌面托盘右键、`explorer` 重启与开机自启实测；在线无线触控、PPT 翻页与管理员窗口 UIPI 拦截提示实测。
+- [ ] **正式切版与上架准备**：确认上述人工复测通过后再更新版本号并发布 `v0.2.0` Release；上架前须替换 `com.example.hongchuanglink` 正式包名并完成电子版权证书、备案评估与正式 Release `.p12/.cer/.p7b` 签发。
+
 
 ## M0 后端任务清单
 
