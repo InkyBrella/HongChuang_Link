@@ -12,6 +12,7 @@ import {
   pillGlass
 } from '../components/ImmersiveGlass';
 import { QrPairView, ScreenShareView } from '../components/PairingAndShareViews';
+import { RemoteControlView } from '../components/RemoteControlView';
 import { SendConfirmView, SettingsPrivacyView } from '../components/SendAndSettingsViews';
 import {
   DeviceDetailView,
@@ -82,9 +83,7 @@ import {
   unsubscribeControlEvents,
   unsubscribeForegroundClipboardPrompt
 } from '../services/DiscoveryUiBridge';
-import { prepareUpload } from '../upload/UploadFile';
-import { loadUploadDraft, saveUploadDraft } from '../upload/UploadDraftStore';
-import { cancelUpload, hasActiveUpload } from '../upload/UploadClient';
+import { enqueueIncomingUploadUris } from '../upload/UploadPanel';
 import {
   ScreenSessionUiState,
   ScreenShareSessionManager,
@@ -161,6 +160,7 @@ struct Index {
   @StorageProp('topSafeInsetVp') private topSafeInsetVp: number = 0;
   @StorageProp('bottomSafeInsetVp') private bottomSafeInsetVp: number = 0;
   private readonly floatingTabsModifier: FloatingTabsModifier = new FloatingTabsModifier();
+  private readonly tabsController: TabsController = new TabsController();
   private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
 
@@ -375,11 +375,30 @@ struct Index {
     this.refreshSavedPairing();
   }
 
+  /**
+   * 统一三页签切换入口：状态变量驱动内容与图标着色，同时经 TabsController.changeIndex
+   * 显式驱动 API 26 悬浮胶囊底栏的选中滑块，避免 index 单向绑定在 barFloatingStyle 下
+   * 出现「文字已选中但滑块停在旧页签 / 无滑块」的设备差异。
+   */
+  private selectTab(index: number, syncController: boolean = true): void {
+    const target: number = index < 0 ? 0 : (index > 2 ? 2 : index);
+    if (this.currentTab !== target) {
+      this.currentTab = target;
+    }
+    if (syncController) {
+      try {
+        this.tabsController.changeIndex(target);
+      } catch (_) {
+      }
+    }
+    this.refreshSavedPairing();
+  }
+
   private goManageDevicesTab(): void {
     if (this.navStack.getAllPathName().length > 0) {
       this.navStack.clear();
     }
-    this.currentTab = 0;
+    this.selectTab(0);
     this.refreshSavedPairing();
   }
 
@@ -567,8 +586,7 @@ struct Index {
       if (this.navStack.getAllPathName().length > 0) {
         this.navStack.clear();
       }
-      this.currentTab = 2;
-      this.refreshSavedPairing();
+      this.selectTab(2);
       return;
     }
     if (route === 'ScanConfirm') {
@@ -672,96 +690,153 @@ struct Index {
     }
   }
 
-  private async handleIncomingShare(payload: IncomingSharePayload): Promise<void> {
-    if (payload.payloadType === 'text' || payload.payloadType === 'link') {
-      this.draft = {
-        kind: payload.payloadType,
-        title: payload.title.length > 0 ? payload.title :
-          (payload.payloadType === 'link' ? '系统分享链接' : '系统分享文本'),
-        content: payload.textContent,
-        sizeText: String(utf8ByteLength(payload.textContent)) + ' 字节',
-        sourceLabel: '系统分享',
-        sendStatus: 'ready',
-        statusMessage: '已接收系统分享内容，请核对后点击「发送到电脑」。'
-      };
-      const names = this.navStack.getAllPathName();
-      if (names.length === 0 || names[names.length - 1] !== 'SendConfirm') {
-        this.navStack.pushPathByName('SendConfirm', '');
+  /** 统一取出分享载荷中的全部文件 URI，兼容仅有 fileUri 的旧载荷。 */
+  private shareFileUrisOf(payload: IncomingSharePayload): string[] {
+    const uris: string[] = [];
+    for (let index = 0; index < payload.fileUris.length; index++) {
+      const uri: string = payload.fileUris[index];
+      if (uri.length > 0 && uris.indexOf(uri) < 0) {
+        uris.push(uri);
       }
+    }
+    if (uris.length === 0 && payload.fileUri.length > 0) {
+      uris.push(payload.fileUri);
+    }
+    return uris;
+  }
+
+  /** 确保目标路由位于栈顶；已在栈顶时重建一次，以便上传面板重新同步模块级待发队列。 */
+  private ensureRouteOnTop(route: string): void {
+    const names = this.navStack.getAllPathName();
+    const top = names.length > 0 ? names[names.length - 1] : '';
+    if (top === route) {
+      this.navStack.replacePathByName(route, '', false);
+    } else {
+      this.navStack.pushPathByName(route, '');
+    }
+  }
+
+  private showShareToast(message: string, duration: number = 2800): void {
+    this.getUIContext().getPromptAction().showToast({ message: message, duration: duration });
+  }
+
+  /** 系统分享文本/链接：默认电脑在线时免二次确认直投，离线或失败时载入草稿留待用户重发。 */
+  private async handleIncomingTextShare(payload: IncomingSharePayload): Promise<void> {
+    const shareKind: string = payload.payloadType;
+    const shareTitle: string = payload.title.length > 0 ? payload.title :
+      (payload.payloadType === 'link' ? '系统分享链接' : '系统分享文本');
+    this.draft = {
+      kind: payload.payloadType,
+      title: shareTitle,
+      content: payload.textContent,
+      sizeText: String(utf8ByteLength(payload.textContent)) + ' 字节',
+      sourceLabel: '系统分享',
+      sendStatus: 'ready',
+      statusMessage: '已接收系统分享内容。'
+    };
+    const context = this.hostContext();
+    const target = context !== undefined ? await resolvePrimaryTargetComputer(context) : this.targetComputer;
+    this.targetComputer = target;
+    const targetDevId = target.deviceId;
+    if (context === undefined || !target.hasPairing || targetDevId.length === 0) {
+      this.draft.statusMessage = '尚未配对电脑，请先完成配对后再发送分享内容。';
+      this.ensureRouteOnTop('SendConfirm');
+      this.showShareToast('请先与电脑完成配对后再发送分享内容');
       return;
     }
-    if (payload.payloadType === 'file' && payload.fileUri.length > 0) {
-      if (this.handlingShareFile) {
-        this.getUIContext().getPromptAction().showToast({
-          message: '正在处理上一份系统分享文件，请稍候…',
-          duration: 2000
-        });
+    const targetName = target.deviceName.length > 0 ? target.deviceName : this.pairedComputerName();
+    if (!target.isOnline) {
+      this.draft.statusMessage = `电脑 ${targetName} 当前离线，内容已载入草稿，稍后可点击「发送到电脑」重发。`;
+      this.ensureRouteOnTop('SendConfirm');
+      this.showShareToast(`电脑 ${targetName} 当前离线，内容已载入草稿`);
+      return;
+    }
+    try {
+      let pairing = await loadStoredPairingByDevice(targetDevId);
+      if (pairing === undefined) {
+        pairing = await loadStoredPairing();
+      }
+      if (pairing === undefined) {
+        this.draft.statusMessage = '配对信息已失效，请前往设备页重新配对后再发送。';
+        this.ensureRouteOnTop('SendConfirm');
         return;
       }
-      this.handlingShareFile = true;
-      try {
-        const context = this.hostContext();
-        const targetSummary = await resolvePrimaryTargetComputer(context);
-        const targetDevId = targetSummary.deviceId;
-        if (context !== undefined && targetSummary.hasPairing && targetDevId.length > 0) {
-          const navigateToUploadPage = (replaceIfPresent: boolean): void => {
-            const names = this.navStack.getAllPathName();
-            const top = names.length > 0 ? names[names.length - 1] : '';
-            if (replaceIfPresent && top === 'SendFile') {
-              this.navStack.replacePathByName('SendFile', '', false);
-            } else if (top !== 'SendFile') {
-              this.navStack.pushPathByName('SendFile', '');
-            }
-          };
-          if (hasActiveUpload(targetDevId)) {
-            navigateToUploadPage(false);
-            this.getUIContext().getPromptAction().showToast({
-              message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
-              duration: 2800
-            });
-            return;
-          }
-          try {
-            try {
-              const prevDraft = await loadUploadDraft(context, targetDevId);
-              if (prevDraft !== undefined && prevDraft.createAttempted && !hasActiveUpload(targetDevId)) {
-                await cancelUpload(prevDraft);
-              }
-            } catch (_) {
-            }
-            const uploadDraft = await prepareUpload(payload.fileUri, targetDevId);
-            if (hasActiveUpload(targetDevId)) {
-              navigateToUploadPage(false);
-              this.getUIContext().getPromptAction().showToast({
-                message: '当前有文件正在上传，请等待完成或先取消后再发送新分享',
-                duration: 2800
-              });
-              return;
-            }
-            await saveUploadDraft(context, uploadDraft);
-          } catch (_) {
-            this.getUIContext().getPromptAction().showToast({ message: '无法读取分享的文件，请重试', duration: 2800 });
-            return;
-          }
-          navigateToUploadPage(true);
-          this.getUIContext().getPromptAction().showToast({
-            message: '已载入系统分享文件，请点击「开始发送到电脑」确认发送',
-            duration: 2800
-          });
-        } else {
-          const names = this.navStack.getAllPathName();
-          if (names.length === 0 || names[names.length - 1] !== 'SendFile') {
-            this.navStack.pushPathByName('SendFile', '');
-          }
-          this.getUIContext().getPromptAction().showToast({
-            message: '请先与电脑完成配对后再发送分享文件',
-            duration: 2800
-          });
-        }
-      } finally {
-        this.handlingShareFile = false;
+      const outcome = await sendOrQueueMessage(context, pairing, payload.textContent, shareTitle);
+      this.pendingMessageCount = outcome.queuedCount;
+      this.draft.sendStatus = outcome.status;
+      this.draft.statusMessage = outcome.statusMessage;
+      if (outcome.status === 'sent') {
+        this.draft.content = '';
+        this.refreshMessageState();
+        this.showShareToast(`已直投到 ${targetName}`, 2000);
+      } else if (outcome.status === 'queued') {
+        this.draft.content = '';
+        this.draft.sendStatus = 'queued';
+        this.draft.statusMessage = `电脑暂时不可达，内容已排队，恢复在线后自动重发（${shareKind === 'link' ? '链接' : '文本'}）。`;
+        this.refreshMessageState();
+        this.showShareToast('电脑暂时不可达，分享内容已排队稍后自动重发');
+      } else {
+        this.draft.statusMessage = outcome.statusMessage;
+        this.ensureRouteOnTop('SendConfirm');
+        this.showShareToast('未能直投到电脑，内容已载入草稿，可稍后重试');
       }
+    } catch (_) {
+      this.draft.sendStatus = 'failed';
+      this.draft.statusMessage = '发送分享内容失败，已载入草稿，可稍后重试。';
+      this.ensureRouteOnTop('SendConfirm');
+      this.showShareToast('发送分享内容失败，内容已载入草稿');
     }
+  }
+
+  /** 系统分享文件/多图：已配对默认电脑时直接自动直投（首个立即启动，其余入队），无需二次确认。 */
+  private async handleIncomingFileShare(payload: IncomingSharePayload): Promise<void> {
+    const uris = this.shareFileUrisOf(payload);
+    if (uris.length === 0) {
+      return;
+    }
+    if (this.handlingShareFile) {
+      this.showShareToast('正在处理上一份系统分享文件，请稍候…', 2000);
+      return;
+    }
+    this.handlingShareFile = true;
+    try {
+      const context = this.hostContext();
+      if (context === undefined) {
+        this.showShareToast('应用上下文未就绪，请稍后重试');
+        return;
+      }
+      const target = await resolvePrimaryTargetComputer(context);
+      this.targetComputer = target;
+      if (!target.hasPairing || target.deviceId.length === 0) {
+        this.ensureRouteOnTop('SendFile');
+        this.showShareToast('请先与电脑完成配对后再发送分享文件');
+        return;
+      }
+      const targetName = target.deviceName.length > 0 ? target.deviceName : this.pairedComputerName();
+      const result = await enqueueIncomingUploadUris(context, target.deviceId, uris);
+      this.ensureRouteOnTop('SendFile');
+      if (!result.started && !result.appendedToActive) {
+        this.showShareToast(result.message);
+        return;
+      }
+      if (result.appendedToActive) {
+        this.showShareToast(result.message);
+      } else {
+        this.showShareToast(`正在直投 ${uris.length} 个文件到 ${targetName}`);
+      }
+    } catch (_) {
+      this.showShareToast('无法读取分享的文件，请重试');
+    } finally {
+      this.handlingShareFile = false;
+    }
+  }
+
+  private async handleIncomingShare(payload: IncomingSharePayload): Promise<void> {
+    if (payload.payloadType === 'file') {
+      await this.handleIncomingFileShare(payload);
+      return;
+    }
+    await this.handleIncomingTextShare(payload);
   }
 
   private routeTitle(name: string): string {
@@ -782,6 +857,9 @@ struct Index {
     }
     if (name === 'ScreenShare') {
       return '共享手机屏幕';
+    }
+    if (name === 'RemoteControl') {
+      return '无线触控与 PPT 遥控';
     }
     return '开发者与实验诊断';
   }
@@ -809,8 +887,7 @@ struct Index {
     .backgroundColor(this.currentTab === idx ? $r('app.color.brand_soft_bg') : '#00000000')
     .onClick(() => {
       if (this.currentTab !== idx) {
-        this.currentTab = idx;
-        this.refreshSavedPairing();
+        this.selectTab(idx);
       }
     })
   }
@@ -934,6 +1011,16 @@ struct Index {
                 this.stopScreenShare();
               }
             })
+          } else if (name === 'RemoteControl') {
+            RemoteControlView({
+              hasPairing: this.hasActiveTargetPairing(),
+              targetComputerName: this.pairedComputerName(),
+              isTargetOnline: this.targetComputer.isOnline,
+              needsRepairing: this.targetComputer.needsRepairing,
+              pairedDeviceId: this.pairedDeviceId(),
+              onGoManageDevices: () => { this.goManageDevicesTab(); },
+              onGoQrPair: () => { this.openRoute('QrPair'); }
+            })
           }
         }
         .width('100%')
@@ -976,7 +1063,7 @@ struct Index {
 
           // 内容层 + 顶部悬浮毛玻璃标题栏（滚动内容从状态栏和标题栏下方模糊穿过）
           Stack({ alignContent: Alignment.Top }) {
-            Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
+            Tabs({ barPosition: BarPosition.End, index: this.currentTab, controller: this.tabsController }) {
               TabContent() {
                 Scroll() {
                   Column() {
@@ -1008,7 +1095,7 @@ struct Index {
                       shareStatus: this.shareStatus,
                       pendingMessageCount: this.pendingMessageCount,
                       onOpenRoute: (r: string) => { this.openRoute(r); },
-                      onGoDevicesTab: () => { this.currentTab = 0; }
+                      onGoDevicesTab: () => { this.selectTab(0); }
                     })
                   }
                   .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
@@ -1044,10 +1131,10 @@ struct Index {
             .width('100%')
             .height('100%')
             .scrollable(true)
+            .barMode(BarMode.Fixed)
             .attributeModifier(this.floatingTabsModifier)
             .onChange((idx: number) => {
-              this.currentTab = idx;
-              this.refreshSavedPairing();
+              this.selectTab(idx, false);
             })
 
             // 顶部悬浮毛玻璃标题栏（覆盖状态栏区域，与全屏连续渐变自然融合）

@@ -3,6 +3,7 @@
  * 负责从本地恢复未完成草稿、重选原文件核验、上传/继续上传/取消的
  * 按钮可用性控制，以及 Windows 已确认偏移量的进度展示。
  */
+import { common } from '@kit.AbilityKit';
 import { picker } from '@kit.CoreFileKit';
 import { pillGlass } from '../components/ImmersiveGlass';
 import {
@@ -10,6 +11,7 @@ import {
   cancelUpload,
   consumeLastUploadNotice,
   getActiveUploadSnapshot,
+  hasActiveUpload,
   requestCancelActiveUpload,
   startOrAttachUpload,
   subscribeActiveUpload
@@ -48,6 +50,102 @@ function setDeviceQueue(deviceId: string, state: PendingQueueState): void {
     pendingQueuesByDevice.delete(deviceId);
   } else {
     pendingQueuesByDevice.set(deviceId, state);
+  }
+}
+
+/** 系统分享直投结果：是否已自动启动、追加到待发队列的文件数，以及面向用户的提示文案。 */
+export interface IncomingUploadEnqueueResult {
+  started: boolean;
+  queuedCount: number;
+  appendedToActive: boolean;
+  message: string;
+}
+
+/**
+ * 将系统分享的一组文件 URI 直投默认电脑：
+ * - 无进行中上传时，持久化读权限 → 准备首个草稿并立即启动 → 其余 URI 入队（autoAdvance）；
+ * - 已有上传进行中时，绝不顶掉当前任务，仅把新分享的文件安全追加到该设备待发队列末尾。
+ */
+export async function enqueueIncomingUploadUris(context: common.Context, deviceId: string,
+  fileUris: string[]): Promise<IncomingUploadEnqueueResult> {
+  const uniqueUris: string[] = [];
+  for (let index = 0; index < fileUris.length; index++) {
+    const uri: string = fileUris[index];
+    if (uri.length > 0 && uniqueUris.indexOf(uri) < 0) {
+      uniqueUris.push(uri);
+    }
+  }
+  if (deviceId.length === 0 || uniqueUris.length === 0) {
+    return {
+      started: false,
+      queuedCount: 0,
+      appendedToActive: false,
+      message: '未找到可发送的分享文件。'
+    };
+  }
+  for (let index = 0; index < uniqueUris.length; index++) {
+    try {
+      await tryPersistReadPermission(uniqueUris[index]);
+    } catch (_) {
+    }
+  }
+
+  if (hasActiveUpload(deviceId)) {
+    const existing = getOrEmptyQueue(deviceId);
+    const combinedUris: string[] = existing.uris.slice();
+    for (let index = 0; index < uniqueUris.length; index++) {
+      if (combinedUris.indexOf(uniqueUris[index]) < 0) {
+        combinedUris.push(uniqueUris[index]);
+      }
+    }
+    const baseTotal: number = existing.total > 0 ? existing.total : 1;
+    setDeviceQueue(deviceId, {
+      uris: combinedUris,
+      total: baseTotal + combinedUris.length - existing.uris.length,
+      done: existing.done,
+      autoAdvance: true
+    });
+    return {
+      started: false,
+      queuedCount: combinedUris.length,
+      appendedToActive: true,
+      message: `当前有文件正在上传，已将 ${uniqueUris.length} 个新文件追加到待发队列（还有 ${combinedUris.length} 个待发）。`
+    };
+  }
+
+  try {
+    try {
+      const prevDraft = await loadUploadDraft(context, deviceId);
+      if (prevDraft !== undefined && prevDraft.createAttempted) {
+        await cancelUpload(prevDraft);
+      }
+    } catch (_) {
+    }
+    const firstDraft = await prepareUpload(uniqueUris[0], deviceId);
+    await saveUploadDraft(context, firstDraft);
+    const restUris: string[] = uniqueUris.slice(1);
+    setDeviceQueue(deviceId, {
+      uris: restUris,
+      total: uniqueUris.length,
+      done: 0,
+      autoAdvance: restUris.length > 0
+    });
+    const snapshot = startOrAttachUpload(context, firstDraft, context.applicationInfo.debug);
+    return {
+      started: snapshot.active,
+      queuedCount: restUris.length,
+      appendedToActive: false,
+      message: restUris.length > 0
+        ? `已开始直投 ${uniqueUris.length} 个文件，其余 ${restUris.length} 个将按顺序自动发送。`
+        : '已开始直投分享文件。'
+    };
+  } catch (_) {
+    return {
+      started: false,
+      queuedCount: 0,
+      appendedToActive: false,
+      message: '无法读取分享的文件，请重试。'
+    };
   }
 }
 

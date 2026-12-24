@@ -1,30 +1,27 @@
 /**
  * @file 鸿蒙原生沉浸光感与胶囊修饰器：
  * 1. FloatingTabsModifier：在 Tabs.barFloatingStyle 上启用 API 26 原生
- *    uiMaterial.ImmersiveMaterial（折射玻璃 + 弹性形变 + 光随指动），低版本降级为自定义毛玻璃胶囊；
+ *    uiMaterial.ImmersiveMaterial（折射玻璃 + 弹性形变 + 光随指动），算力不足的设备降级为自定义毛玻璃胶囊；
  * 2. pillGlass(variant)：全应用胶囊按钮统一修饰器（因 HarmonyOS 7.0.0(26.0.1) 真机实测普通页面
  *    Button.systemMaterial 不渲染沉浸折射与光随指动着色器，故保留精准语义底色与 0.96 按压缩放，
  *    禁用态不触发形变）。
  */
 import { uiMaterial } from '@kit.ArkUI';
-import { deviceInfo } from '@kit.BasicServicesKit';
 
 let cachedImmersiveSupport: boolean | undefined = undefined;
 
 /**
- * 检测当前设备是否支持 API 26 原生沉浸光感（液态玻璃）材质。
+ * 检测当前设备是否支持 API 26 原生沉浸光感（液态玻璃）材质（运行时算力检查）。
  */
 export function isImmersiveGlassSupported(): boolean {
   if (cachedImmersiveSupport !== undefined) {
     return cachedImmersiveSupport;
   }
   let supported: boolean = false;
-  if (deviceInfo.apiAvailable('26.0.0')) {
-    try {
-      supported = uiMaterial.isImmersiveMaterialSupported();
-    } catch (_) {
-      supported = false;
-    }
+  try {
+    supported = uiMaterial.isImmersiveMaterialSupported();
+  } catch (_) {
+    supported = false;
   }
   cachedImmersiveSupport = supported;
   return supported;
@@ -32,7 +29,7 @@ export function isImmersiveGlassSupported(): boolean {
 
 /**
  * 原生 Tabs 悬浮沉浸光感修饰器：
- * - 支持 API 26 沉浸材质时：启用 barOverlap + barFloatingStyle + ImmersiveMaterial（THIN + 按压形变 + 光随指动）；
+ * - 支持沉浸材质时：启用 barOverlap + barFloatingStyle + ImmersiveMaterial（THIN + 按压形变 + 光随指动）；
  * - 不支持时：隐藏原生 tabBar（barHeight(0)），交由页面降级显示自定义毛玻璃悬浮胶囊。
  */
 export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
@@ -43,35 +40,33 @@ export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
   }
 
   applyNormalAttribute(instance: TabsAttribute): void {
-    if (deviceInfo.apiAvailable('26.0.0')) {
-      try {
-        if (isImmersiveGlassSupported()) {
-          const lightOpt: uiMaterial.LightEffectOptions = {};
-          const material: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
-            style: uiMaterial.ImmersiveStyle.THIN,
-            applyShadow: true,
-            interactive: true,
-            lightEffect: lightOpt
-          });
-          const effectiveBottom = Math.max(0, this.bottomSafeInsetVp || (AppStorage.get<number>('bottomSafeInsetVp') ?? 0));
-          instance.barOverlap(true);
-          instance.barFloatingStyle({
-            barWidth: {
-              smallBarWidth: 336,
-              mediumBarWidth: 360,
-              largeBarWidth: 380
-            },
-            barSideMargin: 20,
-            barBottomMargin: 16 + effectiveBottom,
-            maskColor: Color.Transparent,
-            maskHeight: 0,
-            systemMaterial: material
-          });
-          return;
-        }
-      } catch (_) {
-        // 运行时异常自动降级到自定义悬浮胶囊
+    try {
+      if (isImmersiveGlassSupported()) {
+        const lightOpt: uiMaterial.LightEffectOptions = {};
+        const material: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
+          style: uiMaterial.ImmersiveStyle.REGULAR,
+          applyShadow: true,
+          interactive: true,
+          lightEffect: lightOpt
+        });
+        const effectiveBottom = Math.max(0, this.bottomSafeInsetVp || (AppStorage.get<number>('bottomSafeInsetVp') ?? 0));
+        instance.barOverlap(true);
+        instance.barFloatingStyle({
+          barWidth: {
+            smallBarWidth: 300,
+            mediumBarWidth: 320,
+            largeBarWidth: 360
+          },
+          barSideMargin: 12,
+          barBottomMargin: 16 + effectiveBottom,
+          maskColor: Color.Transparent,
+          maskHeight: 0,
+          systemMaterial: material
+        });
+        return;
       }
+    } catch (_) {
+      // 运行时异常自动降级到自定义悬浮胶囊
     }
     instance.barHeight(0);
   }

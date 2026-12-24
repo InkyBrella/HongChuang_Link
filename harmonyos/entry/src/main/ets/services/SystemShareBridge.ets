@@ -13,7 +13,10 @@ export interface IncomingSharePayload {
   payloadType: 'text' | 'link' | 'file';
   title: string;
   textContent: string;
+  /** 兼容字段：第一个文件 URI（无文件时为空串）。 */
   fileUri: string;
+  /** 全部分享文件 URI（多图/多文件分享时为多项，单文件时与 fileUri 一致）。 */
+  fileUris: string[];
 }
 
 export type IncomingShareListener = (payload: IncomingSharePayload) => void;
@@ -100,20 +103,39 @@ function readStringParam(params: Record<string, Object> | undefined, key: string
   return '';
 }
 
-function extractStreamFileUri(value: Object | undefined): string {
-  if (typeof value === 'string' && value.startsWith('file://')) {
-    return value;
+function appendFileUri(uris: string[], uri: string): void {
+  if (uri.length > 0 && !isWebLink(uri) && uris.indexOf(uri) < 0) {
+    uris.push(uri);
   }
-  if (value !== undefined && Array.isArray(value)) {
-    const items: Array<Object> = value as Array<Object>;
-    if (items.length === 1) {
-      const first: Object = items[0];
-      if (typeof first === 'string' && first.startsWith('file://')) {
-        return first;
+}
+
+function extractStreamFileUris(value: Object | undefined): string[] {
+  const uris: string[] = [];
+  if (value !== undefined) {
+    if (typeof value === 'string') {
+      appendFileUri(uris, value);
+    } else if (Array.isArray(value)) {
+      const items: Array<Object> = value as Array<Object>;
+      for (let index = 0; index < items.length; index++) {
+        const item: Object = items[index];
+        if (typeof item === 'string') {
+          appendFileUri(uris, item);
+        }
       }
     }
   }
-  return '';
+  return uris;
+}
+
+
+function buildFilePayload(title: string, uris: string[]): IncomingSharePayload {
+  return {
+    payloadType: 'file',
+    title: title.length > 0 ? title : '系统分享文件',
+    textContent: '',
+    fileUri: uris.length > 0 ? uris[0] : '',
+    fileUris: uris.slice()
+  };
 }
 
 function buildClassifiedPayload(title: string, content: string): IncomingSharePayload | undefined {
@@ -126,7 +148,8 @@ function buildClassifiedPayload(title: string, content: string): IncomingSharePa
     payloadType: kind === 'link' ? 'link' : 'text',
     title: title,
     textContent: trimmed,
-    fileUri: ''
+    fileUri: '',
+    fileUris: []
   };
   return payload;
 }
@@ -148,25 +171,37 @@ export async function captureIncomingShareWant(want: Want): Promise<void> {
     const sharedData = await systemShare.getSharedData(want);
     const records = sharedData.getRecords();
     if (records.length > 0) {
-      const rec = records[0];
-      const recUri: string = typeof rec.uri === 'string' ? rec.uri : '';
-      const recContent: string = typeof rec.content === 'string' ? rec.content : '';
-      const recTitle: string = typeof rec.title === 'string' && rec.title.length > 0 ? rec.title : '';
-      if (recUri.length > 0 && !isWebLink(recUri)) {
-        const filePayload: IncomingSharePayload = {
-          payloadType: 'file',
-          title: recTitle.length > 0 ? recTitle : '系统分享文件',
-          textContent: '',
-          fileUri: recUri
-        };
-        extracted = filePayload;
-      } else {
-        let combined: string = recContent;
-        if (isWebLink(recUri)) {
-          combined = combined.length > 0 ? combined + ' ' + recUri : recUri;
+      const fileUris: string[] = [];
+      const textParts: string[] = [];
+      let title: string = '';
+      let fileTitle: string = '';
+      for (let index = 0; index < records.length; index++) {
+        const rec = records[index];
+        const recUri: string = typeof rec.uri === 'string' ? rec.uri : '';
+        const recContent: string = typeof rec.content === 'string' ? rec.content : '';
+        const recTitle: string = typeof rec.title === 'string' && rec.title.length > 0 ? rec.title : '';
+        if (recTitle.length > 0 && title.length === 0) {
+          title = recTitle;
         }
+        if (recUri.length > 0) {
+          if (isWebLink(recUri)) {
+            textParts.push(recUri);
+          } else {
+            if (fileUris.length === 0 && recTitle.length > 0) {
+              fileTitle = recTitle;
+            }
+            appendFileUri(fileUris, recUri);
+          }
+        }
+        if (recContent.trim().length > 0) {
+          textParts.push(recContent.trim());
+        }
+      }
+      if (fileUris.length > 0) {
+        extracted = buildFilePayload(fileTitle, fileUris);
+      } else {
         const classified: IncomingSharePayload | undefined =
-          buildClassifiedPayload(recTitle.length > 0 ? recTitle : '系统分享内容', combined);
+          buildClassifiedPayload(title.length > 0 ? title : '系统分享内容', textParts.join(' '));
         if (classified !== undefined) {
           extracted = classified;
         }
@@ -188,28 +223,17 @@ export async function captureIncomingShareWant(want: Want): Promise<void> {
           payloadType: 'link',
           title: title.length > 0 ? title : '系统分享链接',
           textContent: want.uri,
-          fileUri: ''
+          fileUri: '',
+          fileUris: []
         };
         extracted = linkPayload;
       } else {
-        const filePayload: IncomingSharePayload = {
-          payloadType: 'file',
-          title: title.length > 0 ? title : '系统分享文件',
-          textContent: '',
-          fileUri: want.uri
-        };
-        extracted = filePayload;
+        extracted = buildFilePayload(title, [want.uri]);
       }
     } else {
-      const streamUri: string = extractStreamFileUri(params === undefined ? undefined : params[PARAM_STREAM]);
-      if (streamUri.length > 0) {
-        const filePayload: IncomingSharePayload = {
-          payloadType: 'file',
-          title: title.length > 0 ? title : '系统分享文件',
-          textContent: '',
-          fileUri: streamUri
-        };
-        extracted = filePayload;
+      const streamUris: string[] = extractStreamFileUris(params === undefined ? undefined : params[PARAM_STREAM]);
+      if (streamUris.length > 0) {
+        extracted = buildFilePayload(title, streamUris);
       } else {
         let textValue: string = readStringParam(params, PARAM_SHARE_CONTENT);
         if (textValue.length === 0) {
