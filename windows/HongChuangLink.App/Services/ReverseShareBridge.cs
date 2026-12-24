@@ -41,6 +41,20 @@ public static class ReverseShareBridge
         return MapStatus(status);
     }
 
+    /// <summary>
+    /// 发布多文件、文件夹或单个普通文件；单文件直通原路径，多文件/文件夹自动打包为 ZIP 后发布。
+    /// </summary>
+    public static async Task<ReverseShareSnapshot> PublishPathsAsync(
+        DiagnosticsHostService host,
+        IReadOnlyList<string> paths,
+        IProgress<SharePackageProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        var status = await host.PublishPathsAsync(paths, progress, cancellationToken).ConfigureAwait(false);
+        return MapStatus(status);
+    }
+
     public static async Task<ReverseShareSnapshot> CancelAsync(
         DiagnosticsHostService host,
         CancellationToken cancellationToken = default)

@@ -86,6 +86,12 @@ public sealed class ShareStore : IDisposable
     private bool _disposed;
     private int _disposeStarted;
 
+    public ShareStore()
+    {
+        // 启动时尽力清理超过 24 小时的残留孤儿临时打包文件，防止异常退出造成磁盘堆积。
+        SharePackageBuilder.CleanupOrphanPackages();
+    }
+
     /// <summary>
     /// 在分享成功发布或被取消后于锁外触发，向桌面 UI 与 WebSocket 通知桥广播最新公开状态。
     /// </summary>
@@ -156,10 +162,36 @@ public sealed class ShareStore : IDisposable
     /// <summary>
     /// 预扫描目标本地文件（锁外流式计算整文件与逐块 SHA-256 并绑定随机访问句柄），随后原子切换为当前唯一活动分享并退役旧分享。
     /// </summary>
-    public async Task<ShareStatus> PublishAsync(string selectedFilePath,
-        CancellationToken cancellationToken = default)
+    public Task<ShareStatus> PublishAsync(string selectedFilePath,
+        CancellationToken cancellationToken = default) =>
+        PublishInternalAsync(selectedFilePath, deleteSourceOnRetire: false, cancellationToken);
+
+    /// <summary>
+    /// 发布由 <see cref="SharePackageBuilder"/> 生成的受控临时文件，并将该文件所有权移交给当前存储；
+    /// 当分享被取消、替换或存储销毁且最后一个在途读取租约释放后，自动安全删除该临时文件（准备失败时也会尽力清理）。
+    /// </summary>
+    public Task<ShareStatus> PublishOwnedTempFileAsync(string ownedTempFilePath,
+        CancellationToken cancellationToken = default) =>
+        PublishInternalAsync(ownedTempFilePath, deleteSourceOnRetire: true, cancellationToken);
+
+    private async Task<ShareStatus> PublishInternalAsync(string selectedFilePath, bool deleteSourceOnRetire,
+        CancellationToken cancellationToken)
     {
-        var staged = await PrepareAsync(selectedFilePath, cancellationToken);
+        ShareEntry staged;
+        try
+        {
+            staged = await PrepareAsync(selectedFilePath, deleteSourceOnRetire, cancellationToken);
+        }
+        catch
+        {
+            if (deleteSourceOnRetire)
+            {
+                TryDeleteOwnedIfNotActive(selectedFilePath);
+            }
+
+            throw;
+        }
+
         var published = false;
         try
         {
@@ -173,6 +205,7 @@ public sealed class ShareStore : IDisposable
             }
 
             ShareStatus result;
+            string? activePath;
             try
             {
                 lock (_stateGate)
@@ -185,6 +218,7 @@ public sealed class ShareStore : IDisposable
 
                     _active = staged;
                     published = true;
+                    activePath = staged.SourcePath;
                     result = ShareStatus.Active(staged.Offer);
                 }
             }
@@ -193,6 +227,7 @@ public sealed class ShareStore : IDisposable
                 ReleaseOperationsQuietly();
             }
 
+            SharePackageBuilder.CleanupOrphanPackages(activePath);
             NotifyChanged(result);
             return result;
         }
@@ -467,7 +502,8 @@ public sealed class ShareStore : IDisposable
 
     // 锁外文件预备阶段：以允许外部读写删除的共享模式顺序扫描全文，一次遍历同时生成整文件 SHA-256 与各分块 SHA-256 清单；
     // 扫描完成后二次核验文件长度与 LastWriteTimeUtc 未在扫描期间发生漂移，最后打开支持并发定位读取的 RandomAccess 文件句柄。
-    private async Task<ShareEntry> PrepareAsync(string selectedFilePath, CancellationToken cancellationToken)
+    private async Task<ShareEntry> PrepareAsync(string selectedFilePath, bool deleteSourceOnRetire,
+        CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(selectedFilePath))
         {
@@ -548,7 +584,7 @@ public sealed class ShareStore : IDisposable
             try
             {
                 return new ShareEntry(offer, detailed, fullPath, lastWriteTimeUtc, digests.ToArray(),
-                    digestHex.ToArray(), handle);
+                    digestHex.ToArray(), handle, deleteSourceOnRetire);
             }
             catch
             {
@@ -644,6 +680,36 @@ public sealed class ShareStore : IDisposable
         }
     }
 
+    private void TryDeleteOwnedIfNotActive(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(path);
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or
+            PathTooLongException or SecurityException)
+        {
+            return;
+        }
+
+        lock (_stateGate)
+        {
+            if (_active is not null &&
+                string.Equals(_active.SourcePath, fullPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+
+        SharePackageBuilder.TryDeleteTempFile(fullPath);
+    }
+
     private void ReleaseOperationsQuietly()
     {
         try
@@ -678,16 +744,19 @@ public sealed class ShareStore : IDisposable
         private readonly object _handleGate = new();
         private readonly object _progressGate = new();
         private readonly bool[] _deliveredChunks;
+        private readonly bool _deleteSourceOnRetire;
         private SafeFileHandle? _handle;
         private int _readers;
         private bool _retired;
+        private bool _deleteAttempted;
         private long _transferredBytes;
         private int _deliveredCount;
         private bool _transferStarted;
         private bool _transferCompleted;
 
         public ShareEntry(ShareOffer offer, ShareOffer detailedOffer, string sourcePath,
-            DateTime lastWriteTimeUtc, byte[][] chunkDigests, string[] chunkDigestHex, SafeFileHandle handle)
+            DateTime lastWriteTimeUtc, byte[][] chunkDigests, string[] chunkDigestHex, SafeFileHandle handle,
+            bool deleteSourceOnRetire = false)
         {
             Offer = offer;
             DetailedOffer = detailedOffer;
@@ -697,6 +766,11 @@ public sealed class ShareStore : IDisposable
             ChunkDigestHex = chunkDigestHex;
             _deliveredChunks = chunkDigests.Length > 0 ? new bool[chunkDigests.Length] : [];
             _handle = handle;
+            _deleteSourceOnRetire = deleteSourceOnRetire;
+            if (_deleteSourceOnRetire)
+            {
+                SharePackageBuilder.RegisterActivePackage(sourcePath);
+            }
         }
 
         public ShareStatus ToStatusSnapshot()
@@ -813,6 +887,7 @@ public sealed class ShareStore : IDisposable
         public void ReleaseReader()
         {
             SafeFileHandle? dispose = null;
+            string? deletePath = null;
             lock (_handleGate)
             {
                 _readers--;
@@ -820,15 +895,22 @@ public sealed class ShareStore : IDisposable
                 {
                     dispose = _handle;
                     _handle = null;
+                    if (_deleteSourceOnRetire && !_deleteAttempted)
+                    {
+                        _deleteAttempted = true;
+                        deletePath = SourcePath;
+                    }
                 }
             }
 
             dispose?.Dispose();
+            CleanupOwnedSource(deletePath);
         }
 
         public void RetireHandle()
         {
             SafeFileHandle? dispose = null;
+            string? deletePath = null;
             lock (_handleGate)
             {
                 if (_retired)
@@ -841,10 +923,27 @@ public sealed class ShareStore : IDisposable
                 {
                     dispose = _handle;
                     _handle = null;
+                    if (_deleteSourceOnRetire && !_deleteAttempted)
+                    {
+                        _deleteAttempted = true;
+                        deletePath = SourcePath;
+                    }
                 }
             }
 
             dispose?.Dispose();
+            CleanupOwnedSource(deletePath);
+        }
+
+        private static void CleanupOwnedSource(string? deletePath)
+        {
+            if (deletePath is null)
+            {
+                return;
+            }
+
+            SharePackageBuilder.UnregisterActivePackage(deletePath);
+            SharePackageBuilder.TryDeleteTempFile(deletePath);
         }
 
         /// <summary>
