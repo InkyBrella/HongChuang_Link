@@ -1399,6 +1399,47 @@ export struct TransfersTabView {
         )
       }
       .width('100%')
+
+      // 通栏万能卡片：无线触控与 PPT 遥控（避免 2×2 网格留空）
+      Row({ space: 14 }) {
+        Stack({ alignContent: Alignment.Center }) {
+          HarmonyIcon({
+            name: 'laptop',
+            iconSize: 22,
+            iconColor: $r('app.color.brand_primary'),
+            strokeWidthValue: 1.9
+          })
+        }
+        .width(44)
+        .height(44)
+        .borderRadius(14)
+        .backgroundColor($r('app.color.icon_tile_bg'))
+
+        Column({ space: 3 }) {
+          Text('遥控触控')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Text('无线触控板 · PPT 翻页 · 媒体键')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text('›')
+          .fontSize(22)
+          .fontColor($r('app.color.text_muted'))
+      }
+      .id('transfers-remote-control')
+      .width('100%')
+      .padding(16)
+      .borderRadius(22)
+      .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => this.onOpenRoute('RemoteControl'))
     }
     .width('100%')
     .padding(16)

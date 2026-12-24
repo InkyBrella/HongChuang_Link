@@ -30,6 +30,12 @@ namespace HongChuangLink.App;
 public sealed partial class MainWindow : Window
 {
     private readonly DiagnosticsHostService _diagnostics = new();
+    private readonly DesktopPreferencesStore _desktopPreferences = new();
+    private readonly SystemTrayService _tray = new();
+    private nint _hwnd;
+    private bool _allowRealClose;
+    private bool _suppressDesktopPrefEvents;
+    private bool _suppressRemoteInputEvents;
     private readonly string _receiveRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "HongChuangLink");
     private ScreenShareWindow? _screenShareWindow;
@@ -44,9 +50,10 @@ public sealed partial class MainWindow : Window
     private string? _lastNotifiedIncomingUploadId;
     private bool _uploadProgressUiQueued;
     private bool _reverseShareProgressUiQueued;
-    private string? _pendingShareFilePath;
-    private string _pendingShareFileName = string.Empty;
-    private long _pendingShareFileSize;
+    private List<string> _pendingSharePaths = [];
+    private string _pendingShareSummaryTitle = string.Empty;
+    private string _pendingShareSummaryMeta = string.Empty;
+    private bool _pendingShareIsPackage;
     private bool _shareBusy;
     private bool _hadActiveShareLastRefresh;
     private string _reverseShareNotice = string.Empty;
@@ -113,7 +120,20 @@ public sealed partial class MainWindow : Window
 
         RootLayout.Loaded += (_, _) => OnEffectiveThemeChanged();
         RootLayout.ActualThemeChanged += (_, _) => OnEffectiveThemeChanged();
+        _hwnd = WindowNative.GetWindowHandle(this);
+        AppWindow.Closing += OnAppWindowClosing;
         Closed += OnMainWindowClosed;
+        InitializeSystemTray();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                SharePackageBuilder.CleanupOrphanPackages();
+            }
+            catch
+            {
+            }
+        });
         MainNavView.SelectedItem = NavDevicesItem;
         RefreshReceivedFiles();
         RefreshMessagesUi();
@@ -125,11 +145,14 @@ public sealed partial class MainWindow : Window
         _diagnostics.FileUploadProgressChanged += OnFileUploadProgressChanged;
         _diagnostics.FileUploadCancelled += OnFileUploadCancelled;
         _diagnostics.ReverseShareStateChanged += OnReverseShareStateChanged;
+        _diagnostics.RemoteInputEnabledChanged += OnRemoteInputEnabledChanged;
         AttachScreenShareHandlers();
 
         DiscoveryControlBridge.TrySubscribeStateChanged(_diagnostics, OnDevicesStateChanged);
         RefreshDiscoveryUi();
         RefreshDiscoverySettingsUi();
+        RefreshDesktopPreferencesUi();
+        RefreshRemoteControlUi();
         ApplyRequestedAppTheme(_connectionPreferences.AppThemeMode);
         OnEffectiveThemeChanged();
         DispatcherQueue.TryEnqueue(() =>
@@ -429,6 +452,7 @@ public sealed partial class MainWindow : Window
                 $"已互联 · {primaryName}（{_diagnostics.EndpointText}）";
             ScenarioBannerText.Text = $"已互联 · {primaryName}";
             ScenarioStatusDot.Fill = BrushOf(0x16, 0xA3, 0x4A);
+            _tray.UpdateTooltip($"鸿窗互联 · 已连接 {primaryName}");
         }
         else if (pairedDevices.Count > 0 || _diagnostics.HasSavedPairedDevice || qrSessionPaired)
         {
@@ -437,12 +461,14 @@ public sealed partial class MainWindow : Window
                 $"已保存 {savedCount} 台手机（{_diagnostics.EndpointText}），打开手机应用将自动重连";
             ScenarioBannerText.Text = $"待重连 · {savedCount} 台已授权";
             ScenarioStatusDot.Fill = BrushOf(0xF5, 0x9E, 0x0B);
+            _tray.UpdateTooltip($"鸿窗互联 · 待重连（{savedCount} 台已授权）");
         }
         else
         {
             PairingSessionSummaryText.Text = $"正在监听 {_diagnostics.EndpointText}，等待手机扫码配对";
             ScenarioBannerText.Text = $"监听中 · {_diagnostics.EndpointText}";
             ScenarioStatusDot.Fill = BrushOf(0x0A, 0x59, 0xF7);
+            _tray.UpdateTooltip("鸿窗互联 · 等待配对");
         }
         ApplyLivePillThemeBrush(onlineDevices.Count > 0);
     }
@@ -827,6 +853,7 @@ public sealed partial class MainWindow : Window
         RenderDiscoveredDevices();
         RenderPairedDevices();
         RefreshSasWindowUi();
+        RefreshRemoteControlUi();
         RefreshReverseShareUi();
         RefreshReceivedFiles();
         RefreshMessagesUi();
@@ -2027,17 +2054,30 @@ public sealed partial class MainWindow : Window
         ReverseShareBusyRing.Visibility = _shareBusy ? Visibility.Visible : Visibility.Collapsed;
 
         PickShareFileButton.IsEnabled = !_shareBusy;
+        PickShareFolderButton.IsEnabled = !_shareBusy;
         RefreshShareStatusButton.IsEnabled = !_shareBusy;
 
-        var hasPending = !string.IsNullOrEmpty(_pendingShareFilePath);
+        var hasPending = _pendingSharePaths.Count > 0;
         PendingSharePanel.Visibility = hasPending ? Visibility.Visible : Visibility.Collapsed;
         if (hasPending)
         {
-            PendingShareTitleText.Text = $"待确认文件：{_pendingShareFileName}";
-            PendingShareMetaText.Text = $"文件大小：{FormatFileSize(_pendingShareFileSize)}（{_pendingShareFileSize:N0} 字节）";
+            PendingShareTitleText.Text = _pendingShareSummaryTitle;
+            PendingShareMetaText.Text = _pendingShareSummaryMeta;
             PendingShareReplaceHintText.Visibility = shareStatus.IsActive ? Visibility.Visible : Visibility.Collapsed;
             ConfirmShareButton.IsEnabled = !_shareBusy;
             ClearPendingShareButton.IsEnabled = !_shareBusy;
+            if (!_shareBusy)
+            {
+                PendingShareProgressBar.Visibility = Visibility.Collapsed;
+                PendingShareProgressBar.Value = 0;
+                PendingShareProgressText.Visibility = Visibility.Collapsed;
+                PendingShareProgressText.Text = string.Empty;
+            }
+        }
+        else
+        {
+            PendingShareProgressBar.Visibility = Visibility.Collapsed;
+            PendingShareProgressText.Visibility = Visibility.Collapsed;
         }
 
         ActiveSharePanel.Visibility = shareStatus.IsActive ? Visibility.Visible : Visibility.Collapsed;
@@ -2188,34 +2228,67 @@ public sealed partial class MainWindow : Window
                 SuggestedStartLocation = PickerLocationId.Downloads,
             };
             picker.FileTypeFilter.Add("*");
-            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            InitializeWithWindow.Initialize(picker, _hwnd);
 
-            var picked = await picker.PickSingleFileAsync();
-            if (picked is null || string.IsNullOrWhiteSpace(picked.Path))
+            var pickedList = await picker.PickMultipleFilesAsync();
+            if (pickedList is null || pickedList.Count == 0)
             {
-                return;
-            }
-
-            var info = new FileInfo(picked.Path);
-            if (!info.Exists)
-            {
-                _reverseShareNotice = "所选文件不存在或无法访问，请重新选择。";
-                _reverseShareNoticeIsError = true;
                 return;
             }
 
             const long maxBytes = 8L * 1024 * 1024 * 1024;
-            if (info.Length > maxBytes)
+            var paths = new List<string>(pickedList.Count);
+            long totalBytes = 0;
+            FileInfo? firstInfo = null;
+            foreach (var item in pickedList)
             {
-                _reverseShareNotice = "所选文件超过 8 GiB 协议上限，请选择不超过 8 GiB 的单个文件。";
+                if (string.IsNullOrWhiteSpace(item.Path))
+                {
+                    continue;
+                }
+
+                var info = new FileInfo(item.Path);
+                if (!info.Exists)
+                {
+                    _reverseShareNotice = $"所选文件「{item.Name}」不存在或无法访问，请重新选择。";
+                    _reverseShareNoticeIsError = true;
+                    return;
+                }
+
+                totalBytes += info.Length;
+                firstInfo ??= info;
+                paths.Add(info.FullName);
+            }
+
+            if (paths.Count == 0 || firstInfo is null)
+            {
+                return;
+            }
+
+            if (totalBytes > maxBytes)
+            {
+                _reverseShareNotice = $"所选文件总大小 {FormatFileSize(totalBytes)} 超过 8 GiB 协议上限，请分批发送。";
                 _reverseShareNoticeIsError = true;
                 return;
             }
 
-            _pendingShareFilePath = info.FullName;
-            _pendingShareFileName = info.Name;
-            _pendingShareFileSize = info.Length;
-            _reverseShareNotice = "已选定文件，请核对文件名和大小后点击「确认分享」。";
+            _pendingSharePaths = paths;
+            if (paths.Count == 1)
+            {
+                _pendingShareIsPackage = false;
+                _pendingShareSummaryTitle = $"待确认文件：{firstInfo.Name}";
+                _pendingShareSummaryMeta = $"文件大小：{FormatFileSize(firstInfo.Length)}（{firstInfo.Length:N0} 字节）";
+                _reverseShareNotice = "已选定文件，请核对文件名和大小后点击「确认分享」。";
+            }
+            else
+            {
+                _pendingShareIsPackage = true;
+                _pendingShareSummaryTitle = $"待确认 {paths.Count} 个文件（{firstInfo.Name} 等）";
+                _pendingShareSummaryMeta =
+                    $"合计大小：{FormatFileSize(totalBytes)}（确认分享后将自动无压缩打包为 ZIP 发送）";
+                _reverseShareNotice = $"已选定 {paths.Count} 个文件，点击「确认分享」后将自动打包为 ZIP。";
+            }
+
             _reverseShareNoticeIsError = false;
         }
         catch (Exception ex)
@@ -2230,9 +2303,60 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void OnPickShareFolderClick(object sender, RoutedEventArgs e)
+    {
+        if (_shareBusy || _isClosingCleanedUp)
+        {
+            return;
+        }
+
+        _shareBusy = true;
+        RefreshProbeUi();
+        try
+        {
+            var picker = new FolderPicker
+            {
+                SuggestedStartLocation = PickerLocationId.Downloads,
+            };
+            picker.FileTypeFilter.Add("*");
+            InitializeWithWindow.Initialize(picker, _hwnd);
+
+            var folder = await picker.PickSingleFolderAsync();
+            if (folder is null || string.IsNullOrWhiteSpace(folder.Path))
+            {
+                return;
+            }
+
+            var dirInfo = new DirectoryInfo(folder.Path);
+            if (!dirInfo.Exists)
+            {
+                _reverseShareNotice = "所选文件夹不存在或无法访问，请重新选择。";
+                _reverseShareNoticeIsError = true;
+                return;
+            }
+
+            _pendingSharePaths = [dirInfo.FullName];
+            _pendingShareIsPackage = true;
+            _pendingShareSummaryTitle = $"待确认文件夹：{dirInfo.Name}";
+            _pendingShareSummaryMeta = "确认分享时将自动流式打包为无压缩 ZIP（跳过符号链接与重解析点，上限 8 GiB）。";
+            _reverseShareNotice = $"已选定文件夹「{dirInfo.Name}」，请点击「确认分享」开始打包并发布。";
+            _reverseShareNoticeIsError = false;
+        }
+        catch (Exception ex)
+        {
+            _reverseShareNotice = $"打开文件夹选择器失败：{ex.Message}";
+            _reverseShareNoticeIsError = true;
+        }
+        finally
+        {
+            _shareBusy = false;
+            RefreshProbeUi();
+        }
+    }
+
     private async void OnConfirmShareClick(object sender, RoutedEventArgs e)
     {
-        if (_shareBusy || _isClosingCleanedUp || string.IsNullOrEmpty(_pendingShareFilePath))
+        if (_shareBusy || _isClosingCleanedUp || _pendingSharePaths.Count == 0)
         {
             return;
         }
@@ -2260,25 +2384,67 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        var selectedPath = _pendingShareFilePath;
+        var selectedPaths = _pendingSharePaths.ToArray();
+        var isPackage = _pendingShareIsPackage;
         _shareBusy = true;
-        _reverseShareNotice = "正在读取文件并计算 SHA-256 校验值，请稍候…";
+        _reverseShareNotice = isPackage
+            ? "正在流式打包无压缩 ZIP 并计算校验值，请稍候…"
+            : "正在读取文件并计算 SHA-256 校验值，请稍候…";
         _reverseShareNoticeIsError = false;
+        if (isPackage)
+        {
+            PendingShareProgressBar.Value = 0;
+            PendingShareProgressBar.Visibility = Visibility.Visible;
+            PendingShareProgressText.Text = "正在扫描待打包文件…";
+            PendingShareProgressText.Visibility = Visibility.Visible;
+        }
+
         RefreshProbeUi();
         try
         {
-            var status = await ReverseShareBridge.PublishAsync(_diagnostics, selectedPath);
+            var lastUiReportTick = 0L;
+            var progress = isPackage
+                ? new Progress<SharePackageProgress>(p =>
+                {
+                    var nowTick = Environment.TickCount64;
+                    if (p.ProcessedBytes < p.TotalBytes && nowTick - lastUiReportTick < 80)
+                    {
+                        return;
+                    }
+
+                    lastUiReportTick = nowTick;
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (_isClosingCleanedUp || !_shareBusy)
+                        {
+                            return;
+                        }
+
+                        var pct = p.TotalBytes > 0
+                            ? Math.Clamp(p.ProcessedBytes * 100.0 / p.TotalBytes, 0.0, 100.0)
+                            : 0.0;
+                        PendingShareProgressBar.Value = pct;
+                        PendingShareProgressBar.Visibility = Visibility.Visible;
+                        PendingShareProgressText.Text =
+                            $"正在打包：{FormatFileSize(p.ProcessedBytes)} / {FormatFileSize(p.TotalBytes)}（{pct:F0}%）· {p.CurrentFile}";
+                        PendingShareProgressText.Visibility = Visibility.Visible;
+                    });
+                })
+                : null;
+
+            var status = await ReverseShareBridge.PublishPathsAsync(_diagnostics, selectedPaths, progress);
             if (status.IsActive)
             {
-                _pendingShareFilePath = null;
-                _pendingShareFileName = string.Empty;
-                _pendingShareFileSize = 0;
+                _pendingSharePaths = [];
+                _pendingShareSummaryTitle = string.Empty;
+                _pendingShareSummaryMeta = string.Empty;
+                _pendingShareIsPackage = false;
                 _reverseShareNotice = $"「{status.FileName}」已发布分享，等待已配对手机查找并下载。";
                 _reverseShareNoticeIsError = false;
             }
             else
             {
-                _reverseShareNotice = "未能建立活动分享，请检查所选文件后重试。";
+                _reverseShareNotice = "未能建立活动分享，请检查所选文件或文件夹后重试。";
                 _reverseShareNoticeIsError = true;
             }
         }
@@ -2290,6 +2456,8 @@ public sealed partial class MainWindow : Window
         finally
         {
             _shareBusy = false;
+            PendingShareProgressBar.Visibility = Visibility.Collapsed;
+            PendingShareProgressText.Visibility = Visibility.Collapsed;
             RefreshProbeUi();
         }
     }
@@ -2301,10 +2469,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _pendingShareFilePath = null;
-        _pendingShareFileName = string.Empty;
-        _pendingShareFileSize = 0;
-        _reverseShareNotice = "已清除待确认的所选文件。";
+        _pendingSharePaths = [];
+        _pendingShareSummaryTitle = string.Empty;
+        _pendingShareSummaryMeta = string.Empty;
+        _pendingShareIsPackage = false;
+        _reverseShareNotice = "已清除待确认的所选文件/文件夹。";
         _reverseShareNoticeIsError = false;
         RefreshReverseShareUi();
     }
@@ -2929,6 +3098,238 @@ public sealed partial class MainWindow : Window
     private void OnNavShortcut3(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs a) { MainNavView.SelectedItem = NavInboxItem; a.Handled = true; }
     private void OnNavShortcut4(KeyboardAccelerator s, KeyboardAcceleratorInvokedEventArgs a) { MainNavView.SelectedItem = NavSettingsItem; a.Handled = true; }
 
+    public bool CanStartMinimizedToTray => _tray.IsInitialized && _desktopPreferences.MinimizeToTrayEnabled;
+
+    private void InitializeSystemTray()
+    {
+        try
+        {
+            var icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app_icon.ico");
+            _tray.ShowMainWindowRequested += () => DispatcherQueue.TryEnqueue(ShowMainWindowFromTray);
+            _tray.OpenInboxFolderRequested += () => DispatcherQueue.TryEnqueue(LaunchReceiveFolder);
+            _tray.ToggleStartupRequested += enabled => DispatcherQueue.TryEnqueue(() => ApplyStartupSetting(enabled));
+            _tray.ExitApplicationRequested += () => DispatcherQueue.TryEnqueue(ExitFromTray);
+            _tray.ContextMenuOpening += () => _tray.UpdateStartupChecked(StartupRegistrationService.IsEnabled());
+            _tray.Initialize("鸿窗互联", File.Exists(icoPath) ? icoPath : null);
+        }
+        catch (Exception)
+        {
+            // 托盘初始化失败时静默降级为普通关闭退出，绝不阻塞启动。
+        }
+    }
+
+    private void ShowMainWindowFromTray()
+    {
+        if (_isClosingCleanedUp)
+        {
+            return;
+        }
+
+        try
+        {
+            AppWindow.Show();
+            _ = ShowWindowNative(_hwnd, 9);
+            _ = SetForegroundWindowNative(_hwnd);
+            Activate();
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private void ExitFromTray()
+    {
+        _allowRealClose = true;
+        Close();
+    }
+
+    private void OnAppWindowClosing(
+        Microsoft.UI.Windowing.AppWindow sender,
+        Microsoft.UI.Windowing.AppWindowClosingEventArgs args)
+    {
+        if (_allowRealClose || _isClosingCleanedUp)
+        {
+            return;
+        }
+
+        if (_desktopPreferences.MinimizeToTrayEnabled && _tray.IsInitialized)
+        {
+            args.Cancel = true;
+            sender.Hide();
+            if (!_desktopPreferences.CloseHintShown)
+            {
+                _tray.ShowBalloonTip(
+                    "鸿窗互联仍在后台运行",
+                    "主窗口已最小化到系统托盘，手机仍可随时连接。右键托盘图标可彻底退出。");
+                _desktopPreferences.TryMarkCloseHintShown(out _);
+            }
+        }
+    }
+
+    private void RefreshDesktopPreferencesUi()
+    {
+        var startupEnabled = StartupRegistrationService.IsEnabled();
+        _tray.UpdateStartupChecked(startupEnabled);
+        _suppressDesktopPrefEvents = true;
+        try
+        {
+            MinimizeToTrayToggleSwitch.IsOn = _desktopPreferences.MinimizeToTrayEnabled;
+            StartupToggleSwitch.IsOn = startupEnabled;
+        }
+        finally
+        {
+            _suppressDesktopPrefEvents = false;
+        }
+
+        if (!_tray.IsInitialized)
+        {
+            MinimizeToTrayToggleSwitch.IsEnabled = false;
+            DesktopPreferencesHintText.Text = string.IsNullOrWhiteSpace(_tray.LastErrorMessage)
+                ? "当前环境系统托盘不可用，关闭窗口将直接退出应用。"
+                : $"系统托盘不可用（{_tray.LastErrorMessage}），关闭窗口将直接退出应用。";
+            DesktopPreferencesHintText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            MinimizeToTrayToggleSwitch.IsEnabled = true;
+        }
+    }
+
+    private void OnMinimizeToTrayToggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressDesktopPrefEvents)
+        {
+            return;
+        }
+
+        var enabled = MinimizeToTrayToggleSwitch.IsOn;
+        if (!_desktopPreferences.TrySave(_desktopPreferences.Current with { MinimizeToTrayEnabled = enabled }, out var error))
+        {
+            _suppressDesktopPrefEvents = true;
+            try
+            {
+                MinimizeToTrayToggleSwitch.IsOn = _desktopPreferences.MinimizeToTrayEnabled;
+            }
+            finally
+            {
+                _suppressDesktopPrefEvents = false;
+            }
+
+            DesktopPreferencesHintText.Text = error ?? "保存托盘驻留设置失败。";
+            DesktopPreferencesHintText.Visibility = Visibility.Visible;
+            return;
+        }
+
+        DesktopPreferencesHintText.Text = enabled
+            ? "已开启：点击右上角关闭按钮后将最小化至系统托盘保持连接在线。"
+            : "已关闭：点击右上角关闭按钮将直接退出鸿窗互联并断开连接。";
+        DesktopPreferencesHintText.Visibility = Visibility.Visible;
+    }
+
+    private void OnStartupToggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressDesktopPrefEvents)
+        {
+            return;
+        }
+
+        ApplyStartupSetting(StartupToggleSwitch.IsOn);
+    }
+
+    private void ApplyStartupSetting(bool enabled)
+    {
+        var result = StartupRegistrationService.SetEnabled(enabled);
+        _tray.UpdateStartupChecked(result.IsEnabled);
+        _suppressDesktopPrefEvents = true;
+        try
+        {
+            StartupToggleSwitch.IsOn = result.IsEnabled;
+        }
+        finally
+        {
+            _suppressDesktopPrefEvents = false;
+        }
+
+        if (!result.Success)
+        {
+            DesktopPreferencesHintText.Text = result.ErrorMessage ?? "更新开机自启设置失败。";
+            DesktopPreferencesHintText.Visibility = Visibility.Visible;
+            ShowConnectionNotice("设置失败", BrushOf(0xD9, 0x30, 0x26), "未能更新开机自启设置",
+                result.ErrorMessage ?? "请检查当前用户权限。");
+            return;
+        }
+
+        DesktopPreferencesHintText.Text = result.IsEnabled
+            ? "已开启：Windows 登录后将在后台静默启动并驻留系统托盘。"
+            : "已关闭开机自动启动。";
+        DesktopPreferencesHintText.Visibility = Visibility.Visible;
+    }
+
+    private void OnRemoteInputEnabledChanged(bool enabled)
+    {
+        if (_isClosingCleanedUp)
+        {
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_isClosingCleanedUp)
+            {
+                RefreshRemoteControlUi();
+            }
+        });
+    }
+
+    private void RefreshRemoteControlUi()
+    {
+        var enabled = _diagnostics.IsRemoteInputEnabled;
+        _suppressRemoteInputEvents = true;
+        try
+        {
+            RemoteInputToggleSwitch.IsOn = enabled;
+            DevicesRemoteInputToggleSwitch.IsOn = enabled;
+        }
+        finally
+        {
+            _suppressRemoteInputEvents = false;
+        }
+
+        RemoteControlActiveBanner.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
+        SettingsEmergencyStopButton.IsEnabled = enabled;
+        DevicesEmergencyStopButton.IsEnabled = enabled;
+        DevicesRemoteInputBadgeBorder.Background = enabled
+            ? BrushOf(0xDC, 0x26, 0x26)
+            : (IsEffectiveDarkTheme() ? BrushOf(0x33, 0x41, 0x55) : BrushOf(0xE2, 0xE8, 0xF0));
+        DevicesRemoteInputBadgeText.Text = enabled ? "已允许遥控" : "默认已关闭";
+        DevicesRemoteInputBadgeText.Foreground = enabled
+            ? new SolidColorBrush(Colors.White)
+            : PrimaryTextBrush();
+        DevicesRemoteInputStatusText.Text = enabled
+            ? "已授权：已配对手机可通过加密通道移动光标、PPT 翻页与调节媒体。使用完毕请点击「一键急停」或关闭开关。"
+            : "默认关闭。开启后，已配对手机可通过加密通道使用无线触控板、PPT 翻页与媒体键。";
+    }
+
+    private void OnRemoteInputToggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressRemoteInputEvents || _isClosingCleanedUp)
+        {
+            return;
+        }
+
+        var targetEnabled = sender is ToggleSwitch toggle && toggle.IsOn;
+        _diagnostics.SetRemoteInputEnabled(targetEnabled);
+        RefreshRemoteControlUi();
+    }
+
+    private void OnEmergencyStopRemoteInputClick(object sender, RoutedEventArgs e)
+    {
+        _diagnostics.EmergencyStopRemoteInput();
+        RefreshRemoteControlUi();
+        ShowConnectionNotice("已急停", BrushOf(0xDC, 0x26, 0x26), "已立即关闭无线遥控授权",
+            "已断开输入注入并向在线手机同步停用状态。");
+    }
+
     private async void OnMainWindowClosed(object sender, WindowEventArgs args)
     {
         if (_isClosingCleanedUp)
@@ -2937,6 +3338,7 @@ public sealed partial class MainWindow : Window
         }
 
         _isClosingCleanedUp = true;
+        AppWindow.Closing -= OnAppWindowClosing;
         _connectionNoticeTimer.Stop();
         _cancelledUploadTimer.Stop();
         _discoveryPruneTimer.Stop();
@@ -2947,10 +3349,12 @@ public sealed partial class MainWindow : Window
         _diagnostics.FileUploadProgressChanged -= OnFileUploadProgressChanged;
         _diagnostics.FileUploadCancelled -= OnFileUploadCancelled;
         _diagnostics.ReverseShareStateChanged -= OnReverseShareStateChanged;
+        _diagnostics.RemoteInputEnabledChanged -= OnRemoteInputEnabledChanged;
         DetachScreenShareHandlers();
         args.Handled = true;
         try
         {
+            _tray.Dispose();
             _screenShareWindow?.Close();
             _screenShareWindow = null;
             await _diagnostics.DisposeAsync();
@@ -2960,6 +3364,12 @@ public sealed partial class MainWindow : Window
             Close();
         }
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "ShowWindow")]
+    private static extern bool ShowWindowNative(nint hWnd, int nCmdShow);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetForegroundWindow")]
+    private static extern bool SetForegroundWindowNative(nint hWnd);
 
     private void ResizeWindowForDpi(int logicalWidth, int logicalHeight)
     {

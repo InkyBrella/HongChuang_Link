@@ -52,6 +52,7 @@
 
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -127,9 +128,44 @@
             </Grid>
         </Border>
 
+        <!-- 无线遥控开启时常驻警示条：全页可见 + 一键急停 -->
+        <Border x:Name="RemoteControlActiveBanner"
+                Grid.Row="1"
+                Visibility="Collapsed"
+                Background="#DC2626"
+                BorderBrush="#F87171"
+                BorderThickness="0,0,0,1"
+                Padding="22,8">
+            <Grid ColumnSpacing="12">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Ellipse Width="8" Height="8" Fill="White" VerticalAlignment="Center" />
+                    <TextBlock Text="远程控制已开启：已配对手机可控制鼠标光标、PPT 翻页与媒体键（遵循 Windows UIPI 安全边界）"
+                               Foreground="White"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                </StackPanel>
+                <Button x:Name="BannerEmergencyStopButton"
+                        Grid.Column="1"
+                        Content="一键急停"
+                        CornerRadius="12"
+                        Padding="14,4"
+                        Background="White"
+                        Foreground="#B91C1C"
+                        FontWeight="SemiBold"
+                        AutomationProperties.Name="立即停止并撤销远程控制授权"
+                        Click="OnEmergencyStopRemoteInputClick" />
+            </Grid>
+        </Border>
+
         <!-- 主体侧边导航：设备、传输、收件箱，底部为设置 -->
         <NavigationView x:Name="MainNavView"
-                        Grid.Row="1"
+                        Grid.Row="2"
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="False"
                         PaneDisplayMode="Left"
@@ -264,6 +300,56 @@
                                         Content="允许附近手机配对 (2分钟)"
                                         AutomationProperties.Name="开启或关闭免扫码配对安全窗口"
                                         Click="OnToggleSasWindowClick" />
+                            </Grid>
+                        </Border>
+
+                        <!-- 无线触控与 PPT 遥控快捷授权：默认关闭，一键急停 -->
+                        <Border x:Name="DevicesRemoteInputCard"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="18"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16,14">
+                            <Grid ColumnSpacing="16" RowSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <StackPanel Spacing="6" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                        <TextBlock Text="无线触控与 PPT 遥控" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <Border x:Name="DevicesRemoteInputBadgeBorder"
+                                                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                CornerRadius="10"
+                                                Padding="8,2"
+                                                VerticalAlignment="Center">
+                                            <TextBlock x:Name="DevicesRemoteInputBadgeText" Text="默认已关闭" FontSize="11" />
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock x:Name="DevicesRemoteInputStatusText"
+                                               Text="默认关闭。开启后，已配对手机可通过加密通道使用无线触控板、PPT 翻页与媒体键。"
+                                               FontSize="13"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+
+                                <ToggleSwitch x:Name="DevicesRemoteInputToggleSwitch"
+                                              Grid.Column="1"
+                                              VerticalAlignment="Center"
+                                              OffContent="已关闭"
+                                              OnContent="已允许"
+                                              AutomationProperties.Name="允许已配对手机无线触控与PPT遥控"
+                                              Toggled="OnRemoteInputToggled" />
+
+                                <Button x:Name="DevicesEmergencyStopButton"
+                                        Grid.Column="2"
+                                        VerticalAlignment="Center"
+                                        Content="一键急停"
+                                        IsEnabled="False"
+                                        AutomationProperties.Name="立即停止并关闭远程控制"
+                                        Click="OnEmergencyStopRemoteInputClick" />
                             </Grid>
                         </Border>
 
@@ -407,6 +493,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                         <TextBlock Text="向手机分享文件（Windows → 鸿蒙）" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
@@ -427,19 +514,25 @@
 
                                     <Button x:Name="PickShareFileButton"
                                             Grid.Column="1"
-                                            Content="选择文件…"
-                                            AutomationProperties.Name="选择要分享给手机的文件"
+                                            Content="选择文件（可多选）…"
+                                            AutomationProperties.Name="选择一个或多个要分享给手机的文件"
                                             Click="OnPickShareFileClick" />
 
-                                    <Button x:Name="RefreshShareStatusButton"
+                                    <Button x:Name="PickShareFolderButton"
                                             Grid.Column="2"
+                                            Content="选择文件夹…"
+                                            AutomationProperties.Name="选择要打包分享给手机的文件夹"
+                                            Click="OnPickShareFolderClick" />
+
+                                    <Button x:Name="RefreshShareStatusButton"
+                                            Grid.Column="3"
                                             Content="刷新状态"
                                             AutomationProperties.Name="刷新当前文件分享状态"
                                             Click="OnRefreshShareStatusClick" />
                                 </Grid>
 
                                 <TextBlock x:Name="ReverseShareStatusText"
-                                           Text="请先与鸿蒙手机完成扫码配对，然后选择一个本地文件并点击「确认分享」。"
+                                           Text="请先与鸿蒙手机完成扫码配对，然后选择一个或多个文件或文件夹并点击「确认分享」（多文件/文件夹自动无压缩打包为 ZIP）。"
                                            FontSize="13"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
@@ -463,6 +556,18 @@
                                             <TextBlock x:Name="PendingShareMetaText"
                                                        FontSize="12"
                                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            <ProgressBar x:Name="PendingShareProgressBar"
+                                                         Minimum="0"
+                                                         Maximum="100"
+                                                         Value="0"
+                                                         Height="6"
+                                                         Visibility="Collapsed" />
+                                            <TextBlock x:Name="PendingShareProgressText"
+                                                       FontSize="11"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       MaxLines="1"
+                                                       Visibility="Collapsed" />
                                             <TextBlock x:Name="PendingShareReplaceHintText"
                                                        Text="确认分享后将替换当前活动分享，原分享立即失效。"
                                                        FontSize="12"
@@ -853,6 +958,75 @@
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1"
                                 Padding="16">
+                            <StackPanel Spacing="14">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="无线触控与 PPT 遥控" FontWeight="SemiBold" />
+                                    <TextBlock Text="严格默认关闭。仅允许 11 个固定 PPT 翻页/媒体白名单按键与触控板移动/滚轮/点击；禁止任意按键宏或命令执行；遵循 Windows UIPI 安全边界，断开连接即自动急停。"
+                                               FontSize="12"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+
+                                <StackPanel Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
+                                    <ToggleSwitch x:Name="RemoteInputToggleSwitch"
+                                                  AutomationProperties.Name="允许已配对手机使用无线触控与PPT遥控"
+                                                  Header="允许已配对手机控制光标与 PPT 翻页"
+                                                  OffContent="已关闭（默认）"
+                                                  OnContent="已开启遥控授权"
+                                                  Toggled="OnRemoteInputToggled" />
+
+                                    <Button x:Name="SettingsEmergencyStopButton"
+                                            Content="一键急停"
+                                            VerticalAlignment="Bottom"
+                                            IsEnabled="False"
+                                            AutomationProperties.Name="立即停止并撤销远程控制授权"
+                                            Click="OnEmergencyStopRemoteInputClick" />
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="18"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16">
+                            <StackPanel Spacing="14">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="系统与常驻" FontWeight="SemiBold" />
+                                    <TextBlock Text="控制关闭主窗口时的系统托盘驻留行为与开机自动启动（默认不自启）。"
+                                               FontSize="12"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+
+                                <ToggleSwitch x:Name="MinimizeToTrayToggleSwitch"
+                                              AutomationProperties.Name="关闭窗口时最小化到系统托盘"
+                                              Header="关闭窗口时最小化到系统托盘"
+                                              OffContent="直接退出应用"
+                                              OnContent="最小化到托盘保持在线"
+                                              Toggled="OnMinimizeToTrayToggled" />
+
+                                <ToggleSwitch x:Name="StartupToggleSwitch"
+                                              AutomationProperties.Name="开机自动启动并静默驻留托盘"
+                                              Header="开机自动启动并静默驻留托盘"
+                                              OffContent="已关闭（默认）"
+                                              OnContent="已开启开机自启"
+                                              Toggled="OnStartupToggled" />
+
+                                <TextBlock x:Name="DesktopPreferencesHintText"
+                                           Text=""
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Visibility="Collapsed" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                CornerRadius="18"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                Padding="16">
                             <StackPanel Spacing="10">
                                 <TextBlock Text="文件接收保存路径" FontWeight="SemiBold" />
                                 <Grid ColumnSpacing="10">
@@ -916,7 +1090,7 @@
 
         <!-- 全局连接与文件接收通知浮层卡片：右上角覆盖展示，使用 100% 不透明实色画刷与立体阴影彻底杜绝透底 -->
         <Border x:Name="ConnectionNoticeBanner"
-                Grid.Row="1"
+                Grid.Row="2"
                 Visibility="Collapsed"
                 HorizontalAlignment="Right"
                 VerticalAlignment="Top"

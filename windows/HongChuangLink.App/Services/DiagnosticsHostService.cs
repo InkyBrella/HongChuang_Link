@@ -27,6 +27,7 @@ public sealed record NetworkInterfaceCandidate(
 public sealed class DiagnosticsHostService : IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Win32RemoteInputInjector _remoteInput = new();
     private ProbeIdentity? _identity;
     private WebApplication? _app;
     private ShareStore? _shareStore;
@@ -43,6 +44,18 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     private string _stateDirectory = DefaultStateDirectory();
 
     public bool IsRunning => _app is not null;
+    public bool IsRemoteInputEnabled => _remoteInput.IsEnabled;
+    public event Action<bool>? RemoteInputEnabledChanged;
+
+    public DiagnosticsHostService()
+    {
+        _remoteInput.EnabledChanged += OnRemoteInputEnabledChanged;
+    }
+
+    public void SetRemoteInputEnabled(bool enabled) => _remoteInput.SetEnabled(enabled);
+
+    public void EmergencyStopRemoteInput() => _remoteInput.EmergencyStop();
+
     public string EndpointText { get; private set; } = "未启动";
     public string CaDerBase64 { get; private set; } = string.Empty;
     public string ServerPublicKeyPin { get; private set; } = string.Empty;
@@ -257,6 +270,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     deviceStore = new DeviceStore(_stateDirectory);
                     pairRequests = new PairRequestStore();
                     control = new ControlChannelHub();
+                    control.SetRemoteInputHandler(_remoteInput);
                     shareStore = new ShareStore();
                     eventStore = new EventLogStore();
                     // Keep messages beside the durable device table so the inbox survives restarts and can be
@@ -433,6 +447,82 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>
+    /// 发布一个或多个文件/文件夹：仅包含单一普通文件时直通原 <see cref="PublishShareAsync"/>（零额外拷贝），
+    /// 多文件或文件夹则自动流式打包为无压缩 ZIP 临时文件后再交由 <see cref="ShareStore"/> 托管发布。
+    /// </summary>
+    public async Task<ShareStatus> PublishPathsAsync(
+        IReadOnlyList<string> paths,
+        IProgress<SharePackageProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(paths);
+        if (paths.Count == 0)
+        {
+            throw new ShareException(400, "empty_package", "未选择任何文件或文件夹。");
+        }
+
+        // 若仅为单个普通文件，直接走零拷贝单文件分享路径。
+        if (SharePackageBuilder.IsSingleRegularFile(paths, out var singleFilePath))
+        {
+            return await PublishShareAsync(singleFilePath, cancellationToken);
+        }
+
+        ShareStore expectedStore;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_app is null || !HasAuthorizedPairedDevice || _shareStore is null)
+            {
+                throw new InvalidOperationException("已配对的文件接收宿主未运行，无法发布文件分享。");
+            }
+
+            expectedStore = _shareStore;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        // 打包耗时操作在宿主生命周期锁 _gate 之外执行，避免阻塞宿主停止与取消。
+        var progressAdapter = progress is null ? null : new ForwardingSharePackageProgress(progress);
+        var package = await SharePackageBuilder.BuildZipAsync(paths, progressAdapter, cancellationToken);
+        var handedOffToStore = false;
+        try
+        {
+            await _gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (_app is null || !HasAuthorizedPairedDevice || _shareStore is null ||
+                    !ReferenceEquals(_shareStore, expectedStore))
+                {
+                    throw new InvalidOperationException("宿主会话已变更或停止，无法发布打包后的文件分享。");
+                }
+
+                handedOffToStore = true;
+                return await _shareStore.PublishOwnedTempFileAsync(package.ZipFilePath, cancellationToken);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+        finally
+        {
+            if (!handedOffToStore)
+            {
+                SharePackageBuilder.TryDeleteTempFile(package.ZipFilePath);
+            }
+        }
+    }
+
+    private sealed class ForwardingSharePackageProgress(IProgress<SharePackageProgress> inner)
+        : IProgress<(long ProcessedBytes, long TotalBytes, string CurrentFile)>
+    {
+        public void Report((long ProcessedBytes, long TotalBytes, string CurrentFile) value) =>
+            inner.Report(new SharePackageProgress(value.ProcessedBytes, value.TotalBytes, value.CurrentFile));
     }
 
     public async Task<ShareStatus> CancelShareAsync(CancellationToken cancellationToken = default)
@@ -946,6 +1036,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
                 if (_control is not null)
                 {
+                    _remoteInput.EmergencyStop();
                     await _control.RevokeAsync(deviceId, cancellationToken);
                 }
 
@@ -981,6 +1072,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             return false;
         }
 
+        _remoteInput.EmergencyStop();
         var disconnected = await control.DisconnectAsync(deviceId, cancellationToken);
         if (disconnected)
         {
@@ -1205,6 +1297,38 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
             : $"注意：{string.Join("；", parts)}。之前配对的手机需要重新配对。";
     }
 
+    private void OnRemoteInputEnabledChanged(bool enabled)
+    {
+        var control = _control;
+        if (control is not null)
+        {
+            _ = BroadcastRemoteControlStateSafeAsync(control, enabled);
+        }
+
+        try
+        {
+            RemoteInputEnabledChanged?.Invoke(enabled);
+        }
+        catch (Exception)
+        {
+            // UI 观察者异常不得影响远控授权开关状态同步。
+        }
+    }
+
+    private static async Task BroadcastRemoteControlStateSafeAsync(ControlChannelHub control, bool enabled)
+    {
+        try
+        {
+            await control.BroadcastRemoteControlStateAsync(
+                enabled,
+                enabled ? null : RemoteInputProtocol.ReasonDisabled).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 广播失败（如对端恰好断开）不抛出未观察异常。
+        }
+    }
+
     private void RaiseDevicesStateChanged()
     {
         try
@@ -1270,8 +1394,11 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
         if (control is not null)
         {
+            control.SetRemoteInputHandler(null);
             control.StateChanged -= RaiseDevicesStateChanged;
         }
+
+        _remoteInput.EmergencyStop();
 
         if (deviceStore is not null)
         {
@@ -1335,6 +1462,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _remoteInput.EnabledChanged -= OnRemoteInputEnabledChanged;
+        _remoteInput.EmergencyStop();
         await StopHostAsync();
         _gate.Dispose();
     }
