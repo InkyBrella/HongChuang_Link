@@ -8,6 +8,41 @@
     <Grid x:Name="RootLayout"
           Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
           KeyboardAcceleratorPlacementMode="Hidden">
+        <Grid.Resources>
+            <ResourceDictionary>
+                <ResourceDictionary.ThemeDictionaries>
+                    <!-- 必须显式声明 Default/Dark，避免 WinUI 3 在深色模式下误回退使用 Light 字典 -->
+                    <ResourceDictionary x:Key="Default">
+                        <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="#0DFFFFFF" />
+                        <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="#19000000" />
+                        <SolidColorBrush x:Key="ControlFillColorDefaultBrush" Color="#0FFFFFFF" />
+                        <SolidColorBrush x:Key="ControlFillColorSecondaryBrush" Color="#15FFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackground" Color="#0FFFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackgroundPointerOver" Color="#15FFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackgroundPressed" Color="#08FFFFFF" />
+                    </ResourceDictionary>
+                    <ResourceDictionary x:Key="Dark">
+                        <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="#0DFFFFFF" />
+                        <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="#19000000" />
+                        <SolidColorBrush x:Key="ControlFillColorDefaultBrush" Color="#0FFFFFFF" />
+                        <SolidColorBrush x:Key="ControlFillColorSecondaryBrush" Color="#15FFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackground" Color="#0FFFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackgroundPointerOver" Color="#15FFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackgroundPressed" Color="#08FFFFFF" />
+                    </ResourceDictionary>
+                    <!-- 浅色模式下降低卡片/控件/下拉条默认 70% 白底不透明度，让背景星光青蓝自然透过 -->
+                    <ResourceDictionary x:Key="Light">
+                        <SolidColorBrush x:Key="CardBackgroundFillColorDefaultBrush" Color="#42FFFFFF" />
+                        <SolidColorBrush x:Key="CardStrokeColorDefaultBrush" Color="#240F172A" />
+                        <SolidColorBrush x:Key="ControlFillColorDefaultBrush" Color="#47FFFFFF" />
+                        <SolidColorBrush x:Key="ControlFillColorSecondaryBrush" Color="#66FFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackground" Color="#47FFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackgroundPointerOver" Color="#66FFFFFF" />
+                        <SolidColorBrush x:Key="ComboBoxBackgroundPressed" Color="#59FFFFFF" />
+                    </ResourceDictionary>
+                </ResourceDictionary.ThemeDictionaries>
+            </ResourceDictionary>
+        </Grid.Resources>
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="Number1" Modifiers="Control" Invoked="OnNavShortcut1" />
             <KeyboardAccelerator Key="Number2" Modifiers="Control" Invoked="OnNavShortcut2" />
@@ -20,7 +55,7 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- 顶部全局工作栏：雪灰星河蓝过渡 + 居中实况胶囊状态条 -->
+        <!-- 顶部全局工作栏：与图标左上深色呼应 + 居中实况胶囊状态条 -->
         <Border x:Name="TopChromeBorder"
                 Grid.Row="0"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
@@ -100,6 +135,10 @@
                         PaneDisplayMode="Left"
                         OpenPaneLength="190"
                         SelectionChanged="OnNavSelectionChanged">
+            <NavigationView.Resources>
+                <!-- 清除浅色模式下默认的 LayerFillColorDefaultBrush 半透白遮罩，让 RootLayout 渐变完整透出 -->
+                <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
+            </NavigationView.Resources>
             <NavigationView.MenuItems>
                 <NavigationViewItem x:Name="NavDevicesItem" Content="设备" Tag="devices" Icon="CellPhone" />
                 <NavigationViewItem x:Name="NavTransfersItem" Content="传输" Tag="transfers" Icon="Sync" />

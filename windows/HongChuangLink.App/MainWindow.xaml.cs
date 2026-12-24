@@ -834,29 +834,31 @@ public sealed partial class MainWindow : Window
 
     private void ApplyHarmonyChromeTheme(bool isDark)
     {
-        // HarmonyOS 风格顶部星河蓝微光渐变背景（静态渲染，零性能开销）。
+        // 与应用图标一致的左上深、右下星光青蓝渐变：调整轴线至偏中下，避免蓝光仅挤在右侧角落。
         var bgBrush = new LinearGradientBrush
         {
-            StartPoint = new Windows.Foundation.Point(0, 0),
-            EndPoint = new Windows.Foundation.Point(0, 1),
+            StartPoint = new Windows.Foundation.Point(0.18, 0),
+            EndPoint = new Windows.Foundation.Point(0.76, 1),
         };
         if (isDark)
         {
-            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x13, 0x22, 0x3D), Offset = 0.0 });
-            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x0E, 0x13, 0x1B), Offset = 0.34 });
-            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x0E, 0x13, 0x1B), Offset = 1.0 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x07, 0x0C, 0x16), Offset = 0.0 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x0B, 0x12, 0x20), Offset = 0.30 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x10, 0x2B, 0x54), Offset = 0.66 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x16, 0x52, 0x8E), Offset = 1.0 });
 
-            TopChromeBorder.Background = BrushOf(0x10, 0x18, 0x28);
-            TopChromeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF));
+            TopChromeBorder.Background = new SolidColorBrush(Color.FromArgb(0x88, 0x07, 0x0C, 0x16));
+            TopChromeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x1E, 0xFF, 0xFF, 0xFF));
         }
         else
         {
-            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xE2, 0xEC, 0xFC), Offset = 0.0 });
-            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xF1, 0xF3, 0xF5), Offset = 0.34 });
-            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xF1, 0xF3, 0xF5), Offset = 1.0 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xEE, 0xF2, 0xF7), Offset = 0.0 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0xDC, 0xE8, 0xF8), Offset = 0.30 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x9F, 0xC5, 0xF5), Offset = 0.66 });
+            bgBrush.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0xFF, 0x5E, 0xA2, 0xEC), Offset = 1.0 });
 
-            TopChromeBorder.Background = BrushOf(0xE7, 0xEE, 0xFA);
-            TopChromeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x14, 0x0F, 0x17, 0x2A));
+            TopChromeBorder.Background = new SolidColorBrush(Color.FromArgb(0x4D, 0xEE, 0xF2, 0xF7));
+            TopChromeBorder.BorderBrush = new SolidColorBrush(Color.FromArgb(0x16, 0x0F, 0x17, 0x2A));
         }
 
         RootLayout.Background = bgBrush;
@@ -3017,8 +3019,8 @@ public sealed partial class MainWindow : Window
 
     private Brush CardBackgroundBrush() =>
         IsEffectiveDarkTheme()
-            ? BrushOf(0x17, 0x1F, 0x2C)
-            : BrushOf(0xFF, 0xFF, 0xFF);
+            ? new SolidColorBrush(Color.FromArgb(0x0D, 0xFF, 0xFF, 0xFF))
+            : new SolidColorBrush(Color.FromArgb(0x42, 0xFF, 0xFF, 0xFF));
 
     private Brush SecondaryTextBrush() =>
         IsEffectiveDarkTheme()
