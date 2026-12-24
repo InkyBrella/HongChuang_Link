@@ -743,9 +743,11 @@ export struct SettingsPrivacyView {
           }
         }
         .width('100%')
-        .padding(16)
-        .borderRadius(12)
+        .padding(18)
+        .borderRadius(22)
         .backgroundColor($r('app.color.card_bg'))
+        .border({ width: 0.8, color: $r('app.color.card_border') })
+        .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
         .alignItems(HorizontalAlign.Start)
       }
     }

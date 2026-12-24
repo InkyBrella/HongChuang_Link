@@ -36,6 +36,12 @@ export function isImmersiveGlassSupported(): boolean {
  * - 不支持时：隐藏原生 tabBar（barHeight(0)），交由页面降级显示自定义毛玻璃悬浮胶囊。
  */
 export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
+  private readonly bottomSafeInsetVp: number;
+
+  constructor(bottomSafeInsetVp: number = 0) {
+    this.bottomSafeInsetVp = bottomSafeInsetVp;
+  }
+
   applyNormalAttribute(instance: TabsAttribute): void {
     if (deviceInfo.apiAvailable('26.0.0')) {
       try {
@@ -47,6 +53,7 @@ export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
             interactive: true,
             lightEffect: lightOpt
           });
+          const effectiveBottom = Math.max(0, this.bottomSafeInsetVp || (AppStorage.get<number>('bottomSafeInsetVp') ?? 0));
           instance.barOverlap(true);
           instance.barFloatingStyle({
             barWidth: {
@@ -55,7 +62,9 @@ export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
               largeBarWidth: 380
             },
             barSideMargin: 20,
-            barBottomMargin: 16,
+            barBottomMargin: 16 + effectiveBottom,
+            maskColor: Color.Transparent,
+            maskHeight: 0,
             systemMaterial: material
           });
           return;

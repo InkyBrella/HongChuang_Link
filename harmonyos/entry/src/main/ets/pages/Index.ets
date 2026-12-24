@@ -158,6 +158,8 @@ struct Index {
 
   @State private isDebug: boolean = false;
   @State private liquidGlassActive: boolean = false;
+  @StorageProp('topSafeInsetVp') private topSafeInsetVp: number = 0;
+  @StorageProp('bottomSafeInsetVp') private bottomSafeInsetVp: number = 0;
   private readonly floatingTabsModifier: FloatingTabsModifier = new FloatingTabsModifier();
   private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
@@ -936,12 +938,21 @@ struct Index {
         }
         .width('100%')
         .height('100%')
-        .padding({ bottom: 24 })
+        .padding({ bottom: 24 + this.bottomSafeInsetVp })
         .align(Alignment.Top)
       }
     }
     .title(this.routeTitle(name))
-    .backgroundColor($r('app.color.page_bg'))
+    .padding({ top: this.topSafeInsetVp })
+    .linearGradient({
+      angle: 162,
+      colors: [
+        [$r('app.color.page_bg'), 0.0],
+        [$r('app.color.page_glow_mid_top'), 0.30],
+        [$r('app.color.page_glow_mid_bottom'), 0.66],
+        [$r('app.color.page_glow_bottom'), 1.0]
+      ]
+    })
     .onShown(() => { this.refreshSavedPairing(); this.refreshMessageState(); })
   }
 
@@ -949,23 +960,22 @@ struct Index {
     Stack({ alignContent: Alignment.Top }) {
       Navigation(this.navStack) {
         Stack({ alignContent: Alignment.Bottom }) {
-          Column({ space: 6 }) {
-            Row({ space: 10 }) {
-              Image($r('app.media.app_icon'))
-                .width(30)
-                .height(30)
-                .borderRadius(8)
-                .objectFit(ImageFit.Contain)
-                .draggable(false)
-              Text('鸿窗互联')
-                .fontSize(25)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.text_primary'))
-              Blank()
-            }
+          // 全屏连续对角微光背景：窗口已开启 setWindowLayoutFullScreen(true)，零安全区拼缝断层
+          Column()
             .width('100%')
-            .padding({ left: 20, right: 20, top: 14, bottom: 6 })
+            .height('100%')
+            .linearGradient({
+              angle: 162,
+              colors: [
+                [$r('app.color.page_bg'), 0.0],
+                [$r('app.color.page_glow_mid_top'), 0.30],
+                [$r('app.color.page_glow_mid_bottom'), 0.66],
+                [$r('app.color.page_glow_bottom'), 1.0]
+              ]
+            })
 
+          // 内容层 + 顶部悬浮毛玻璃标题栏（滚动内容从状态栏和标题栏下方模糊穿过）
+          Stack({ alignContent: Alignment.Top }) {
             Tabs({ barPosition: BarPosition.End, index: this.currentTab }) {
               TabContent() {
                 Scroll() {
@@ -978,7 +988,7 @@ struct Index {
                       onRefreshPairing: () => { this.refreshSavedPairing(); }
                     })
                   }
-                  .padding({ bottom: 100 })
+                  .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
                 }
                 .width('100%')
                 .height('100%')
@@ -1001,7 +1011,7 @@ struct Index {
                       onGoDevicesTab: () => { this.currentTab = 0; }
                     })
                   }
-                  .padding({ bottom: 100 })
+                  .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
                 }
                 .width('100%')
                 .height('100%')
@@ -1022,7 +1032,7 @@ struct Index {
                       onOpenDiagnostics: () => { this.openRoute('Diagnostics'); }
                     })
                   }
-                  .padding({ bottom: 100 })
+                  .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
                 }
                 .width('100%')
                 .height('100%')
@@ -1031,20 +1041,38 @@ struct Index {
               }
               .tabBar(this.buildNativeTabBar('设置', $r('sys.symbol.gearshape'), 20, 'tab-settings'))
             }
+            .width('100%')
+            .height('100%')
             .scrollable(true)
-            .layoutWeight(1)
             .attributeModifier(this.floatingTabsModifier)
             .onChange((idx: number) => {
               this.currentTab = idx;
               this.refreshSavedPairing();
             })
+
+            // 顶部悬浮毛玻璃标题栏（覆盖状态栏区域，与全屏连续渐变自然融合）
+            Row({ space: 10 }) {
+              Image($r('app.media.app_icon'))
+                .width(30)
+                .height(30)
+                .borderRadius(8)
+                .objectFit(ImageFit.Contain)
+                .draggable(false)
+              Text('鸿窗互联')
+                .fontSize(25)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+            }
+            .width('100%')
+            .height(56 + this.topSafeInsetVp)
+            .padding({ left: 20, right: 20, top: this.topSafeInsetVp })
+            .alignItems(VerticalAlign.Center)
+            .backgroundColor($r('app.color.header_glass_bg'))
+            .backdropBlur(20)
           }
           .width('100%')
           .height('100%')
-          .linearGradient({
-            direction: GradientDirection.Bottom,
-            colors: [[$r('app.color.page_glow_top'), 0.0], [$r('app.color.page_bg'), 0.30], [$r('app.color.page_bg'), 1.0]]
-          })
 
           // 非 API 26 / 不支持沉浸光感材质时降级为自定义毛玻璃悬浮胶囊底栏
           if (!this.liquidGlassActive) {
@@ -1056,7 +1084,7 @@ struct Index {
             .width('90%')
             .height(56)
             .padding(6)
-            .margin({ bottom: 18 })
+            .margin({ bottom: 18 + this.bottomSafeInsetVp })
             .borderRadius(28)
             .backgroundColor($r('app.color.floating_bar_bg'))
             .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN)
@@ -1069,6 +1097,7 @@ struct Index {
       }
       .mode(NavigationMode.Stack)
       .hideTitleBar(true)
+      .backgroundColor(Color.Transparent)
       .onNavBarStateChange((isVisible: boolean) => { if (isVisible) { this.refreshSavedPairing(); } })
       .navDestination(this.PageRouter)
 
@@ -1138,7 +1167,7 @@ struct Index {
             .shadow({ radius: 28, color: '#33000000', offsetX: 0, offsetY: 10 })
           }
           .width('100%')
-          .padding({ left: 16, right: 16, bottom: 24 })
+          .padding({ left: 16, right: 16, bottom: 24 + this.bottomSafeInsetVp })
         }
         .width('100%')
         .height('100%')
@@ -1216,12 +1245,14 @@ struct Index {
             .shadow({ radius: 28, color: '#33000000', offsetX: 0, offsetY: 10 })
           }
           .width('100%')
-          .padding({ left: 16, right: 16, bottom: 24 })
+          .padding({ left: 16, right: 16, bottom: 24 + this.bottomSafeInsetVp })
         }
         .width('100%')
         .height('100%')
         .zIndex(100)
       }
     }
+    .width('100%')
+    .height('100%')
   }
 }
