@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '版本号（例如 0.1.0-beta.3，仅手动触发构建验证时使用）'
+        description: '版本号（例如 0.1.0-beta.4，仅手动触发构建验证时使用）'
         required: false
-        default: '0.1.0-beta.3'
+        default: '0.1.0-beta.4'
 
 permissions:
   contents: read
@@ -57,7 +57,7 @@ jobs:
             $isTag = "true"
           } else {
             $raw = $env:INPUT_VERSION
-            if ([string]::IsNullOrWhiteSpace($raw)) { $raw = "0.1.0-beta.3" }
+            if ([string]::IsNullOrWhiteSpace($raw)) { $raw = "0.1.0-beta.4" }
             $isTag = "false"
           }
           $raw = $raw.Trim()
