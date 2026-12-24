@@ -1388,10 +1388,6 @@ export class ControlChannelManager {
     if (this.context === undefined || this.backgroundSuspended) {
       return;
     }
-    const mode: AutoConnectMode = await loadAutoConnectMode(this.context);
-    if (mode === 'never') {
-      return;
-    }
     const records: PairedComputerRecord[] = await loadPairedComputerRecords(this.context);
     let matched: PairedComputerRecord | undefined = undefined;
     for (let index = 0; index < records.length; index++) {
@@ -1406,9 +1402,7 @@ export class ControlChannelManager {
         break;
       }
     }
-    if (matched === undefined || matched.needsRepairing === true ||
-      this.manuallyDisconnected.has(matched.deviceId) ||
-      (mode === 'defaultOnly' && !matched.isDefault)) {
+    if (matched === undefined || matched.needsRepairing === true) {
       return;
     }
     const now = Date.now();
@@ -1418,7 +1412,8 @@ export class ControlChannelManager {
     }
     this.lastWakeMs.set(matched.deviceId, now);
     if (!this.isComputerOnline(matched.deviceId) && !this.connecting.has(matched.deviceId)) {
-      await this.connectComputerDetailed(this.context, matched.deviceId, true);
+      // 对端显式发起连接请求（仍仅回连本地已保存地址并执行 SPKI 钉扎与双向签验，不受手动断开抑制拦截）
+      await this.connectComputerDetailed(this.context, matched.deviceId, false);
     }
   }
 
