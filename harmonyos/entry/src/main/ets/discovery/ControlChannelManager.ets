@@ -9,6 +9,7 @@
  * 生命周期：回到后台且无进行中传输时挂起连接，前台恢复后按自动连接策略重建。
  */
 import { common } from '@kit.AbilityKit';
+import { batteryInfo } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { BusinessError, systemDateTime } from '@kit.BasicServicesKit';
@@ -140,12 +141,36 @@ export interface ClockSyncSnapshot {
 interface ControlPingFrame {
   type: string;
   ts: number;
+  batteryPercent?: number;
+  isCharging?: boolean;
 }
 
 interface ControlHelloFrame {
   type: string;
   deviceName: string;
   clientInstanceId: string;
+  batteryPercent?: number;
+  isCharging?: boolean;
+}
+
+interface BatterySnapshot {
+  percent: number;
+  isCharging: boolean;
+}
+
+function readLocalBatterySnapshot(): BatterySnapshot | undefined {
+  try {
+    const rawPercent: number = batteryInfo.batterySOC;
+    if (!Number.isFinite(rawPercent) || rawPercent < 0 || rawPercent > 100) {
+      return undefined;
+    }
+    const chargeState = batteryInfo.chargingStatus;
+    const isCharging: boolean = chargeState === batteryInfo.BatteryChargeState.ENABLE ||
+      chargeState === batteryInfo.BatteryChargeState.FULL;
+    return { percent: Math.round(rawPercent), isCharging: isCharging };
+  } catch (_) {
+    return undefined;
+  }
 }
 
 interface DeviceSelfPayload {
@@ -625,11 +650,20 @@ export class ControlChannelManager {
             return;
           }
           connection.lastInboundMs = Date.now();
-          const hello: ControlHelloFrame = {
-            type: 'hello',
-            deviceName: displayName,
-            clientInstanceId: clientInstanceId
-          };
+          const battery = readLocalBatterySnapshot();
+          const hello: ControlHelloFrame = battery !== undefined
+            ? {
+              type: 'hello',
+              deviceName: displayName,
+              clientInstanceId: clientInstanceId,
+              batteryPercent: battery.percent,
+              isCharging: battery.isCharging
+            }
+            : {
+              type: 'hello',
+              deviceName: displayName,
+              clientInstanceId: clientInstanceId
+            };
           ws.send(JSON.stringify(hello)).catch(() => {
           });
         });
@@ -689,7 +723,15 @@ export class ControlChannelManager {
       this.scheduleReconnectSoon();
       return;
     }
-    const ping: ControlPingFrame = { type: 'ping', ts: Date.now() };
+    const battery = readLocalBatterySnapshot();
+    const ping: ControlPingFrame = battery !== undefined
+      ? {
+        type: 'ping',
+        ts: Date.now(),
+        batteryPercent: battery.percent,
+        isCharging: battery.isCharging
+      }
+      : { type: 'ping', ts: Date.now() };
     connection.socket.send(JSON.stringify(ping)).catch(() => {
       this.teardown(connection);
     });

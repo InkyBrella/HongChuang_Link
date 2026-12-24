@@ -26,7 +26,9 @@ public sealed record PairedDeviceSnapshot(
     bool IsDefault,
     bool IsOnline,
     DateTimeOffset PairedAtUtc,
-    DateTimeOffset LastSeenUtc);
+    DateTimeOffset LastSeenUtc,
+    int? BatteryPercent = null,
+    bool IsCharging = false);
 
 /// <summary>
 /// 待电脑操作员核对 6 位 SAS 验证码并审批的免扫码配对请求快照。
@@ -106,15 +108,21 @@ public static class DiscoveryControlBridge
     {
         ArgumentNullException.ThrowIfNull(host);
         return host.GetPairedDevices()
-            .Select(item => new PairedDeviceSnapshot(
-                item.DeviceId,
-                item.DeviceName,
-                item.Platform,
-                item.LastKnownIp,
-                item.IsDefault,
-                item.IsOnline,
-                item.PairedAtUtc,
-                item.LastSeenUtc))
+            .Select(item =>
+            {
+                var battery = item.IsOnline ? host.GetDeviceBatteryStatus(item.DeviceId) : null;
+                return new PairedDeviceSnapshot(
+                    item.DeviceId,
+                    item.DeviceName,
+                    item.Platform,
+                    item.LastKnownIp,
+                    item.IsDefault,
+                    item.IsOnline,
+                    item.PairedAtUtc,
+                    item.LastSeenUtc,
+                    battery?.Percent,
+                    battery?.IsCharging ?? false);
+            })
             .ToList();
     }
 

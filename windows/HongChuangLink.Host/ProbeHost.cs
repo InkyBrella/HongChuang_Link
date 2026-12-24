@@ -1607,6 +1607,7 @@ public static class ProbeHost
         switch (frame.Type)
         {
             case "ping":
+                context.Control.TryUpdateBatteryStatus(deviceId, frame.BatteryPercent, frame.IsCharging);
                 await context.Control.SendToAsync(deviceId, new { type = "pong", ts = frame.Ts }, cancellationToken);
                 break;
             case "hello":
@@ -1617,6 +1618,7 @@ public static class ProbeHost
                     context.Control.NotifyDevicesChanged();
                 }
 
+                context.Control.TryUpdateBatteryStatus(deviceId, frame.BatteryPercent, frame.IsCharging);
                 break;
             case "clock.sync":
                 if (frame.T1 is { } clientT1)
@@ -2146,7 +2148,7 @@ public static class ProbeHost
     private sealed record AuthWsTicketBody(string? ClientNonce);
     private sealed record MediaThrottleBody(bool? Enabled, long? RateBytesPerSecond);
     private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId,
-        long? T1, string? MessageId, long? Seq);
+        long? T1, string? MessageId, long? Seq, JsonElement? BatteryPercent = null, JsonElement? IsCharging = null);
     private sealed record MessageCreateBody(string? RequestId, string? Kind, string? Title, string? Content,
         long? CreatedAtMs);
 

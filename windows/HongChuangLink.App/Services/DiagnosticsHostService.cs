@@ -548,6 +548,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public IReadOnlyList<PairedDeviceInfo> GetPairedDevices() =>
         ReadDeviceStore<IReadOnlyList<PairedDeviceInfo>>(store => store.GetDevices(), []);
 
+    public DeviceBatteryStatus? GetDeviceBatteryStatus(string deviceId) =>
+        _control?.GetBatteryStatus(deviceId);
+
     public IReadOnlyList<PendingPairRequestInfo> GetPendingPairRequests() =>
         _pairRequests?.GetPending() ?? [];
 

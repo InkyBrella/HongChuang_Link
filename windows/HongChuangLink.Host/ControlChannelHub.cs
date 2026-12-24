@@ -6,6 +6,11 @@ using System.Text.Json.Serialization;
 namespace HongChuangLink.Host;
 
 /// <summary>
+/// 设备通过控制通道上报的内存态电量快照（不落盘，断线或撤销即清除）。
+/// </summary>
+public readonly record struct DeviceBatteryStatus(int Percent, bool IsCharging);
+
+/// <summary>
 /// Tracks active /v1/control WebSocket sessions keyed by device id and fans out JSON messages to them.
 /// All sends on a given socket are serialized so hello, pong, revoke, and offer_changed frames cannot collide.
 /// </summary>
@@ -17,6 +22,7 @@ public sealed class ControlChannelHub
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
     private readonly ConcurrentDictionary<string, Session> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, DeviceBatteryStatus> _batteryStatuses = new(StringComparer.Ordinal);
     private readonly RemoteInputRateLimiter _remoteInputLimiter = new();
     private IRemoteInputHandler? _remoteInputHandler;
 
@@ -62,6 +68,62 @@ public sealed class ControlChannelHub
         _remoteInputLimiter.RemoveDevice(deviceId);
 
     /// <summary>
+    /// 获取设备当前会话上报的内存态电量；离线或未上报时返回 null。
+    /// </summary>
+    public DeviceBatteryStatus? GetBatteryStatus(string? deviceId) =>
+        deviceId is not null && _batteryStatuses.TryGetValue(deviceId, out var status)
+            ? status
+            : null;
+
+    /// <summary>
+    /// 解析控制帧中可选的 batteryPercent（0..100 整数）与 isCharging（布尔）并更新在线设备内存态电量。
+    /// 字段缺失、类型不匹配、越界或与当前状态一致时静默忽略且不触发 StateChanged。
+    /// </summary>
+    public bool TryUpdateBatteryStatus(string? deviceId, JsonElement? batteryPercent, JsonElement? isCharging)
+    {
+        if (string.IsNullOrEmpty(deviceId) ||
+            batteryPercent is not { ValueKind: JsonValueKind.Number } pctElement ||
+            !pctElement.TryGetInt32(out var percent) ||
+            percent is < 0 or > 100)
+        {
+            return false;
+        }
+
+        bool? parsedCharging = isCharging switch
+        {
+            { ValueKind: JsonValueKind.True } => true,
+            { ValueKind: JsonValueKind.False } => false,
+            _ => null
+        };
+
+        var changed = false;
+        lock (_presenceGate)
+        {
+            if (!_sessions.ContainsKey(deviceId))
+            {
+                return false;
+            }
+
+            var hasCurrent = _batteryStatuses.TryGetValue(deviceId, out var current);
+            var next = new DeviceBatteryStatus(
+                percent,
+                parsedCharging ?? (hasCurrent && current.IsCharging));
+            if (!hasCurrent || current != next)
+            {
+                _batteryStatuses[deviceId] = next;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            NotifyStateChanged();
+        }
+
+        return changed;
+    }
+
+    /// <summary>
     /// Makes <paramref name="socket"/> the device's current session and ends any earlier one.
     /// <paramref name="markOnline"/> runs while the registry is locked.
     /// </summary>
@@ -73,6 +135,7 @@ public sealed class ControlChannelHub
         lock (_presenceGate)
         {
             _sessions.TryRemove(deviceId, out replaced);
+            _batteryStatuses.TryRemove(deviceId, out _);
             _sessions[deviceId] = session;
             markOnline?.Invoke();
         }
@@ -107,6 +170,7 @@ public sealed class ControlChannelHub
             if (!_sessions.ContainsKey(deviceId))
             {
                 _remoteInputLimiter.RemoveDevice(deviceId);
+                _batteryStatuses.TryRemove(deviceId, out _);
                 markOffline?.Invoke();
             }
         }
@@ -212,6 +276,7 @@ public sealed class ControlChannelHub
     public async Task RevokeAsync(string deviceId, CancellationToken cancellationToken = default)
     {
         _remoteInputLimiter.RemoveDevice(deviceId);
+        _batteryStatuses.TryRemove(deviceId, out _);
         if (!_sessions.TryGetValue(deviceId, out var session))
         {
             return;
@@ -271,6 +336,7 @@ public sealed class ControlChannelHub
     public async Task<bool> DisconnectAsync(string deviceId, CancellationToken cancellationToken = default)
     {
         _remoteInputLimiter.RemoveDevice(deviceId);
+        _batteryStatuses.TryRemove(deviceId, out _);
         if (!_sessions.TryRemove(deviceId, out var session))
         {
             return false;
@@ -330,6 +396,7 @@ public sealed class ControlChannelHub
 
         _sessions.Clear();
         _remoteInputLimiter.Clear();
+        _batteryStatuses.Clear();
     }
 
     /// <summary>

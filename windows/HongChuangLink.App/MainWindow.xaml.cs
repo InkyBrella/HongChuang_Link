@@ -1333,6 +1333,9 @@ public sealed partial class MainWindow : Window
         public TextBlock NameText = null!;
         public Border StatusBadge = null!;
         public TextBlock StatusBadgeText = null!;
+        public Border BatteryBadge = null!;
+        public TextBlock BatteryBadgeText = null!;
+        public string CurrentBatteryStyleKey = string.Empty;
         public Border DefaultBadge = null!;
         public TextBlock EndpointText = null!;
         public TextBlock TimeText = null!;
@@ -1392,6 +1395,8 @@ public sealed partial class MainWindow : Window
                     ? BrushOf(0x1E, 0x8E, 0x3E)
                     : BrushOf(0x6B, 0x72, 0x80);
             }
+
+            UpdateBatteryBadge(refs, device);
 
             var showDefaultBadge = device.IsDefault;
             var defaultBadgeVisibility = showDefaultBadge ? Visibility.Visible : Visibility.Collapsed;
@@ -1462,6 +1467,51 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void UpdateBatteryBadge(PairedDeviceCardRefs refs, PairedDeviceSnapshot device)
+    {
+        if (!device.IsOnline || device.BatteryPercent is not int pct)
+        {
+            if (refs.BatteryBadge.Visibility != Visibility.Collapsed)
+            {
+                refs.BatteryBadge.Visibility = Visibility.Collapsed;
+            }
+
+            refs.CurrentBatteryStyleKey = string.Empty;
+            return;
+        }
+
+        var isDark = IsEffectiveDarkTheme();
+        var text = device.IsCharging ? $"充电中 {pct}%" : $"电量 {pct}%";
+        var tone = device.IsCharging ? "charging" : pct < 20 ? "low" : "normal";
+        var styleKey = $"{(isDark ? "dark" : "light")}:{tone}";
+
+        if (refs.BatteryBadgeText.Text != text)
+        {
+            refs.BatteryBadgeText.Text = text;
+        }
+
+        if (refs.CurrentBatteryStyleKey != styleKey)
+        {
+            refs.CurrentBatteryStyleKey = styleKey;
+            var (bg, fg) = (isDark, tone) switch
+            {
+                (true, "charging") => (BrushOf(0x13, 0x30, 0x24), BrushOf(0x4A, 0xDE, 0x80)),
+                (false, "charging") => (BrushOf(0xDC, 0xFC, 0xE7), BrushOf(0x15, 0x80, 0x3D)),
+                (true, "low") => (BrushOf(0x43, 0x1C, 0x11), BrushOf(0xFB, 0x92, 0x3C)),
+                (false, "low") => (BrushOf(0xFF, 0xED, 0xD5), BrushOf(0xC2, 0x41, 0x0C)),
+                (true, _) => (BrushOf(0x33, 0x41, 0x55), BrushOf(0xE2, 0xE8, 0xF0)),
+                (false, _) => (BrushOf(0xE2, 0xE8, 0xF0), BrushOf(0x33, 0x41, 0x55)),
+            };
+            refs.BatteryBadge.Background = bg;
+            refs.BatteryBadgeText.Foreground = fg;
+        }
+
+        if (refs.BatteryBadge.Visibility != Visibility.Visible)
+        {
+            refs.BatteryBadge.Visibility = Visibility.Visible;
+        }
+    }
+
     private PairedDeviceCardRefs CreatePairedDeviceCardRefs(PairedDeviceSnapshot device)
     {
         var refs = new PairedDeviceCardRefs();
@@ -1494,6 +1544,11 @@ public sealed partial class MainWindow : Window
             refs.StatusBadgeText,
             device.IsOnline ? BrushOf(0x1E, 0x8E, 0x3E) : BrushOf(0x6B, 0x72, 0x80));
         head.Children.Add(refs.StatusBadge);
+
+        refs.BatteryBadgeText = new TextBlock { FontSize = 11 };
+        refs.BatteryBadge = CreateBadge(refs.BatteryBadgeText, BrushOf(0xE2, 0xE8, 0xF0));
+        refs.BatteryBadge.Visibility = Visibility.Collapsed;
+        head.Children.Add(refs.BatteryBadge);
 
         refs.DefaultBadge = CreateBadge("★ 默认发送设备", BrushOf(0xF5, 0xA6, 0x23), new SolidColorBrush(Colors.White));
         refs.DefaultBadge.Visibility = device.IsDefault ? Visibility.Visible : Visibility.Collapsed;
