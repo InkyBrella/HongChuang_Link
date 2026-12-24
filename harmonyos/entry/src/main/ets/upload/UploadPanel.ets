@@ -16,7 +16,40 @@ import {
 } from './UploadClient';
 import { loadUploadDraft, saveUploadDraft } from './UploadDraftStore';
 import { formatTransferBytes } from '../services/TransferHistoryStore';
-import { prepareUpload, resumeUploadFromReselectedFile, UploadDraft } from './UploadFile';
+import {
+  prepareUpload,
+  resumeUploadFromReselectedFile,
+  tryPersistReadPermission,
+  UploadDraft
+} from './UploadFile';
+
+interface PendingQueueState {
+  uris: string[];
+  total: number;
+  done: number;
+  autoAdvance: boolean;
+}
+
+const pendingQueuesByDevice: Map<string, PendingQueueState> = new Map<string, PendingQueueState>();
+
+function getOrEmptyQueue(deviceId: string): PendingQueueState {
+  const existing = pendingQueuesByDevice.get(deviceId);
+  if (existing !== undefined) {
+    return existing;
+  }
+  return { uris: [], total: 0, done: 0, autoAdvance: false };
+}
+
+function setDeviceQueue(deviceId: string, state: PendingQueueState): void {
+  if (deviceId.length === 0) {
+    return;
+  }
+  if (state.uris.length === 0 && state.total === 0) {
+    pendingQueuesByDevice.delete(deviceId);
+  } else {
+    pendingQueuesByDevice.set(deviceId, state);
+  }
+}
 
 /** 上传面板：以 draft / attempted / offsetKnown 等状态驱动断点续传交互、传输中取消与页面重建自动附着。 */
 @Component
@@ -32,8 +65,37 @@ export struct UploadPanel {
   @State private offsetKnown: boolean = true;
   @State private uploading: boolean = false;
   @State private cancelling: boolean = false;
+  @State private pendingUris: string[] = [];
+  @State private queueTotal: number = 0;
+  @State private queueDone: number = 0;
+  private autoAdvanceQueue: boolean = false;
   private disposed: boolean = false;
   private unsubscribeActive: (() => void) | undefined = undefined;
+
+  private syncQueueFromStore(deviceId: string): void {
+    const q = getOrEmptyQueue(deviceId);
+    this.pendingUris = q.uris.slice();
+    this.queueTotal = q.total;
+    this.queueDone = q.done;
+    this.autoAdvanceQueue = q.autoAdvance;
+  }
+
+  private persistQueueState(): void {
+    setDeviceQueue(this.deviceId, {
+      uris: this.pendingUris.slice(),
+      total: this.queueTotal,
+      done: this.queueDone,
+      autoAdvance: this.autoAdvanceQueue
+    });
+  }
+
+  private clearQueueState(): void {
+    this.pendingUris = [];
+    this.queueTotal = 0;
+    this.queueDone = 0;
+    this.autoAdvanceQueue = false;
+    pendingQueuesByDevice.delete(this.deviceId);
+  }
 
   aboutToAppear(): void {
     this.disposed = false;
@@ -71,15 +133,34 @@ export struct UploadPanel {
     this.uploading = false;
     this.cancelling = false;
     this.working = false;
-    if (snap.outcome === 'completed' || snap.outcome === 'cancelled') {
+    if (snap.outcome === 'completed') {
+      if (this.autoAdvanceQueue && this.pendingUris.length > 0) {
+        this.queueDone += 1;
+        this.persistQueueState();
+        this.advanceQueueNext(snap.completedFileName);
+      } else {
+        const finishedBatchTotal = this.queueTotal;
+        this.clearQueueState();
+        this.clearSelection();
+        this.status = finishedBatchTotal > 1
+          ? `全部 ${finishedBatchTotal} 个文件已发送到电脑收件箱。`
+          : snap.status;
+      }
+    } else if (snap.outcome === 'cancelled') {
+      const hadPending = this.pendingUris.length > 0;
+      this.clearQueueState();
       this.clearSelection();
-      this.status = snap.status;
+      this.status = hadPending ? '已取消当前上传并清空剩余待发队列。' : snap.status;
     } else {
+      this.autoAdvanceQueue = false;
+      this.persistQueueState();
       this.draft = snap.draft;
       this.confirmed = snap.confirmedOffset;
       this.offsetKnown = snap.offsetKnown;
       this.attempted = snap.draft.createAttempted;
-      this.status = snap.status;
+      this.status = this.pendingUris.length > 0
+        ? `${snap.status}（剩余 ${this.pendingUris.length} 个文件仍保留在队列中，可点击「继续上传」恢复）`
+        : snap.status;
     }
   }
 
@@ -107,6 +188,7 @@ export struct UploadPanel {
     this.working = false;
     this.restoring = true;
     const requestedDevice = this.deviceId;
+    this.syncQueueFromStore(requestedDevice);
     const active = getActiveUploadSnapshot(requestedDevice);
     if (active !== undefined) {
       this.attachToActiveUpload(requestedDevice);
@@ -167,7 +249,7 @@ export struct UploadPanel {
     this.status = '';
     try {
       const selection = new picker.DocumentSelectOptions();
-      selection.maxSelectNumber = 1;
+      selection.maxSelectNumber = original !== undefined ? 1 : 50;
       const selected = await new picker.DocumentViewPicker(context).select(selection);
       if (selected.length === 0) {
         return;
@@ -187,11 +269,29 @@ export struct UploadPanel {
             // 取消失败不阻塞新文件选择流程。
           }
         }
-        this.status = '正在计算文件 SHA-256…';
+        this.status = selected.length > 1
+          ? `已选中 ${selected.length} 个文件，正在准备第 1 个文件…`
+          : '正在计算文件 SHA-256…';
+        for (let i = 1; i < selected.length; i++) {
+          await tryPersistReadPermission(selected[i]);
+        }
         const selectedDraft = await prepareUpload(selected[0], this.deviceId);
         await saveUploadDraft(context, selectedDraft);
         this.draft = selectedDraft;
-        this.status = '';
+        this.attempted = false;
+        this.confirmed = 0;
+        this.offsetKnown = true;
+        if (selected.length > 1) {
+          this.pendingUris = selected.slice(1);
+          this.queueTotal = selected.length;
+          this.queueDone = 0;
+          this.autoAdvanceQueue = false;
+          this.persistQueueState();
+          this.status = `已选择 ${selected.length} 个文件，点击下方按钮将按顺序发送。`;
+        } else {
+          this.clearQueueState();
+          this.status = '';
+        }
       }
     } catch (err) {
       if (original !== undefined && err instanceof Error && err.message.length > 0) {
@@ -204,12 +304,57 @@ export struct UploadPanel {
     }
   }
 
-  /** 发起或继续上传（单写入者后台托管，支持页面切换重附着与传输中随时取消）。 */
+  private async advanceQueueNext(previousFileName: string): Promise<void> {
+    const context = this.getUIContext().getHostContext();
+    const targetDevice = this.deviceId;
+    if (context === undefined || this.disposed || this.pendingUris.length === 0) {
+      return;
+    }
+    const nextUri = this.pendingUris[0];
+    this.working = true;
+    this.draft = undefined;
+    this.confirmed = 0;
+    this.attempted = false;
+    this.offsetKnown = true;
+    this.status = previousFileName.length > 0
+      ? `已完成「${previousFileName}」，正在准备第 ${this.queueDone + 1} / ${this.queueTotal} 个文件…`
+      : `正在准备第 ${this.queueDone + 1} / ${this.queueTotal} 个文件…`;
+    try {
+      const nextDraft = await prepareUpload(nextUri, targetDevice);
+      if (this.disposed || this.deviceId !== targetDevice) {
+        return;
+      }
+      await saveUploadDraft(context, nextDraft);
+      this.pendingUris = this.pendingUris.slice(1);
+      this.persistQueueState();
+      this.draft = nextDraft;
+      this.working = false;
+      const snap = startOrAttachUpload(context, nextDraft, context.applicationInfo.debug);
+      if (snap.active) {
+        this.attachToActiveUpload(nextDraft.deviceId);
+      } else {
+        this.applyActiveSnapshot(snap);
+      }
+    } catch (_) {
+      if (!this.disposed && this.deviceId === targetDevice) {
+        this.working = false;
+        this.autoAdvanceQueue = false;
+        this.persistQueueState();
+        this.status = `第 ${this.queueDone + 1} 个文件无法读取，已暂停队列（当前及剩余共 ${this.pendingUris.length} 个未发送）。`;
+      }
+    }
+  }
+
+  /** 发起或继续上传（单写入者后台托管，支持页面切换重附着、传输中取消与多文件队列自动接力）。 */
   private startUpload(): void {
     const draft = this.draft;
     const context = this.getUIContext().getHostContext();
     if (draft === undefined || this.working || this.pairingBusy || this.restoring || context === undefined) {
       return;
+    }
+    if (this.pendingUris.length > 0) {
+      this.autoAdvanceQueue = true;
+      this.persistQueueState();
     }
     const snap = startOrAttachUpload(context, draft, context.applicationInfo.debug);
     if (snap.active) {
@@ -240,8 +385,10 @@ export struct UploadPanel {
     try {
       await cancelUpload(draft);
       await saveUploadDraft(context, undefined, draft.deviceId);
+      const hadPending = this.pendingUris.length > 0;
+      this.clearQueueState();
       this.clearSelection();
-      this.status = '已取消上传。';
+      this.status = hadPending ? '已取消上传并清空剩余待发队列。' : '已取消上传。';
     } catch (error) {
       this.status = (error as Error).message || '暂时无法取消上传，请重试。';
     } finally {
@@ -325,8 +472,33 @@ export struct UploadPanel {
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
 
+        if (this.pendingUris.length > 0) {
+          Row({ space: 8 }) {
+            Text(`队列第 ${this.queueDone + 1} / ${this.queueTotal} 个（还有 ${this.pendingUris.length} 个待发）`)
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .layoutWeight(1)
+            if (!this.uploading && !this.cancelling) {
+              Button('清空队列')
+                .fontSize(11)
+                .height(26)
+                .attributeModifier(pillGlass('secondary'))
+                .fontColor($r('app.color.btn_secondary_text'))
+                .onClick(() => {
+                  this.clearQueueState();
+                  this.status = '已清空剩余待发队列，仅保留当前文件。';
+                })
+            }
+          }
+          .width('100%')
+        }
+
         Row({ space: 10 }) {
-          Button(this.uploading ? '正在上传…' : (this.attempted ? '继续上传' : '开始发送到电脑'))
+          Button(this.uploading
+            ? '正在上传…'
+            : (this.attempted
+              ? '继续上传'
+              : (this.pendingUris.length > 0 ? `开始发送全部 ${this.pendingUris.length + 1} 个文件` : '开始发送到电脑')))
             .id('upload-send')
             .layoutWeight(1)
             .height(38)
