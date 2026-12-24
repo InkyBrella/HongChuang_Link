@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
+using HongChuangLink.App.Services;
 using Microsoft.UI.Xaml;
 
 namespace HongChuangLink.App;
@@ -12,6 +13,7 @@ public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Local\HongChuangLink.DesktopApp.SingleInstance";
     private const string MainWindowTitle = "鸿窗互联";
+    private const int SwShow = 5;
     private const int SwRestore = 9;
     private const long MaxCrashLogBytes = 1024 * 1024;
 
@@ -37,7 +39,13 @@ public partial class App : Application
         }
 
         _window = new MainWindow();
-        _window.Activate();
+        var startMinimized = StartupRegistrationService.ShouldStartMinimized(Environment.GetCommandLineArgs()) &&
+                             _window is MainWindow mainWindow &&
+                             mainWindow.CanStartMinimizedToTray;
+        if (!startMinimized)
+        {
+            _window.Activate();
+        }
     }
 
     private void RegisterGlobalExceptionHandlers()
@@ -96,6 +104,7 @@ public partial class App : Application
             var hwnd = FindWindowW(null, MainWindowTitle);
             if (hwnd != 0)
             {
+                _ = ShowWindow(hwnd, SwShow);
                 _ = ShowWindow(hwnd, SwRestore);
                 _ = SetForegroundWindow(hwnd);
             }
