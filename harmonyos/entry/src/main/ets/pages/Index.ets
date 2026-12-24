@@ -3,8 +3,14 @@
  */
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
+import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { ScreenShareStatus, SendDraft } from '../model/FrontendModels';
 import { HarmonyIcon } from '../components/HarmonyIcons';
+import {
+  FloatingTabsModifier,
+  isImmersiveGlassSupported,
+  pillGlass
+} from '../components/ImmersiveGlass';
 import { QrPairView, ScreenShareView } from '../components/PairingAndShareViews';
 import { SendConfirmView, SettingsPrivacyView } from '../components/SendAndSettingsViews';
 import {
@@ -151,10 +157,13 @@ struct Index {
   private actionModalTimer: number = -1;
 
   @State private isDebug: boolean = false;
+  @State private liquidGlassActive: boolean = false;
+  private readonly floatingTabsModifier: FloatingTabsModifier = new FloatingTabsModifier();
   private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
 
   aboutToAppear(): void {
+    this.liquidGlassActive = isImmersiveGlassSupported();
     try {
       const initCtx = this.hostContext();
       this.isDebug = initCtx !== undefined && initCtx.applicationInfo.debug === true;
@@ -552,6 +561,14 @@ struct Index {
   }
 
   private openRoute(route: string): void {
+    if (route === 'Settings') {
+      if (this.navStack.getAllPathName().length > 0) {
+        this.navStack.clear();
+      }
+      this.currentTab = 2;
+      this.refreshSavedPairing();
+      return;
+    }
     if (route === 'ScanConfirm') {
       this.navStack.pushPathByName('QrPair', '');
       return;
@@ -764,9 +781,6 @@ struct Index {
     if (name === 'ScreenShare') {
       return '共享手机屏幕';
     }
-    if (name === 'Settings') {
-      return '设置与隐私';
-    }
     return '开发者与实验诊断';
   }
 
@@ -797,6 +811,34 @@ struct Index {
         this.refreshSavedPairing();
       }
     })
+  }
+
+  private buildNativeTabBar(
+    title: string,
+    symbolRes: Resource,
+    iconSize: number,
+    testId: string
+  ): BottomTabBarStyle {
+    const normalIcon: SymbolGlyphModifier = new SymbolGlyphModifier(symbolRes);
+    normalIcon.fontSize(iconSize);
+    normalIcon.fontColor([$r('app.color.text_secondary')]);
+    normalIcon.fontWeight(FontWeight.Regular);
+    normalIcon.renderingStrategy(SymbolRenderingStrategy.SINGLE);
+    const selectedIcon: SymbolGlyphModifier = new SymbolGlyphModifier(symbolRes);
+    selectedIcon.fontSize(iconSize);
+    selectedIcon.fontColor([$r('app.color.brand_primary')]);
+    selectedIcon.fontWeight(FontWeight.Medium);
+    selectedIcon.renderingStrategy(SymbolRenderingStrategy.SINGLE);
+    const symbolStyle: TabBarSymbol = { normal: normalIcon, selected: selectedIcon };
+    return BottomTabBarStyle.of(symbolStyle, title)
+      .id(testId)
+      .layoutMode(LayoutMode.HORIZONTAL)
+      .padding({ left: 14, right: 14 })
+      .labelStyle({
+        selectedColor: $r('app.color.brand_primary'),
+        unselectedColor: $r('app.color.text_secondary'),
+        font: { size: 14, weight: FontWeight.Medium }
+      });
   }
 
   @Builder
@@ -890,15 +932,6 @@ struct Index {
                 this.stopScreenShare();
               }
             })
-          } else if (name === 'Settings') {
-            SettingsPrivacyView({
-              hasPairing: this.hasActiveTargetPairing(),
-              targetComputerName: this.pairedComputerName(),
-              pairedEndpoint: this.pairedEndpoint(),
-              pairedDeviceId: this.pairedDeviceId(),
-              onOpenQrPair: () => { this.openRoute('QrPair'); },
-              onOpenDiagnostics: () => { this.openRoute('Diagnostics'); }
-            })
           }
         }
         .width('100%')
@@ -929,26 +962,6 @@ struct Index {
                 .fontWeight(FontWeight.Bold)
                 .fontColor($r('app.color.text_primary'))
               Blank()
-              Button({ type: ButtonType.Capsule }) {
-                Row({ space: 4 }) {
-                  HarmonyIcon({
-                    name: 'settings',
-                    iconSize: 15,
-                    iconColor: $r('app.color.text_primary'),
-                    strokeWidthValue: 1.9
-                  })
-                  Text('设置')
-                    .fontSize(13)
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor($r('app.color.text_primary'))
-                }
-                .padding({ left: 12, right: 12 })
-              }
-              .id('open-settings')
-              .height(34)
-              .backgroundColor($r('app.color.floating_bar_bg'))
-              .border({ width: 0.8, color: $r('app.color.card_border') })
-              .onClick(() => { this.openRoute('Settings'); })
             }
             .width('100%')
             .padding({ left: 20, right: 20, top: 14, bottom: 6 })
@@ -965,13 +978,14 @@ struct Index {
                       onRefreshPairing: () => { this.refreshSavedPairing(); }
                     })
                   }
-                  .padding({ bottom: 92 })
+                  .padding({ bottom: 100 })
                 }
                 .width('100%')
                 .height('100%')
                 .scrollBar(BarState.Off)
                 .align(Alignment.Top)
               }
+              .tabBar(this.buildNativeTabBar('设备', $r('sys.symbol.pc_and_phone_fill'), 21, 'tab-devices'))
 
               TabContent() {
                 Scroll() {
@@ -987,17 +1001,39 @@ struct Index {
                       onGoDevicesTab: () => { this.currentTab = 0; }
                     })
                   }
-                  .padding({ bottom: 92 })
+                  .padding({ bottom: 100 })
                 }
                 .width('100%')
                 .height('100%')
                 .scrollBar(BarState.Off)
                 .align(Alignment.Top)
               }
+              .tabBar(this.buildNativeTabBar('传输', $r('sys.symbol.arrow_left_arrow_right'), 20, 'tab-transfers'))
+
+              TabContent() {
+                Scroll() {
+                  Column() {
+                    SettingsPrivacyView({
+                      hasPairing: this.hasActiveTargetPairing(),
+                      targetComputerName: this.pairedComputerName(),
+                      pairedEndpoint: this.pairedEndpoint(),
+                      pairedDeviceId: this.pairedDeviceId(),
+                      onOpenQrPair: () => { this.openRoute('QrPair'); },
+                      onOpenDiagnostics: () => { this.openRoute('Diagnostics'); }
+                    })
+                  }
+                  .padding({ bottom: 100 })
+                }
+                .width('100%')
+                .height('100%')
+                .scrollBar(BarState.Off)
+                .align(Alignment.Top)
+              }
+              .tabBar(this.buildNativeTabBar('设置', $r('sys.symbol.gearshape'), 20, 'tab-settings'))
             }
-            .barHeight(0)
             .scrollable(true)
             .layoutWeight(1)
+            .attributeModifier(this.floatingTabsModifier)
             .onChange((idx: number) => {
               this.currentTab = idx;
               this.refreshSavedPairing();
@@ -1010,20 +1046,23 @@ struct Index {
             colors: [[$r('app.color.page_glow_top'), 0.0], [$r('app.color.page_bg'), 0.30], [$r('app.color.page_bg'), 1.0]]
           })
 
-          // HarmonyOS 风格悬浮毛玻璃胶囊底栏
-          Row({ space: 6 }) {
-            this.FloatingTabItem('设备', 'devices', 0, 'tab-devices')
-            this.FloatingTabItem('传输', 'transfer', 1, 'tab-transfers')
+          // 非 API 26 / 不支持沉浸光感材质时降级为自定义毛玻璃悬浮胶囊底栏
+          if (!this.liquidGlassActive) {
+            Row({ space: 12 }) {
+              this.FloatingTabItem('设备', 'devices', 0, 'tab-devices')
+              this.FloatingTabItem('传输', 'transfer', 1, 'tab-transfers')
+              this.FloatingTabItem('设置', 'settings', 2, 'tab-settings')
+            }
+            .width('90%')
+            .height(56)
+            .padding(6)
+            .margin({ bottom: 18 })
+            .borderRadius(28)
+            .backgroundColor($r('app.color.floating_bar_bg'))
+            .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN)
+            .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
+            .shadow({ radius: 22, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 8 })
           }
-          .width('82%')
-          .height(56)
-          .padding(6)
-          .margin({ bottom: 18 })
-          .borderRadius(28)
-          .backgroundColor($r('app.color.floating_bar_bg'))
-          .backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN)
-          .border({ width: 0.8, color: $r('app.color.floating_bar_border') })
-          .shadow({ radius: 22, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 8 })
         }
         .width('100%')
         .height('100%')
@@ -1039,7 +1078,7 @@ struct Index {
           Column()
             .width('100%')
             .height('100%')
-            .backgroundColor('#66000000')
+            .backgroundColor('#4D000000')
             .onClick(() => {
               this.cancelActionModal();
             })
@@ -1071,7 +1110,7 @@ struct Index {
                   .layoutWeight(1)
                   .height(42)
                   .fontSize(15)
-                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .attributeModifier(pillGlass('secondary'))
                   .fontColor($r('app.color.btn_secondary_text'))
                   .onClick(() => {
                     this.cancelActionModal();
@@ -1082,7 +1121,7 @@ struct Index {
                   .layoutWeight(1)
                   .height(42)
                   .fontSize(15)
-                  .backgroundColor($r('app.color.brand_primary'))
+                  .attributeModifier(pillGlass('primary'))
                   .fontColor('#FFFFFF')
                   .onClick(() => {
                     this.confirmActionModalJump();
@@ -1112,7 +1151,7 @@ struct Index {
           Column()
             .width('100%')
             .height('100%')
-            .backgroundColor('#66000000')
+            .backgroundColor('#4D000000')
             .onClick(() => {
               this.cancelClipboardModal();
             })
@@ -1135,7 +1174,7 @@ struct Index {
                   .layoutWeight(1)
                   .height(42)
                   .fontSize(15)
-                  .backgroundColor($r('app.color.btn_secondary_bg'))
+                  .attributeModifier(pillGlass('secondary'))
                   .fontColor($r('app.color.btn_secondary_text'))
                   .onClick(() => {
                     this.cancelClipboardModal();
