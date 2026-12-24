@@ -1,0 +1,60 @@
+{
+  "shortcuts": [
+    {
+      "shortcutId": "shortcut_send_file",
+      "label": "$string:shortcut_send_file",
+      "icon": "$media:app_icon",
+      "wants": [
+        {
+          "bundleName": "com.example.hongchuanglink",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "hcl_quick_action": "SendFile"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_camera_send",
+      "label": "$string:shortcut_camera_send",
+      "icon": "$media:app_icon",
+      "wants": [
+        {
+          "bundleName": "com.example.hongchuanglink",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "hcl_quick_action": "CameraSend"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_remote_control",
+      "label": "$string:shortcut_remote_control",
+      "icon": "$media:app_icon",
+      "wants": [
+        {
+          "bundleName": "com.example.hongchuanglink",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "hcl_quick_action": "RemoteControl"
+          }
+        }
+      ]
+    },
+    {
+      "shortcutId": "shortcut_receive_share",
+      "label": "$string:shortcut_receive_share",
+      "icon": "$media:app_icon",
+      "wants": [
+        {
+          "bundleName": "com.example.hongchuanglink",
+          "abilityName": "EntryAbility",
+          "parameters": {
+            "hcl_quick_action": "ReceiveShare"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -30,6 +30,10 @@ export struct HarmonyIcon {
         return $r('sys.symbol.computer');
       case 'qr':
         return $r('sys.symbol.qrcode');
+      case 'camera':
+        return $r('sys.symbol.camera');
+      case 'remote':
+        return $r('sys.symbol.hand_tap');
       default:
         return $r('sys.symbol.plus');
     }

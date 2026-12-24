@@ -267,3 +267,47 @@ export async function captureIncomingShareWant(want: Want): Promise<void> {
     }
   }
 }
+
+export type QuickActionListener = (action: string) => void;
+
+const PARAM_QUICK_ACTION: string = 'hcl_quick_action';
+let pendingQuickAction: string | undefined = undefined;
+const quickActionListeners: QuickActionListener[] = [];
+
+export function subscribeQuickAction(cb: QuickActionListener): void {
+  if (quickActionListeners.indexOf(cb) < 0) {
+    quickActionListeners.push(cb);
+  }
+}
+
+export function unsubscribeQuickAction(cb: QuickActionListener): void {
+  const index: number = quickActionListeners.indexOf(cb);
+  if (index >= 0) {
+    quickActionListeners.splice(index, 1);
+  }
+}
+
+export function consumePendingQuickAction(): string | undefined {
+  const action = pendingQuickAction;
+  pendingQuickAction = undefined;
+  return action;
+}
+
+/** 拦截桌面快捷方式（shortcuts_config）与桌面万能服务卡片点击跳转动作。 */
+export function captureQuickActionWant(want: Want): void {
+  const params: Record<string, Object> | undefined = want.parameters;
+  const rawAction = params !== undefined ? params[PARAM_QUICK_ACTION] : undefined;
+  if (typeof rawAction !== 'string' || rawAction.trim().length === 0) {
+    return;
+  }
+  const action = rawAction.trim();
+  if (quickActionListeners.length > 0) {
+    pendingQuickAction = undefined;
+    const snapshot = quickActionListeners.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      snapshot[i](action);
+    }
+  } else {
+    pendingQuickAction = action;
+  }
+}

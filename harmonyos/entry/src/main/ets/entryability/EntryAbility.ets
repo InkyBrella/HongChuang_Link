@@ -10,7 +10,12 @@ import { setPairingFilesDir } from '../pairing/PairingAsset';
 import { applyAppThemeMode, loadAppThemeMode } from '../discovery/DeviceSettingsStore';
 import { setAbilityInBackground } from '../services/BackgroundTransferService';
 import { stopDiscoveryResponder, suspendControlForBackground } from '../services/DiscoveryUiBridge';
-import { captureIncomingShareWant, notifyAbilityForeground, notifyWindowFocusActive } from '../services/SystemShareBridge';
+import {
+  captureIncomingShareWant,
+  captureQuickActionWant,
+  notifyAbilityForeground,
+  notifyWindowFocusActive
+} from '../services/SystemShareBridge';
 
 export default class EntryAbility extends UIAbility {
   private mainWindowStage: window.WindowStage | undefined = undefined;
@@ -36,6 +41,7 @@ export default class EntryAbility extends UIAbility {
     loadAppThemeMode(this.context).then((mode) => {
       applyAppThemeMode(this.context, mode);
     }).catch(() => {});
+    captureQuickActionWant(want);
     captureIncomingShareWant(want).catch(() => {});
   }
 
@@ -43,6 +49,7 @@ export default class EntryAbility extends UIAbility {
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     setPairingFilesDir(this.context.filesDir);
     setAbilityInBackground(false);
+    captureQuickActionWant(want);
     captureIncomingShareWant(want).catch(() => {});
   }
 

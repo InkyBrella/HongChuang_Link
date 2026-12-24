@@ -6,6 +6,7 @@
  */
 import { TargetComputerHeaderCard } from './TabsAndDetailViews';
 import { pillGlass } from './ImmersiveGlass';
+import { playHaptic } from '../services/HapticsService';
 import {
   controlChannelManager,
   RemoteControlStateListener,
@@ -204,6 +205,7 @@ export struct RemoteControlView {
     if (!this.canControl()) {
       return;
     }
+    playHaptic('tapSoft');
     controlChannelManager().sendRemoteClick(this.pairedDeviceId, 'left');
   }
 
@@ -211,12 +213,20 @@ export struct RemoteControlView {
     if (!this.canControl()) {
       return;
     }
+    playHaptic('tapSoft');
     controlChannelManager().sendRemoteClick(this.pairedDeviceId, button);
   }
 
   private sendKey(action: RemoteKeyAction): void {
     if (!this.canControl()) {
       return;
+    }
+    if (action === 'ppt_prev' || action === 'ppt_next' || action === 'ppt_start') {
+      playHaptic('pptStep');
+    } else if (action === 'ppt_black' || action === 'ppt_exit') {
+      playHaptic('pptAlert');
+    } else {
+      playHaptic('tabTick');
     }
     controlChannelManager().sendRemoteKey(this.pairedDeviceId, action);
   }

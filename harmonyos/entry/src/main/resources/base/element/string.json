@@ -2,6 +2,13 @@
   "string": [
     { "name": "module_desc", "value": "鸿窗互联主模块" },
     { "name": "EntryAbility_desc", "value": "鸿窗互联手机端入口" },
-    { "name": "EntryAbility_label", "value": "鸿窗互联" }
+    { "name": "EntryAbility_label", "value": "鸿窗互联" },
+    { "name": "EntryFormAbility_desc", "value": "鸿窗互联桌面万能服务卡片" },
+    { "name": "EntryFormAbility_label", "value": "鸿窗互联卡片" },
+    { "name": "widget_card_desc", "value": "查看默认电脑在线状态，一键直达发文件与 PPT 遥控" },
+    { "name": "shortcut_send_file", "value": "发送文件" },
+    { "name": "shortcut_camera_send", "value": "拍照直传" },
+    { "name": "shortcut_remote_control", "value": "PPT 遥控" },
+    { "name": "shortcut_receive_share", "value": "接收分享" }
   ]
 }

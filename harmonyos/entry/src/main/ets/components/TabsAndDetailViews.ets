@@ -1276,6 +1276,7 @@ export struct TransfersTabView {
   @Prop pendingMessageCount: number = 0;
   onOpenRoute: (route: string) => void = () => {};
   onGoDevicesTab: () => void = () => {};
+  onCameraQuickSend: () => void = () => {};
 
   @Builder
   ServiceTile(
@@ -1400,46 +1401,70 @@ export struct TransfersTabView {
       }
       .width('100%')
 
-      // 通栏万能卡片：无线触控与 PPT 遥控（避免 2×2 网格留空）
-      Row({ space: 14 }) {
-        Stack({ alignContent: Alignment.Center }) {
-          HarmonyIcon({
-            name: 'laptop',
-            iconSize: 22,
-            iconColor: $r('app.color.brand_primary'),
-            strokeWidthValue: 1.9
-          })
-        }
-        .width(44)
-        .height(44)
-        .borderRadius(14)
-        .backgroundColor($r('app.color.icon_tile_bg'))
+      // 3×2 万能服务卡片网格：新增「拍照直传」与「遥控触控」整齐对称
+      Row({ space: 12 }) {
+        Column({ space: 12 }) {
+          Row() {
+            Stack({ alignContent: Alignment.Center }) {
+              HarmonyIcon({
+                name: 'camera',
+                iconSize: 22,
+                iconColor: $r('app.color.brand_primary'),
+                strokeWidthValue: 1.9
+              })
+            }
+            .width(44)
+            .height(44)
+            .borderRadius(14)
+            .backgroundColor($r('app.color.icon_tile_bg'))
+            Blank()
+            Text('拍完即发')
+              .fontSize(10)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.brand_primary'))
+              .backgroundColor($r('app.color.brand_soft_bg'))
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(999)
+          }
+          .width('100%')
 
-        Column({ space: 3 }) {
-          Text('遥控触控')
-            .fontSize(16)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('app.color.text_primary'))
-          Text('无线触控板 · PPT 翻页 · 媒体键')
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
+          Column({ space: 3 }) {
+            Text('拍照直传')
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+              .width('100%')
+            Text('拍白板 / 文档直发')
+              .fontSize(12)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
         }
+        .id('transfers-camera-send')
         .layoutWeight(1)
+        .height(136)
+        .padding(16)
+        .borderRadius(22)
+        .backgroundColor($r('app.color.card_bg'))
+        .border({ width: 0.8, color: $r('app.color.card_border') })
+        .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
+        .justifyContent(FlexAlign.SpaceBetween)
         .alignItems(HorizontalAlign.Start)
+        .onClick(() => this.onCameraQuickSend())
 
-        Text('›')
-          .fontSize(22)
-          .fontColor($r('app.color.text_muted'))
+        this.ServiceTile(
+          '遥控触控',
+          '触控板 · PPT 翻页',
+          'remote',
+          '',
+          false,
+          'transfers-remote-control',
+          'RemoteControl'
+        )
       }
-      .id('transfers-remote-control')
       .width('100%')
-      .padding(16)
-      .borderRadius(22)
-      .backgroundColor($r('app.color.card_bg'))
-      .border({ width: 0.8, color: $r('app.color.card_border') })
-      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
-      .alignItems(VerticalAlign.Center)
-      .onClick(() => this.onOpenRoute('RemoteControl'))
     }
     .width('100%')
     .padding(16)
