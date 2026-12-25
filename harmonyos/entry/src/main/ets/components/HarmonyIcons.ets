@@ -21,7 +21,7 @@ export struct HarmonyIcon {
       case 'message':
         return $r('sys.symbol.text_clipboard');
       case 'screen':
-        return $r('sys.symbol.screen_share');
+        return $r('sys.symbol.statusbar_cast');
       case 'settings':
         return $r('sys.symbol.gearshape');
       case 'phone':
