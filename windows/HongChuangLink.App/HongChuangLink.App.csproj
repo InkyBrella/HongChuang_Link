@@ -41,4 +41,42 @@
     <ProjectReference Include="..\HongChuangLink.Host\HongChuangLink.Host.csproj" />
     <ProjectReference Include="..\HongChuangLink.Media\HongChuangLink.Media.csproj" />
   </ItemGroup>
+
+  <Target Name="BuildAndCopyShellExt" AfterTargets="Build">
+    <MSBuild Projects="..\HongChuangLink.ShellExt\HongChuangLink.ShellExt.csproj"
+             Targets="Build"
+             Properties="Configuration=$(Configuration);Platform=x64"
+             RemoveProperties="BaseOutputPath;OutputPath;RuntimeIdentifier;SelfContained;WindowsAppSDKSelfContained;DebugType;DebugSymbols;PublishDir">
+      <Output TaskParameter="TargetOutputs" ItemName="ShellExtPrimaryOutput" />
+    </MSBuild>
+    <PropertyGroup>
+      <ShellExtOutDir>@(ShellExtPrimaryOutput->'%(RootDir)%(Directory)')</ShellExtOutDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <ShellExtFiles Include="$(ShellExtOutDir)HongChuangLink.ShellExt.comhost.dll" />
+      <ShellExtFiles Include="$(ShellExtOutDir)HongChuangLink.ShellExt.dll" />
+      <ShellExtFiles Include="$(ShellExtOutDir)HongChuangLink.ShellExt.deps.json" />
+      <ShellExtFiles Include="$(ShellExtOutDir)HongChuangLink.ShellExt.runtimeconfig.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ShellExtFiles)" DestinationFolder="$(OutputPath)ShellExt\" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyShellExtToPublish" AfterTargets="Publish">
+    <MSBuild Projects="..\HongChuangLink.ShellExt\HongChuangLink.ShellExt.csproj"
+             Targets="Build"
+             Properties="Configuration=$(Configuration);Platform=x64"
+             RemoveProperties="BaseOutputPath;OutputPath;RuntimeIdentifier;SelfContained;WindowsAppSDKSelfContained;DebugType;DebugSymbols;PublishDir">
+      <Output TaskParameter="TargetOutputs" ItemName="ShellExtPublishPrimaryOutput" />
+    </MSBuild>
+    <PropertyGroup>
+      <ShellExtPublishOutDir>@(ShellExtPublishPrimaryOutput->'%(RootDir)%(Directory)')</ShellExtPublishOutDir>
+    </PropertyGroup>
+    <ItemGroup>
+      <ShellExtPublishFiles Include="$(ShellExtPublishOutDir)HongChuangLink.ShellExt.comhost.dll" />
+      <ShellExtPublishFiles Include="$(ShellExtPublishOutDir)HongChuangLink.ShellExt.dll" />
+      <ShellExtPublishFiles Include="$(ShellExtPublishOutDir)HongChuangLink.ShellExt.deps.json" />
+      <ShellExtPublishFiles Include="$(ShellExtPublishOutDir)HongChuangLink.ShellExt.runtimeconfig.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ShellExtPublishFiles)" DestinationFolder="$(PublishDir)ShellExt\" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

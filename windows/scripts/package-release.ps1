@@ -79,7 +79,7 @@ if ($LASTEXITCODE -ne 0) {
 Get-ChildItem -Path $publishDir -Filter "*.pdb" -Recurse -File -ErrorAction SilentlyContinue |
     Remove-Item -Force
 
-foreach ($requiredFile in @("HongChuangLink.App.exe", "coreclr.dll", "Microsoft.ui.xaml.dll")) {
+foreach ($requiredFile in @("HongChuangLink.App.exe", "coreclr.dll", "Microsoft.ui.xaml.dll", "ShellExt\HongChuangLink.ShellExt.comhost.dll")) {
     $candidate = Join-Path $publishDir $requiredFile
     if (-not (Test-Path $candidate)) {
         throw "Self-contained verification failed: missing '$requiredFile' in publish output."

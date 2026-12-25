@@ -4,5 +4,6 @@
   <Project Path="HongChuangLink.Host/HongChuangLink.Host.csproj" />
   <Project Path="HongChuangLink.Media/HongChuangLink.Media.csproj" />
   <Project Path="HongChuangLink.Probe/HongChuangLink.Probe.csproj" />
+  <Project Path="HongChuangLink.ShellExt/HongChuangLink.ShellExt.csproj" />
   <Project Path="HongChuangLink.Tests/HongChuangLink.Tests.csproj" />
 </Solution>

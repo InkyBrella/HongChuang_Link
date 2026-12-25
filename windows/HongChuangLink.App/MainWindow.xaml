@@ -1051,6 +1051,18 @@
                                               OnContent="已开启开机自启"
                                               Toggled="OnStartupToggled" />
 
+                                <ToggleSwitch x:Name="ShellContextMenuToggleSwitch"
+                                              AutomationProperties.Name="文件资源管理器右键菜单"
+                                              Header="文件资源管理器右键菜单"
+                                              OffContent="未注册"
+                                              OnContent="已启用右键发送"
+                                              Toggled="OnShellContextMenuToggled" />
+
+                                <TextBlock Text="单选文件显示「发送到手机」；多选文件可选择「打包为 ZIP 发送」或「分别发送」（Windows 11 位于右键「显示更多选项 (Shift+F10)」菜单）。"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           TextWrapping="Wrap" />
+
                                 <TextBlock x:Name="DesktopPreferencesHintText"
                                            Text=""
                                            FontSize="12"

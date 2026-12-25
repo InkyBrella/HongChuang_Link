@@ -31,20 +31,45 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        var cmdArgs = Environment.GetCommandLineArgs();
+        var isShellSendLaunch = cmdArgs.Any(a =>
+            string.Equals(a, ShellSendIpcService.ShellSendArgument, StringComparison.OrdinalIgnoreCase));
+
         if (!TryAcquireSingleInstanceMutex())
         {
+            if (isShellSendLaunch)
+            {
+                ForwardPendingShellSendToExistingInstance();
+            }
+
             ActivateExistingMainWindow();
             Environment.Exit(0);
             return;
         }
 
         _window = new MainWindow();
-        var startMinimized = StartupRegistrationService.ShouldStartMinimized(Environment.GetCommandLineArgs()) &&
+        var startMinimized = !isShellSendLaunch &&
+                             StartupRegistrationService.ShouldStartMinimized(cmdArgs) &&
                              _window is MainWindow mainWindow &&
                              mainWindow.CanStartMinimizedToTray;
         if (!startMinimized)
         {
             _window.Activate();
+        }
+    }
+
+    private static void ForwardPendingShellSendToExistingInstance()
+    {
+        try
+        {
+            var pending = ShellSendIpcService.ConsumePendingRequest();
+            if (pending is not null)
+            {
+                _ = ShellSendIpcService.TrySendAsync(pending, timeoutMs: 800).GetAwaiter().GetResult();
+            }
+        }
+        catch
+        {
         }
     }
 

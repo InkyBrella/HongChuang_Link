@@ -32,6 +32,12 @@ public sealed partial class MainWindow : Window
     private readonly DiagnosticsHostService _diagnostics = new();
     private readonly DesktopPreferencesStore _desktopPreferences = new();
     private readonly SystemTrayService _tray = new();
+    private ShellSendIpcService? _shellSendIpc;
+    private readonly Queue<string> _outgoingFileQueue = new();
+    private int _outgoingQueueTotal;
+    private int _outgoingQueueSent;
+    private string? _activeQueueOfferId;
+    private bool _advancingQueue;
     private nint _hwnd;
     private bool _allowRealClose;
     private bool _suppressDesktopPrefEvents;
@@ -124,6 +130,18 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += OnAppWindowClosing;
         Closed += OnMainWindowClosed;
         InitializeSystemTray();
+        _shellSendIpc = new ShellSendIpcService(request =>
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_isClosingCleanedUp)
+                {
+                    _ = HandleShellSendRequestAsync(request);
+                }
+            });
+        });
+        _shellSendIpc.Start();
+        ShellContextMenuService.RefreshIfEnabled();
         _ = Task.Run(() =>
         {
             try
@@ -157,7 +175,17 @@ public sealed partial class MainWindow : Window
         OnEffectiveThemeChanged();
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_isClosingCleanedUp && _connectionPreferences.AutoScanEnabled)
+            if (_isClosingCleanedUp)
+            {
+                return;
+            }
+
+            var pendingShellSend = ShellSendIpcService.ConsumePendingRequest();
+            if (pendingShellSend is not null)
+            {
+                _ = HandleShellSendRequestAsync(pendingShellSend);
+            }
+            else if (_connectionPreferences.AutoScanEnabled)
             {
                 _ = EnsureReceiveHostAsync();
             }
@@ -2169,7 +2197,9 @@ public sealed partial class MainWindow : Window
             var percent = sizeVal <= 0
                 ? (shareStatus.IsTransferCompleted ? 100.0 : 0.0)
                 : Math.Clamp(transferred * 100.0 / sizeVal, 0.0, 100.0);
-            ActiveShareFileNameText.Text = $"正在分享：{shareStatus.FileName}";
+            ActiveShareFileNameText.Text = _outgoingQueueTotal > 1
+                ? $"正在分享（队列 {Math.Max(1, _outgoingQueueSent)} / {_outgoingQueueTotal}）：{shareStatus.FileName}"
+                : $"正在分享：{shareStatus.FileName}";
             ActiveShareMetaText.Text = $"大小：{FormatFileSize(sizeVal)}（{sizeVal:N0} 字节）  ·  分块大小：{FormatFileSize(chunkVal)}";
             ActiveShareShaText.Text = $"SHA-256：{shareStatus.Sha256}";
             CancelShareButton.IsEnabled = !_shareBusy;
@@ -2465,6 +2495,7 @@ public sealed partial class MainWindow : Window
 
         var selectedPaths = _pendingSharePaths.ToArray();
         var isPackage = _pendingShareIsPackage;
+        ClearOutgoingQueue();
         _shareBusy = true;
         _reverseShareNotice = isPackage
             ? "正在流式打包无压缩 ZIP 并计算校验值，请稍候…"
@@ -2565,6 +2596,7 @@ public sealed partial class MainWindow : Window
         }
 
         _shareBusy = true;
+        ClearOutgoingQueue();
         _reverseShareNotice = "正在取消当前分享…";
         _reverseShareNoticeIsError = false;
         RefreshProbeUi();
@@ -2778,6 +2810,7 @@ public sealed partial class MainWindow : Window
             if (!_isClosingCleanedUp)
             {
                 RefreshReverseShareUi();
+                MaybeAdvanceOutgoingQueue();
             }
         });
     }
@@ -3248,12 +3281,14 @@ public sealed partial class MainWindow : Window
     private void RefreshDesktopPreferencesUi()
     {
         var startupEnabled = StartupRegistrationService.IsEnabled();
+        var contextMenuEnabled = ShellContextMenuService.IsEnabled();
         _tray.UpdateStartupChecked(startupEnabled);
         _suppressDesktopPrefEvents = true;
         try
         {
             MinimizeToTrayToggleSwitch.IsOn = _desktopPreferences.MinimizeToTrayEnabled;
             StartupToggleSwitch.IsOn = startupEnabled;
+            ShellContextMenuToggleSwitch.IsOn = contextMenuEnabled;
         }
         finally
         {
@@ -3342,6 +3377,273 @@ public sealed partial class MainWindow : Window
             ? "已开启：Windows 登录后将在后台静默启动并驻留系统托盘。"
             : "已关闭开机自动启动。";
         DesktopPreferencesHintText.Visibility = Visibility.Visible;
+    }
+
+    private void OnShellContextMenuToggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressDesktopPrefEvents)
+        {
+            return;
+        }
+
+        ApplyShellContextMenuSetting(ShellContextMenuToggleSwitch.IsOn);
+    }
+
+    private void ApplyShellContextMenuSetting(bool enabled)
+    {
+        var result = ShellContextMenuService.SetEnabled(enabled);
+        _suppressDesktopPrefEvents = true;
+        try
+        {
+            ShellContextMenuToggleSwitch.IsOn = result.IsEnabled;
+        }
+        finally
+        {
+            _suppressDesktopPrefEvents = false;
+        }
+
+        if (!result.Success)
+        {
+            DesktopPreferencesHintText.Text = result.ErrorMessage ?? "更新右键菜单设置失败。";
+            DesktopPreferencesHintText.Visibility = Visibility.Visible;
+            ShowConnectionNotice("设置失败", BrushOf(0xD9, 0x30, 0x26), "未能更新右键菜单设置",
+                result.ErrorMessage ?? "请确认 ShellExt 扩展文件完整且当前用户权限正常。");
+            return;
+        }
+
+        DesktopPreferencesHintText.Text = result.IsEnabled
+            ? "已启用右键发送：单文件直接「发送到手机」，多选可选择打包 ZIP 或分别发送（Win11 在「显示更多选项」中）。"
+            : "已移除文件资源管理器右键菜单项。";
+        DesktopPreferencesHintText.Visibility = Visibility.Visible;
+    }
+
+    private void ClearOutgoingQueue()
+    {
+        _outgoingFileQueue.Clear();
+        _outgoingQueueTotal = 0;
+        _outgoingQueueSent = 0;
+        _activeQueueOfferId = null;
+    }
+
+    private void MaybeAdvanceOutgoingQueue()
+    {
+        if (_isClosingCleanedUp || _shareBusy || _advancingQueue || _outgoingFileQueue.Count == 0)
+        {
+            return;
+        }
+
+        var status = ReverseShareBridge.GetStatus(_diagnostics);
+        if (!status.IsActive || !status.IsTransferCompleted)
+        {
+            return;
+        }
+
+        if (_activeQueueOfferId is not null &&
+            !string.Equals(status.OfferId, _activeQueueOfferId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _ = AdvanceOutgoingQueueAsync();
+    }
+
+    private async Task HandleShellSendRequestAsync(ShellSendRequest request)
+    {
+        if (_isClosingCleanedUp || request.Paths.Count == 0)
+        {
+            return;
+        }
+
+        ShowMainWindowFromTray();
+        MainNavView.SelectedItem = NavTransfersItem;
+
+        if (!HasAuthorizedPairedDevice())
+        {
+            _reverseShareNotice = "当前尚未配对鸿蒙手机。请先生成配对二维码并完成扫码配对，再使用右键发送到手机。";
+            _reverseShareNoticeIsError = true;
+            RefreshReverseShareUi();
+            ShowConnectionNotice("尚未配对", BrushOf(0xD9, 0x30, 0x26), "无法发送到手机",
+                "请先连接并配对一台鸿蒙手机后再通过右键发送文件。");
+            return;
+        }
+
+        if (!_diagnostics.IsRunning)
+        {
+            _reverseShareNotice = "文件接收会话未运行，正在自动开启接收宿主…";
+            _reverseShareNoticeIsError = false;
+            RefreshReverseShareUi();
+            await EnsureReceiveHostAsync();
+            if (!_diagnostics.IsRunning)
+            {
+                _reverseShareNotice = "无法开启文件接收会话，请检查监听网卡与端口后重试。";
+                _reverseShareNoticeIsError = true;
+                RefreshReverseShareUi();
+                return;
+            }
+        }
+
+        if (_shareBusy)
+        {
+            _reverseShareNotice = "当前正在处理其他分享任务，请稍候完成后再试。";
+            _reverseShareNoticeIsError = true;
+            RefreshReverseShareUi();
+            return;
+        }
+
+        ClearOutgoingQueue();
+        _pendingSharePaths = [];
+        _pendingShareSummaryTitle = string.Empty;
+        _pendingShareSummaryMeta = string.Empty;
+        _pendingShareIsPackage = false;
+
+        if (string.Equals(request.Mode, ShellSendIpcService.ModeSeparate, StringComparison.OrdinalIgnoreCase) &&
+            request.Paths.Count > 1)
+        {
+            foreach (var path in request.Paths)
+            {
+                _outgoingFileQueue.Enqueue(path);
+            }
+
+            _outgoingQueueTotal = _outgoingFileQueue.Count;
+            _outgoingQueueSent = 0;
+            await AdvanceOutgoingQueueAsync();
+            return;
+        }
+
+        var isZip = string.Equals(request.Mode, ShellSendIpcService.ModeZip, StringComparison.OrdinalIgnoreCase) &&
+                    request.Paths.Count > 1;
+        _shareBusy = true;
+        _reverseShareNotice = isZip
+            ? $"正在将 {request.Paths.Count} 个文件打包为无压缩 ZIP，请稍候…"
+            : "正在读取文件并计算 SHA-256 校验值，请稍候…";
+        _reverseShareNoticeIsError = false;
+        if (isZip)
+        {
+            PendingShareProgressBar.Value = 0;
+            PendingShareProgressBar.Visibility = Visibility.Visible;
+            PendingShareProgressText.Text = "正在扫描待打包文件…";
+            PendingShareProgressText.Visibility = Visibility.Visible;
+        }
+
+        RefreshProbeUi();
+        try
+        {
+            var lastUiReportTick = 0L;
+            var progress = isZip
+                ? new Progress<SharePackageProgress>(p =>
+                {
+                    var nowTick = Environment.TickCount64;
+                    if (p.ProcessedBytes < p.TotalBytes && nowTick - lastUiReportTick < 80)
+                    {
+                        return;
+                    }
+
+                    lastUiReportTick = nowTick;
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (_isClosingCleanedUp || !_shareBusy)
+                        {
+                            return;
+                        }
+
+                        var pct = p.TotalBytes > 0
+                            ? Math.Clamp(p.ProcessedBytes * 100.0 / p.TotalBytes, 0.0, 100.0)
+                            : 0.0;
+                        PendingShareProgressBar.Value = pct;
+                        PendingShareProgressBar.Visibility = Visibility.Visible;
+                        PendingShareProgressText.Text =
+                            $"正在打包：{FormatFileSize(p.ProcessedBytes)} / {FormatFileSize(p.TotalBytes)}（{pct:F0}%）· {p.CurrentFile}";
+                        PendingShareProgressText.Visibility = Visibility.Visible;
+                    });
+                })
+                : null;
+
+            var status = await ReverseShareBridge.PublishPathsAsync(_diagnostics, request.Paths, progress);
+            if (status.IsActive)
+            {
+                _reverseShareNotice = isZip
+                    ? $"已将 {request.Paths.Count} 个文件打包为「{status.FileName}」并发布分享，等待手机接收。"
+                    : $"「{status.FileName}」已发布分享，等待手机接收。";
+                _reverseShareNoticeIsError = false;
+            }
+            else
+            {
+                _reverseShareNotice = "未能建立活动分享，请检查所选文件后重试。";
+                _reverseShareNoticeIsError = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            _reverseShareNotice = $"右键发送失败：{ex.Message}";
+            _reverseShareNoticeIsError = true;
+        }
+        finally
+        {
+            _shareBusy = false;
+            PendingShareProgressBar.Visibility = Visibility.Collapsed;
+            PendingShareProgressText.Visibility = Visibility.Collapsed;
+            RefreshProbeUi();
+        }
+    }
+
+    private async Task AdvanceOutgoingQueueAsync()
+    {
+        if (_advancingQueue || _isClosingCleanedUp)
+        {
+            return;
+        }
+
+        _advancingQueue = true;
+        try
+        {
+            while (_outgoingFileQueue.Count > 0 && !_isClosingCleanedUp)
+            {
+                var nextPath = _outgoingFileQueue.Dequeue();
+                var nextIndex = _outgoingQueueSent + 1;
+                _shareBusy = true;
+                _reverseShareNotice = $"正在准备分别发送队列第 {nextIndex} / {_outgoingQueueTotal} 个文件…";
+                _reverseShareNoticeIsError = false;
+                RefreshProbeUi();
+                try
+                {
+                    var status = await ReverseShareBridge.PublishPathsAsync(_diagnostics, [nextPath]);
+                    if (status.IsActive)
+                    {
+                        _outgoingQueueSent = nextIndex;
+                        _activeQueueOfferId = status.OfferId;
+                        _reverseShareNotice = _outgoingFileQueue.Count > 0
+                            ? $"「{status.FileName}」已发布（队列 {nextIndex} / {_outgoingQueueTotal}），手机接收完成后将自动发送下一个。"
+                            : $"「{status.FileName}」已发布（队列 {nextIndex} / {_outgoingQueueTotal}，最后一个文件）。";
+                        _reverseShareNoticeIsError = false;
+                        return;
+                    }
+
+                    _reverseShareNotice = $"无法发布队列文件「{Path.GetFileName(nextPath)}」，已尝试跳过。";
+                    _reverseShareNoticeIsError = true;
+                }
+                catch (Exception ex)
+                {
+                    _reverseShareNotice = $"队列文件「{Path.GetFileName(nextPath)}」发送失败：{ex.Message}";
+                    _reverseShareNoticeIsError = true;
+                }
+                finally
+                {
+                    _shareBusy = false;
+                    RefreshProbeUi();
+                }
+            }
+
+            if (_outgoingFileQueue.Count == 0 && _outgoingQueueTotal > 0 && !_isClosingCleanedUp)
+            {
+                _activeQueueOfferId = null;
+            }
+        }
+        finally
+        {
+            _advancingQueue = false;
+            _shareBusy = false;
+            RefreshProbeUi();
+        }
     }
 
     private void OnRemoteInputEnabledChanged(bool enabled)
@@ -3434,6 +3736,9 @@ public sealed partial class MainWindow : Window
         args.Handled = true;
         try
         {
+            ClearOutgoingQueue();
+            _shellSendIpc?.Dispose();
+            _shellSendIpc = null;
             _tray.Dispose();
             _screenShareWindow?.Close();
             _screenShareWindow = null;
