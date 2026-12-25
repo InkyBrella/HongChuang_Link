@@ -73,7 +73,25 @@
   - 验证环境：**Windows 本机** Release 构建 0 警告 0 错误，冷启动冒烟存活正常且 `crash.log` 零新增；托盘气泡、`explorer.exe` 重启图标恢复与开机 `--minimized` 静默自启待桌面人工复测。
 - [x] **无线触控板 + PPT 演示翻页器 + 媒体键遥控**：复用现有加密 `WSS /v1/control` 通道，零新端口/防火墙规则。Windows 新增 `RemoteInputProtocol`（严格 11 键白名单、`move [-320,320]` / `scroll [-600,600]` 限幅与频次限流）、`Win32RemoteInputInjector`（`SendInput` 默认关闭、遵循 UIPI、急停释放 `LEFTUP`）；设备页与设置页新增同步授权开关、全页常驻红色警示条与「一键急停」按钮，断连/撤销/停宿主自动急停。HarmonyOS 新增 `ControlChannelManager` 遥控收发、`RemoteControlView` 专页及「传输」页通栏「遥控触控」卡片。
   - 验证环境：**Windows 本机** Release 构建 0 警告 0 错误，`RemoteInputProtocolTests` 随全量 `95 / 95` xUnit 测试通过；**实体手机 `nova 14 Ultra`（API 26）** 实拍「传输」页入口与「无线触控与 PPT 遥控」专页渲染正常、零崩溃。真实双端在线触控板/PPT 翻页/UIPI 拦截待联调复测。
-- [ ] **待人工/双端复测项**：`Mate 60 Pro` 窄屏胶囊复测；相册/文件管理器多文件分享直投实测；Windows 多文件/文件夹打包供手机下载完整性复测；桌面托盘右键、`explorer` 重启与开机自启实测；在线无线触控、PPT 翻页与管理员窗口 UIPI 拦截提示实测。
+- [x] **底栏原生 `Tabs.barFloatingStyle` 灰框残留修复**：保留原版 `Tabs.barFloatingStyle`（`ImmersiveMaterial` 单例缓存，保留原生光随指动与玻璃折射），改用透明背景与透明 `stateStyles` 的 `CustomNativeTabBar`，并移除冲突的单向 `index` 与 `barMode`。
+  - 验证环境：**实体手机 `nova 14 Ultra`（`MRT-AL10` / API 26）** 与 **`Mate 60 Pro`（`ALN-AL00` / API 26）** 实测切换、滑动与按压均无系统灰框残留且保留光随指动。
+- [x] **鸿蒙原生生态与跨端实用能力增强**：
+  - **线性马达差异化触感反馈**：新增 `HapticsService.ets`（`ohos.permission.VIBRATE`），为底栏跨格、触控板轻点、PPT 翻页（清脆短震）与黑屏/退出（双震）提供差异化反馈；
+  - **免权限拍照直传电脑**：新增 `CameraShareService.ets`（`cameraPicker.pick()`），在「传输」页新增「拍照直传」与「遥控触控」组成对称 `3×2` 万能服务卡片网格（原生 `sys.symbol.camera` 与 `sys.symbol.hand_tap` 图标）；**`nova 14 Ultra` 实测点击可拉起系统「安全访问」相机并无崩溃返回**；
+  - **手机电量与充电状态同步**：鸿蒙端 `ControlChannelManager.ets` 通过零权限 `batteryInfo` 随 `hello`/`ping` 上报电量与充电态；Windows 端 `ControlChannelHub` 纯内存态记录（零落盘、断连清理、防异常类型丢帧），已配对在线设备卡片显示纯中文徽章（`充电中 XX%` / `电量 XX%`，低于 20% 橙红提醒）；
+  - **长按应用图标快捷方式 & 2×2 桌面万能服务卡片**：新增 `shortcuts_config.json`（发送文件 / 拍照直传 / PPT 遥控 / 接收分享）与 `Form Kit` 卡片（`EntryFormAbility.ets`、`HongChuangCard.ets`、`form_config.json`、`FormSyncService.ets`），已补齐 `Index.ets` 快捷入口、拍照直传与卡片同步接线。
+  - 验证环境：**Windows 本机** Release `-warnaserror` 构建 0 警告 0 错误，全量 xUnit 测试 **`99 / 99` 通过**（含 `DeviceBatteryStatusTests`）；**鸿蒙构建** `hvigorw.bat assembleHap --no-daemon` 通过（0 error）；**实体手机 `nova 14 Ultra`** `jscrash` 新增 `0` 条。
+- [x] **UI 细节与双端体验打磨**：
+  - 共享屏幕卡片图标替换为完整投屏符号 `sys.symbol.statusbar_cast`；
+  - Windows 端远控开启顶部警示条与「一键急停」按钮改为深浅色自适应半透明柔红玻璃样式；
+  - 修复「设备」页「正在扫描…」与「扫码配对电脑」页「正在打开相机…」禁用态按钮硬编码 `#FFFFFF` 导致的浅色低对比度问题（改用 `$r('app.color.btn_disabled_text')`）。
+  - 验证环境：**Windows 本机** `HongChuangLink.App` Debug|x64 `-p:TreatWarningsAsErrors=true` 0 警告 0 错误；**实体手机 `nova 14 Ultra`（`MRT-AL10` / API 26）** 深/浅色模式实拍「正在扫描…」清晰可读（`正在打开相机…` 未抓拍到过渡帧，代码同源一致）。
+- [x] **无线触控板交互升级（重连恢复、3D 滚轮、按住/双击拖拽与正方形布局）**：
+  - 修复手机切后台回前台/强杀重进后丢弃验签前 `remote_control_state` 帧导致无法遥控的问题（`ControlChannelManager` 增加 `pendingFramesBeforeAuth` 队列并在验签通过后按序回放）；
+  - 移除双指滑动与并行点击误触，新增左右对称 3D 圆柱透视淡灰横纹鼠标滚轮（`wheelOffsetY` / 宽度 / 高度 / 透明度透视与轻阻尼微震）；
+  - 双端协议新增 `left_down` / `left_up` 白名单、`ReleaseHeldInputs()` 断连/撤销/急停自动释放及 `left_up` 豁免点击限速防卡键；鸿蒙端卡片级 `.onTouch` + `Index.ets` `remoteScrollLocked` 支持**按住左键拖拽**与**双击第 2 下按住拖拽**（`250 ms` 连击窗、`180 ms` 或 `>= 4 vp` 激活、无叠影「按住拖拽中」中央提示），并同步将中间触控区与两侧滚轮条改为自适应 `1:1` 正方形布局。
+  - 验证环境：**Windows 本机** `dotnet test`（Release, `-p:TreatWarningsAsErrors=true`）**`102 / 102` 通过**（含 `ControlChannelExecutesLeftDownDragAndReleasesHeldInputsOnDisconnect`），`HongChuangLink.App` Debug|x64 构建 0 警告 0 错误（本机运行中的旧 Release 进程未打断，重启新版 Windows 端即可联调桌面窗口真实拖拽）；**API 26 `x86_64` 模拟器（`1320×2232`）** 临时预览验证正方形 `W=860, H=860` 与两侧滚轮等高对齐（测后已还原 `entry/build-profile.json5` 与预览条件）；**实体手机 `Mate 60 Pro`（`2VD0224109020496`）** 实测重连恢复授权、按住左键双指正向/反向拖拽、双击第 2 下按住滑动/静止 `180 ms` 拖拽及防误滚动；**实体手机 `nova 14 Ultra`（`MRT-AL10`）** 实拍正方形 **`W=818, H=818`** 与滚轮条 **`W=101, H=818`** 齐平。
+- [ ] **待人工/双端复测项**：桌面重启新版 Windows 客户端后联调真实窗口按住/双击拖拽与 UIPI 拦截提示；桌面长按快捷菜单与添加 `2×2` 万能卡片实测；在线拍照直传落盘、电量徽章显示、PPT 震动触感、相册多文件分享直投、Windows 多文件/文件夹 zip 分享、托盘/自启实测。
 - [ ] **正式切版与上架准备**：确认上述人工复测通过后再更新版本号并发布 `v0.2.0` Release；上架前须替换 `com.example.hongchuanglink` 正式包名并完成电子版权证书、备案评估与正式 Release `.p12/.cer/.p7b` 签发。
 
 
