@@ -929,6 +929,30 @@ public sealed partial class MainWindow : Window
         ConnectionNoticeDetailText.Foreground = SecondaryTextBrush();
     }
 
+    private void ApplyRemoteControlBannerThemeBrush(bool isDark)
+    {
+        if (isDark)
+        {
+            RemoteControlActiveBanner.Background = BrushOf(0x42, 0x99, 0x1B, 0x1B);
+            RemoteControlActiveBanner.BorderBrush = BrushOf(0x38, 0xF8, 0x71, 0x71);
+            RemoteControlBannerDot.Fill = BrushOf(0xF8, 0x71, 0x71);
+            RemoteControlBannerText.Foreground = BrushOf(0xFE, 0xE2, 0xE2);
+            BannerEmergencyStopButton.Background = BrushOf(0x33, 0xEF, 0x44, 0x44);
+            BannerEmergencyStopButton.BorderBrush = BrushOf(0x66, 0xFC, 0xA5, 0xA5);
+            BannerEmergencyStopButton.Foreground = BrushOf(0xFE, 0xE2, 0xE2);
+        }
+        else
+        {
+            RemoteControlActiveBanner.Background = BrushOf(0x30, 0xEF, 0x44, 0x44);
+            RemoteControlActiveBanner.BorderBrush = BrushOf(0x42, 0xDC, 0x26, 0x26);
+            RemoteControlBannerDot.Fill = BrushOf(0xDC, 0x26, 0x26);
+            RemoteControlBannerText.Foreground = BrushOf(0x7F, 0x1D, 0x1D);
+            BannerEmergencyStopButton.Background = BrushOf(0x28, 0xDC, 0x26, 0x26);
+            BannerEmergencyStopButton.BorderBrush = BrushOf(0x55, 0xDC, 0x26, 0x26);
+            BannerEmergencyStopButton.Foreground = BrushOf(0x99, 0x1B, 0x1B);
+        }
+    }
+
     private void ApplyCancelledUploadThemeBrush()
     {
         // 与鸿蒙端 DownloadPanel 的 status_danger_* 语义色保持完全一致。
@@ -3350,6 +3374,7 @@ public sealed partial class MainWindow : Window
             _suppressRemoteInputEvents = false;
         }
 
+        ApplyRemoteControlBannerThemeBrush(IsEffectiveDarkTheme());
         RemoteControlActiveBanner.Visibility = enabled ? Visibility.Visible : Visibility.Collapsed;
         SettingsEmergencyStopButton.IsEnabled = enabled;
         DevicesEmergencyStopButton.IsEnabled = enabled;
@@ -3515,5 +3540,8 @@ public sealed partial class MainWindow : Window
     };
 
     private static SolidColorBrush BrushOf(byte r, byte g, byte b) =>
-        new(Color.FromArgb(255, r, g, b));
+        BrushOf(255, r, g, b);
+
+    private static SolidColorBrush BrushOf(byte a, byte r, byte g, byte b) =>
+        new(Color.FromArgb(a, r, g, b));
 }

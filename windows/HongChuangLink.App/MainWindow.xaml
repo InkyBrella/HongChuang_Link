@@ -128,12 +128,12 @@
             </Grid>
         </Border>
 
-        <!-- 无线遥控开启时常驻警示条：全页可见 + 一键急停 -->
+        <!-- 无线遥控开启时常驻警示条：半透明柔和警戒玻璃带 + 一键急停 -->
         <Border x:Name="RemoteControlActiveBanner"
                 Grid.Row="1"
                 Visibility="Collapsed"
-                Background="#DC2626"
-                BorderBrush="#F87171"
+                Background="#42991B1B"
+                BorderBrush="#38F87171"
                 BorderThickness="0,0,0,1"
                 Padding="22,8">
             <Grid ColumnSpacing="12">
@@ -142,9 +142,14 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <Ellipse Width="8" Height="8" Fill="White" VerticalAlignment="Center" />
-                    <TextBlock Text="远程控制已开启：已配对手机可控制鼠标光标、PPT 翻页与媒体键（遵循 Windows UIPI 安全边界）"
-                               Foreground="White"
+                    <Ellipse x:Name="RemoteControlBannerDot"
+                             Width="8"
+                             Height="8"
+                             Fill="#F87171"
+                             VerticalAlignment="Center" />
+                    <TextBlock x:Name="RemoteControlBannerText"
+                               Text="远程控制已开启：已配对手机可控制鼠标光标、PPT 翻页与媒体键（遵循 Windows UIPI 安全边界）"
+                               Foreground="#FEE2E2"
                                FontSize="12"
                                FontWeight="SemiBold"
                                TextTrimming="CharacterEllipsis"
@@ -155,11 +160,44 @@
                         Content="一键急停"
                         CornerRadius="12"
                         Padding="14,4"
-                        Background="White"
-                        Foreground="#B91C1C"
+                        Background="#33EF4444"
+                        BorderBrush="#66FCA5A5"
+                        BorderThickness="1"
+                        Foreground="#FEE2E2"
                         FontWeight="SemiBold"
                         AutomationProperties.Name="立即停止并撤销远程控制授权"
-                        Click="OnEmergencyStopRemoteInputClick" />
+                        Click="OnEmergencyStopRemoteInputClick">
+                    <Button.Resources>
+                        <ResourceDictionary>
+                            <ResourceDictionary.ThemeDictionaries>
+                                <ResourceDictionary x:Key="Default">
+                                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#4DEF4444" />
+                                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#66DC2626" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFF" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFFFFF" />
+                                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99FCA5A5" />
+                                    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#CCF87171" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="Dark">
+                                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#4DEF4444" />
+                                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#66DC2626" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#FFFFFF" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#FFFFFF" />
+                                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99FCA5A5" />
+                                    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#CCF87171" />
+                                </ResourceDictionary>
+                                <ResourceDictionary x:Key="Light">
+                                    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#40DC2626" />
+                                    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#59DC2626" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#7F1D1D" />
+                                    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#7F1D1D" />
+                                    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#88DC2626" />
+                                    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#BBDC2626" />
+                                </ResourceDictionary>
+                            </ResourceDictionary.ThemeDictionaries>
+                        </ResourceDictionary>
+                    </Button.Resources>
+                </Button>
             </Grid>
         </Border>
 
