@@ -46,14 +46,20 @@ import {
 } from '../messages/MessageClient';
 import {
   consumePendingIncomingShare,
+  consumePendingQuickAction,
   IncomingSharePayload,
+  QuickActionListener,
   subscribeAbilityForeground,
   subscribeIncomingShare,
+  subscribeQuickAction,
   subscribeWindowFocusActive,
   unsubscribeAbilityForeground,
   unsubscribeIncomingShare,
+  unsubscribeQuickAction,
   unsubscribeWindowFocusActive
 } from '../services/SystemShareBridge';
+import { capturePhotoForUpload } from '../services/CameraShareService';
+import { syncWidgetCards } from '../services/FormSyncService';
 import {
   ActionModalPrompt,
   clearForegroundClipboardTimers,
@@ -163,6 +169,7 @@ struct Index {
   private readonly tabsController: TabsController = new TabsController();
   private clipboardToastHandler: ClipboardToastCallback = (_msg: string) => {};
   private windowFocusHandler: () => void = () => {};
+  private quickActionHandler: QuickActionListener = (_action: string) => {};
 
   aboutToAppear(): void {
     this.liquidGlassActive = isImmersiveGlassSupported();
@@ -185,6 +192,9 @@ struct Index {
     this.incomingShareHandler = (payload: IncomingSharePayload) => {
       this.handleIncomingShare(payload);
     };
+    this.quickActionHandler = (action: string) => {
+      this.handleQuickAction(action);
+    };
     this.abilityForegroundHandler = () => {
       this.refreshSavedPairing();
       this.triggerAutoConnect();
@@ -192,6 +202,10 @@ struct Index {
       const pendingShare = consumePendingIncomingShare();
       if (pendingShare !== undefined) {
         this.handleIncomingShare(pendingShare);
+      }
+      const pendingAction = consumePendingQuickAction();
+      if (pendingAction !== undefined) {
+        this.handleQuickAction(pendingAction);
       }
       const fgCtx = this.hostContext();
       if (fgCtx !== undefined) {
@@ -246,6 +260,7 @@ struct Index {
     subscribeConnectionNotices(this.connectionNoticeHandler);
     subscribeMessageQueueChanged(this.messageQueueHandler);
     subscribeIncomingShare(this.incomingShareHandler);
+    subscribeQuickAction(this.quickActionHandler);
     subscribeAbilityForeground(this.abilityForegroundHandler);
     subscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
     subscribeActionModalPrompt(this.actionModalHandler);
@@ -256,6 +271,10 @@ struct Index {
     const initialShare = consumePendingIncomingShare();
     if (initialShare !== undefined) {
       this.handleIncomingShare(initialShare);
+    }
+    const initialQuickAction = consumePendingQuickAction();
+    if (initialQuickAction !== undefined) {
+      this.handleQuickAction(initialQuickAction);
     }
   }
 
@@ -278,6 +297,7 @@ struct Index {
     unsubscribeConnectionNotices(this.connectionNoticeHandler);
     unsubscribeMessageQueueChanged(this.messageQueueHandler);
     unsubscribeIncomingShare(this.incomingShareHandler);
+    unsubscribeQuickAction(this.quickActionHandler);
     unsubscribeAbilityForeground(this.abilityForegroundHandler);
     unsubscribeForegroundClipboardPrompt(this.clipboardPromptHandler);
     unsubscribeActionModalPrompt(this.actionModalHandler);
@@ -394,6 +414,45 @@ struct Index {
     this.refreshSavedPairing();
   }
 
+  private handleQuickAction(action: string): void {
+    if (action === 'Home') {
+      if (this.navStack.getAllPathName().length > 0) {
+        this.navStack.clear();
+      }
+      this.selectTab(0);
+      return;
+    }
+    if (action === 'CameraSend') {
+      this.handleCameraQuickSend();
+      return;
+    }
+    if (action === 'SendFile' || action === 'ReceiveShare' || action === 'RemoteControl' || action === 'SendConfirm') {
+      this.selectTab(1);
+      this.openRoute(action);
+    }
+  }
+
+  private async handleCameraQuickSend(): Promise<void> {
+    const ctx = this.hostContext();
+    if (ctx === undefined) {
+      return;
+    }
+    const capture = await capturePhotoForUpload(ctx);
+    if (!capture.captured) {
+      if (capture.message !== '已取消拍照。') {
+        this.getUIContext().getPromptAction().showToast({ message: capture.message, duration: 2400 });
+      }
+      return;
+    }
+    await this.handleIncomingShare({
+      payloadType: 'file',
+      title: '拍照直传照片',
+      textContent: '',
+      fileUri: capture.uri,
+      fileUris: [capture.uri]
+    });
+  }
+
   private goManageDevicesTab(): void {
     if (this.navStack.getAllPathName().length > 0) {
       this.navStack.clear();
@@ -426,6 +485,15 @@ struct Index {
       const ctx = this.hostContext();
       this.targetComputer = await resolvePrimaryTargetComputer(ctx);
       this.savedPairing = await loadPairingSummary();
+      if (ctx !== undefined) {
+        syncWidgetCards(
+          ctx,
+          this.hasActiveTargetPairing(),
+          this.pairedComputerName(),
+          this.targetComputer.isOnline
+        ).catch(() => {
+        });
+      }
     } catch (_) {
       this.savedPairing = undefined;
     } finally {
@@ -1095,7 +1163,8 @@ struct Index {
                       shareStatus: this.shareStatus,
                       pendingMessageCount: this.pendingMessageCount,
                       onOpenRoute: (r: string) => { this.openRoute(r); },
-                      onGoDevicesTab: () => { this.selectTab(0); }
+                      onGoDevicesTab: () => { this.selectTab(0); },
+                      onCameraQuickSend: () => { this.handleCameraQuickSend(); }
                     })
                   }
                   .padding({ top: this.topSafeInsetVp + 70, bottom: this.bottomSafeInsetVp + 116 })
