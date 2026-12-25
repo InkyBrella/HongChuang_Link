@@ -248,6 +248,7 @@ const clockSyncIntervalMs = 5000;
 const clockSyncConvergedIntervalMs = 60000;
 const maxClockSamples = 8;
 const maxMemoryEventIds = 64;
+const maxPendingFramesBeforeAuth = 32;
 /** 消息模块的事件游标首选项名与键前缀：游标回退时需直接写存储（常规保存接口仅允许前进）。 */
 const messageEventsPrefName = 'hongchuang-link-messages';
 const lastEventSeqKeyPrefix = 'last-seq-';
@@ -273,6 +274,7 @@ class ControlConnection {
   clockTimerSlowed: boolean = false;
   pendingClockSendWallUs: number = 0;
   pendingClockSendMonoUs: number = 0;
+  pendingFramesBeforeAuth: ControlInboundFrame[] = [];
   onAuthenticated: (() => void) | undefined = undefined;
   onAuthFailed: (() => void) | undefined = undefined;
 
@@ -828,9 +830,22 @@ export class ControlChannelManager {
       });
       return;
     }
-    if (activeConn === undefined || !activeConn.authenticated) {
+    if (activeConn === undefined) {
       return;
     }
+    if (!activeConn.authenticated) {
+      // 服务端会在发送 hello 后紧随下发 remote_control_state 等状态帧；
+      // 在异步验签完成前先暂存帧并在验签通过后按序回放，避免切后台重连或冷启重连时丢帧。
+      if (activeConn.pendingFramesBeforeAuth.length < maxPendingFramesBeforeAuth) {
+        activeConn.pendingFramesBeforeAuth.push(frame);
+      }
+      return;
+    }
+    this.dispatchAuthenticatedFrame(deviceId, activeConn, frame);
+  }
+
+  private dispatchAuthenticatedFrame(deviceId: string, activeConn: ControlConnection,
+    frame: ControlInboundFrame): void {
     if (frame.type === 'pong') {
       return;
     }
@@ -928,6 +943,16 @@ export class ControlChannelManager {
       activeConn.authenticated = true;
       if (typeof frame.deviceName === 'string' && frame.deviceName.length > 0) {
         activeConn.deviceName = frame.deviceName;
+      }
+      const queuedFrames: ControlInboundFrame[] = activeConn.pendingFramesBeforeAuth.splice(0);
+      for (let index = 0; index < queuedFrames.length; index++) {
+        if (activeConn.closed || this.connections.get(deviceId) !== activeConn) {
+          break;
+        }
+        this.dispatchAuthenticatedFrame(deviceId, activeConn, queuedFrames[index]);
+      }
+      if (activeConn.closed || this.connections.get(deviceId) !== activeConn) {
+        return;
       }
       this.notifyOnline(deviceId, true);
       if (activeConn.pingTimer < 0) {
@@ -1279,6 +1304,7 @@ export class ControlChannelManager {
       return;
     }
     connection.closed = true;
+    connection.pendingFramesBeforeAuth = [];
     if (connection.pingTimer >= 0) {
       clearInterval(connection.pingTimer);
       connection.pingTimer = -1;
