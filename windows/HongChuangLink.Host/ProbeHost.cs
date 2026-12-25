@@ -1665,7 +1665,8 @@ public static class ProbeHost
             return;
         }
 
-        if (!control.TryConsumeRemoteInput(deviceId, command.Kind))
+        var isSafeRelease = command is { Kind: RemoteInputKind.Click, Button: RemoteMouseButton.LeftUp };
+        if (!isSafeRelease && !control.TryConsumeRemoteInput(deviceId, command.Kind))
         {
             return;
         }

@@ -126,6 +126,7 @@ struct Index {
   @State private inboundMessages: InboundComputerMessage[] = [];
   @State private sentMessages: SentComputerMessage[] = [];
   @State private clockSyncText: string = '';
+  @State private remoteScrollLocked: boolean = false;
   private handlingShareFile: boolean = false;
 
   private controlEventHandler: () => void = () => {};
@@ -285,11 +286,13 @@ struct Index {
   onPageHide(): void {
     stopDiscoveryResponder();
     suspendControlForBackground();
+    this.remoteScrollLocked = false;
     this.clearClipboardCountdownTimer();
     this.clearActionModalTimer();
   }
 
   aboutToDisappear(): void {
+    this.remoteScrollLocked = false;
     clearForegroundClipboardTimers();
     unsubscribeControlEvents(this.controlEventHandler);
     ScreenShareSessionManager.shared().removeStateListener(this.screenStateListener);
@@ -1097,7 +1100,8 @@ struct Index {
               needsRepairing: this.targetComputer.needsRepairing,
               pairedDeviceId: this.pairedDeviceId(),
               onGoManageDevices: () => { this.goManageDevicesTab(); },
-              onGoQrPair: () => { this.openRoute('QrPair'); }
+              onGoQrPair: () => { this.openRoute('QrPair'); },
+              onScrollLockChange: (locked: boolean) => { this.remoteScrollLocked = locked; }
             })
           }
         }
@@ -1105,6 +1109,7 @@ struct Index {
         .height('100%')
         .padding({ bottom: 24 + this.bottomSafeInsetVp })
         .align(Alignment.Top)
+        .enableScrollInteraction(name !== 'RemoteControl' || !this.remoteScrollLocked)
       }
     }
     .title(this.routeTitle(name))
@@ -1119,6 +1124,8 @@ struct Index {
       ]
     })
     .onShown(() => { this.refreshSavedPairing(); this.refreshMessageState(); })
+    .onHidden(() => { this.remoteScrollLocked = false; })
+    .onWillDisappear(() => { this.remoteScrollLocked = false; })
   }
 
   build() {

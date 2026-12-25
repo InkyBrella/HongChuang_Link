@@ -84,6 +84,8 @@ public sealed class RemoteInputProtocolTests
     [InlineData("left", RemoteMouseButton.Left)]
     [InlineData("right", RemoteMouseButton.Right)]
     [InlineData("double_left", RemoteMouseButton.DoubleLeft)]
+    [InlineData("left_down", RemoteMouseButton.LeftDown)]
+    [InlineData("left_up", RemoteMouseButton.LeftUp)]
     public void ParseAndValidateAcceptsWhitelistedClickButtons(string wireButton, RemoteMouseButton expected)
     {
         var json = Encoding.UTF8.GetBytes($$"""{"type":"remote_input","kind":"click","button":"{{wireButton}}"}""");
@@ -364,8 +366,10 @@ public sealed class RemoteInputProtocolTests
             }
             Assert.Empty(fakeHandler.Executed);
 
-            // 8. 手动断开连接同步推送 remote_control_state(false, "disconnected") 与 disconnect 帧。
+            // 8. 手动断开连接同步推送 remote_control_state(false, "disconnected") 与 disconnect 帧，并触发 held-input 安全释放。
+            var heldBeforeDisconnect = fakeHandler.ReleaseHeldCount;
             Assert.True(await context.Control.DisconnectAsync(deviceId, cts.Token));
+            Assert.True(fakeHandler.ReleaseHeldCount > heldBeforeDisconnect);
             using (var discState = await ReceiveJsonFrameAsync(ws, cts.Token))
             {
                 Assert.Equal("remote_control_state", discState.RootElement.GetProperty("type").GetString());
@@ -404,6 +408,59 @@ public sealed class RemoteInputProtocolTests
             {
                 Assert.Equal("revoked", revFrame.RootElement.GetProperty("type").GetString());
             }
+        }, cts.Token);
+    }
+
+    [Fact]
+    public async Task ControlChannelExecutesLeftDownDragAndReleasesHeldInputsOnDisconnect()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var fakeHandler = new FakeRemoteInputHandler();
+        await WithPersistentHostAsync(fakeHandler, async (app, context, deviceId, phoneKey) =>
+        {
+            var httpPort = new Uri(app.Urls.First()).Port;
+            using var http = CreatePinnedHttpClient(context.Identity.ServerPublicKeyPin);
+            var (_, ticket) = await AuthenticatePhoneAsync(http, httpPort, deviceId, phoneKey,
+                context.Identity.ServerPublicKeyPin, cts.Token);
+
+            using var ws = CreatePinnedWebSocket(context.Identity.ServerPublicKeyPin);
+            await ws.ConnectAsync(new Uri($"wss://127.0.0.1:{httpPort}/v1/control?ticket={Uri.EscapeDataString(ticket)}"),
+                cts.Token);
+            using (var hello = await ReceiveJsonFrameAsync(ws, cts.Token))
+            {
+                Assert.Equal("hello", hello.RootElement.GetProperty("type").GetString());
+            }
+            using (var initState = await ReceiveJsonFrameAsync(ws, cts.Token))
+            {
+                Assert.Equal("remote_control_state", initState.RootElement.GetProperty("type").GetString());
+            }
+
+            fakeHandler.SetEnabled(true);
+            await SendJsonAsync(ws, """{"type":"remote_input","kind":"click","button":"left_down"}""", cts.Token);
+            await SendJsonAsync(ws, """{"type":"remote_input","kind":"move","dx":24,"dy":10}""", cts.Token);
+            await SendJsonAsync(ws, """{"type":"remote_input","kind":"click","button":"left_up"}""", cts.Token);
+            await SendJsonAsync(ws, """{"type":"ping","ts":103}""", cts.Token);
+            using (var pong = await ReceiveJsonFrameAsync(ws, cts.Token))
+            {
+                Assert.Equal("pong", pong.RootElement.GetProperty("type").GetString());
+            }
+
+            var executed = fakeHandler.Executed.ToArray();
+            Assert.Equal(3, executed.Length);
+            Assert.Equal(new RemoteInputCommand(RemoteInputKind.Click, Button: RemoteMouseButton.LeftDown), executed[0]);
+            Assert.Equal(new RemoteInputCommand(RemoteInputKind.Move, Dx: 24, Dy: 10), executed[1]);
+            Assert.Equal(new RemoteInputCommand(RemoteInputKind.Click, Button: RemoteMouseButton.LeftUp), executed[2]);
+
+            // 模拟按住左键拖拽过程中断连，必须触发 ReleaseHeldInputs 防止左键卡死。
+            var heldBeforeDisconnect = fakeHandler.ReleaseHeldCount;
+            await SendJsonAsync(ws, """{"type":"remote_input","kind":"click","button":"left_down"}""", cts.Token);
+            await SendJsonAsync(ws, """{"type":"ping","ts":104}""", cts.Token);
+            using (var heldPong = await ReceiveJsonFrameAsync(ws, cts.Token))
+            {
+                Assert.Equal("pong", heldPong.RootElement.GetProperty("type").GetString());
+            }
+            Assert.True(await context.Control.DisconnectAsync(deviceId, cts.Token));
+            Assert.True(fakeHandler.ReleaseHeldCount > heldBeforeDisconnect);
         }, cts.Token);
     }
 
@@ -563,11 +620,13 @@ public sealed class RemoteInputProtocolTests
     {
         private volatile bool _enabled;
         private int _emergencyStopCount;
+        private int _releaseHeldCount;
 
         public ConcurrentQueue<RemoteInputCommand> Executed { get; } = new();
         public string? NextErrorReason { get; set; }
         public bool IsEnabled => _enabled;
         public int EmergencyStopCount => Volatile.Read(ref _emergencyStopCount);
+        public int ReleaseHeldCount => Volatile.Read(ref _releaseHeldCount);
 
         public void SetEnabled(bool enabled) => _enabled = enabled;
 
@@ -589,6 +648,8 @@ public sealed class RemoteInputProtocolTests
             errorReason = null;
             return true;
         }
+
+        public void ReleaseHeldInputs() => Interlocked.Increment(ref _releaseHeldCount);
 
         public void EmergencyStop()
         {

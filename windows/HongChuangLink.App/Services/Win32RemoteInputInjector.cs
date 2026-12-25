@@ -34,6 +34,7 @@ public sealed class Win32RemoteInputInjector : IRemoteInputHandler
     private readonly object _stateLock = new();
     private readonly object _injectLock = new();
     private volatile bool _enabled;
+    private bool _leftButtonHeld;
 
     public Win32RemoteInputInjector()
     {
@@ -64,6 +65,11 @@ public sealed class Win32RemoteInputInjector : IRemoteInputHandler
         {
             changed = _enabled != enabled;
             _enabled = enabled;
+        }
+
+        if (!enabled)
+        {
+            ReleaseHeldInputs();
         }
 
         if (changed)
@@ -148,6 +154,33 @@ public sealed class Win32RemoteInputInjector : IRemoteInputHandler
     }
 
     /// <summary>
+    /// 仅释放当前仍处于按住状态的鼠标按键（如连接意外断开或开关关闭时防拖曳卡键）。
+    /// </summary>
+    public void ReleaseHeldInputs()
+    {
+        lock (_injectLock)
+        {
+            if (!_leftButtonHeld)
+            {
+                return;
+            }
+
+            _leftButtonHeld = false;
+            try
+            {
+                var release = new[] { CreateMouseInput(0, 0, 0, MouseEventLeftUp) };
+                _ = SendInput((uint)release.Length, release, NativeInputSize);
+            }
+            catch (DllNotFoundException)
+            {
+            }
+            catch (EntryPointNotFoundException)
+            {
+            }
+        }
+    }
+
+    /// <summary>
     /// 急停：立即将开关置为 false，并发送一次 MOUSEEVENTF_LEFTUP 保险释放以防卡键。
     /// </summary>
     public void EmergencyStop()
@@ -161,6 +194,7 @@ public sealed class Win32RemoteInputInjector : IRemoteInputHandler
 
         lock (_injectLock)
         {
+            _leftButtonHeld = false;
             try
             {
                 var release = new[] { CreateMouseInput(0, 0, 0, MouseEventLeftUp) };
@@ -182,30 +216,48 @@ public sealed class Win32RemoteInputInjector : IRemoteInputHandler
 
     private bool DispatchClick(RemoteMouseButton button, out string? errorReason)
     {
-        return button switch
+        switch (button)
         {
-            RemoteMouseButton.Left => DispatchInputs(
-                [
-                    CreateMouseInput(0, 0, 0, MouseEventLeftDown),
-                    CreateMouseInput(0, 0, 0, MouseEventLeftUp)
-                ],
-                out errorReason),
-            RemoteMouseButton.Right => DispatchInputs(
-                [
-                    CreateMouseInput(0, 0, 0, MouseEventRightDown),
-                    CreateMouseInput(0, 0, 0, MouseEventRightUp)
-                ],
-                out errorReason),
-            RemoteMouseButton.DoubleLeft => DispatchInputs(
-                [
-                    CreateMouseInput(0, 0, 0, MouseEventLeftDown),
-                    CreateMouseInput(0, 0, 0, MouseEventLeftUp),
-                    CreateMouseInput(0, 0, 0, MouseEventLeftDown),
-                    CreateMouseInput(0, 0, 0, MouseEventLeftUp)
-                ],
-                out errorReason),
-            _ => FailInvalidButton(out errorReason)
-        };
+            case RemoteMouseButton.Left:
+                _leftButtonHeld = false;
+                return DispatchInputs(
+                    [
+                        CreateMouseInput(0, 0, 0, MouseEventLeftDown),
+                        CreateMouseInput(0, 0, 0, MouseEventLeftUp)
+                    ],
+                    out errorReason);
+            case RemoteMouseButton.Right:
+                return DispatchInputs(
+                    [
+                        CreateMouseInput(0, 0, 0, MouseEventRightDown),
+                        CreateMouseInput(0, 0, 0, MouseEventRightUp)
+                    ],
+                    out errorReason);
+            case RemoteMouseButton.DoubleLeft:
+                _leftButtonHeld = false;
+                return DispatchInputs(
+                    [
+                        CreateMouseInput(0, 0, 0, MouseEventLeftDown),
+                        CreateMouseInput(0, 0, 0, MouseEventLeftUp),
+                        CreateMouseInput(0, 0, 0, MouseEventLeftDown),
+                        CreateMouseInput(0, 0, 0, MouseEventLeftUp)
+                    ],
+                    out errorReason);
+            case RemoteMouseButton.LeftDown:
+            {
+                var ok = DispatchInputs([CreateMouseInput(0, 0, 0, MouseEventLeftDown)], out errorReason);
+                if (ok)
+                {
+                    _leftButtonHeld = true;
+                }
+                return ok;
+            }
+            case RemoteMouseButton.LeftUp:
+                _leftButtonHeld = false;
+                return DispatchInputs([CreateMouseInput(0, 0, 0, MouseEventLeftUp)], out errorReason);
+            default:
+                return FailInvalidButton(out errorReason);
+        }
     }
 
     private static bool FailInvalidButton(out string? errorReason)

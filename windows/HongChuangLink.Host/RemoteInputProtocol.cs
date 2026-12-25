@@ -23,7 +23,9 @@ public enum RemoteMouseButton
 {
     Left,
     Right,
-    DoubleLeft
+    DoubleLeft,
+    LeftDown,
+    LeftUp
 }
 
 /// <summary>
@@ -76,6 +78,8 @@ public interface IRemoteInputHandler
 
     bool TryExecute(string deviceId, RemoteInputCommand command, out string? errorReason);
 
+    void ReleaseHeldInputs();
+
     void EmergencyStop();
 }
 
@@ -109,6 +113,8 @@ public static class RemoteInputProtocol
     private const string ButtonLeft = "left";
     private const string ButtonRight = "right";
     private const string ButtonDoubleLeft = "double_left";
+    private const string ButtonLeftDown = "left_down";
+    private const string ButtonLeftUp = "left_up";
 
     public static bool TryParseKind(string? raw, out RemoteInputKind kind)
     {
@@ -145,6 +151,12 @@ public static class RemoteInputProtocol
             case ButtonDoubleLeft:
                 button = RemoteMouseButton.DoubleLeft;
                 return true;
+            case ButtonLeftDown:
+                button = RemoteMouseButton.LeftDown;
+                return true;
+            case ButtonLeftUp:
+                button = RemoteMouseButton.LeftUp;
+                return true;
             default:
                 button = default;
                 return false;
@@ -156,6 +168,8 @@ public static class RemoteInputProtocol
         RemoteMouseButton.Left => ButtonLeft,
         RemoteMouseButton.Right => ButtonRight,
         RemoteMouseButton.DoubleLeft => ButtonDoubleLeft,
+        RemoteMouseButton.LeftDown => ButtonLeftDown,
+        RemoteMouseButton.LeftUp => ButtonLeftUp,
         _ => throw new ArgumentOutOfRangeException(nameof(button), button, "不支持的鼠标按钮枚举值。")
     };
 

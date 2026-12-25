@@ -186,8 +186,8 @@ export interface RemoteControlStateSnapshot {
   reason: string;
 }
 
-/** 鼠标按键白名单：左键 / 右键 / 双击左键。 */
-export type RemoteMouseButton = 'left' | 'right' | 'double_left';
+/** 鼠标按键白名单：左键 / 右键 / 双击左键 / 左键按下 / 左键抬起。 */
+export type RemoteMouseButton = 'left' | 'right' | 'double_left' | 'left_down' | 'left_up';
 
 /** 遥控按键动作白名单（严格 11 个，须与 Windows 端 W3 协议一字不差对齐）。 */
 export type RemoteKeyAction =
@@ -465,13 +465,14 @@ export class ControlChannelManager {
     return this.sendRemoteFrame(connection, JSON.stringify(frame));
   }
 
-  /** 鼠标点击（left / right / double_left）。 */
+  /** 鼠标点击 / 按住释放（left / right / double_left / left_down / left_up）。 */
   sendRemoteClick(deviceId: string, button: RemoteMouseButton): boolean {
     const connection = this.authenticatedConnection(deviceId);
     if (connection === undefined) {
       return false;
     }
-    if (button !== 'left' && button !== 'right' && button !== 'double_left') {
+    if (button !== 'left' && button !== 'right' && button !== 'double_left' &&
+      button !== 'left_down' && button !== 'left_up') {
       return false;
     }
     const frame: RemoteClickOutboundFrame = { type: 'remote_input', kind: 'click', button: button };

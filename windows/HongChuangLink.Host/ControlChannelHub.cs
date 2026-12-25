@@ -143,6 +143,7 @@ public sealed class ControlChannelHub
         if (replaced is not null)
         {
             // Stop the superseded connection's receive loop now instead of waiting for its transport to fail.
+            Volatile.Read(ref _remoteInputHandler)?.ReleaseHeldInputs();
             replaced.SignalClose();
             replaced.Dispose();
         }
@@ -159,6 +160,7 @@ public sealed class ControlChannelHub
     public void Unregister(string deviceId, WebSocket socket, Action? markOffline = null)
     {
         Session? removed = null;
+        var shouldReleaseHeldInputs = false;
         lock (_presenceGate)
         {
             if (_sessions.TryGetValue(deviceId, out var session) && ReferenceEquals(session.Socket, socket) &&
@@ -171,8 +173,14 @@ public sealed class ControlChannelHub
             {
                 _remoteInputLimiter.RemoveDevice(deviceId);
                 _batteryStatuses.TryRemove(deviceId, out _);
+                shouldReleaseHeldInputs = _sessions.IsEmpty;
                 markOffline?.Invoke();
             }
+        }
+
+        if (shouldReleaseHeldInputs)
+        {
+            Volatile.Read(ref _remoteInputHandler)?.ReleaseHeldInputs();
         }
 
         if (removed is not null)
@@ -327,6 +335,10 @@ public sealed class ControlChannelHub
             session.SignalClose();
             session.Dispose();
         });
+        if (_sessions.IsEmpty)
+        {
+            Volatile.Read(ref _remoteInputHandler)?.ReleaseHeldInputs();
+        }
         NotifyStateChanged();
     }
 
@@ -340,6 +352,12 @@ public sealed class ControlChannelHub
         if (!_sessions.TryRemove(deviceId, out var session))
         {
             return false;
+        }
+
+        // 断开连接前立即释放可能按住的按键，避免手机拖拽中途断连导致本机左键卡死。
+        if (_sessions.IsEmpty)
+        {
+            Volatile.Read(ref _remoteInputHandler)?.ReleaseHeldInputs();
         }
 
         // 仅在已注入远控处理器时于断开帧前同步推送禁用态，避免破坏未启用远控的既有帧序契约。
@@ -397,6 +415,7 @@ public sealed class ControlChannelHub
         _sessions.Clear();
         _remoteInputLimiter.Clear();
         _batteryStatuses.Clear();
+        Volatile.Read(ref _remoteInputHandler)?.ReleaseHeldInputs();
     }
 
     /// <summary>
