@@ -3,7 +3,6 @@
  */
 import { pasteboard } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
-import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { ScreenShareStatus, SendDraft } from '../model/FrontendModels';
 import { HarmonyIcon } from '../components/HarmonyIcons';
 import {
@@ -960,32 +959,43 @@ struct Index {
     })
   }
 
-  private buildNativeTabBar(
+  @Builder
+  CustomNativeTabBar(
     title: string,
     symbolRes: Resource,
     iconSize: number,
+    idx: number,
     testId: string
-  ): BottomTabBarStyle {
-    const normalIcon: SymbolGlyphModifier = new SymbolGlyphModifier(symbolRes);
-    normalIcon.fontSize(iconSize);
-    normalIcon.fontColor([$r('app.color.text_secondary')]);
-    normalIcon.fontWeight(FontWeight.Regular);
-    normalIcon.renderingStrategy(SymbolRenderingStrategy.SINGLE);
-    const selectedIcon: SymbolGlyphModifier = new SymbolGlyphModifier(symbolRes);
-    selectedIcon.fontSize(iconSize);
-    selectedIcon.fontColor([$r('app.color.brand_primary')]);
-    selectedIcon.fontWeight(FontWeight.Medium);
-    selectedIcon.renderingStrategy(SymbolRenderingStrategy.SINGLE);
-    const symbolStyle: TabBarSymbol = { normal: normalIcon, selected: selectedIcon };
-    return BottomTabBarStyle.of(symbolStyle, title)
-      .id(testId)
-      .layoutMode(LayoutMode.HORIZONTAL)
-      .padding({ left: 14, right: 14 })
-      .labelStyle({
-        selectedColor: $r('app.color.brand_primary'),
-        unselectedColor: $r('app.color.text_secondary'),
-        font: { size: 14, weight: FontWeight.Medium }
-      });
+  ) {
+    Row({ space: 6 }) {
+      SymbolGlyph(symbolRes)
+        .fontSize(iconSize)
+        .fontColor([this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary')])
+        .fontWeight(this.currentTab === idx ? FontWeight.Medium : FontWeight.Regular)
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      Text(title)
+        .fontSize(14)
+        .fontWeight(this.currentTab === idx ? FontWeight.Bold : FontWeight.Medium)
+        .fontColor(this.currentTab === idx ? $r('app.color.brand_primary') : $r('app.color.text_secondary'))
+        .maxLines(1)
+    }
+    .id(testId)
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .alignItems(VerticalAlign.Center)
+    .backgroundColor(Color.Transparent)
+    .stateStyles({
+      normal: {
+        .backgroundColor(Color.Transparent)
+      },
+      pressed: {
+        .backgroundColor(Color.Transparent)
+      },
+      focused: {
+        .backgroundColor(Color.Transparent)
+      }
+    })
   }
 
   @Builder
@@ -1131,7 +1141,8 @@ struct Index {
 
           // 内容层 + 顶部悬浮毛玻璃标题栏（滚动内容从状态栏和标题栏下方模糊穿过）
           Stack({ alignContent: Alignment.Top }) {
-            Tabs({ barPosition: BarPosition.End, index: this.currentTab, controller: this.tabsController }) {
+            // 恢复更好看的原版 Tabs.barFloatingStyle（去掉冲突的单向 index 与 barMode，缓存样式与材质单例）
+            Tabs({ barPosition: BarPosition.End, controller: this.tabsController }) {
               TabContent() {
                 Scroll() {
                   Column() {
@@ -1150,7 +1161,7 @@ struct Index {
                 .scrollBar(BarState.Off)
                 .align(Alignment.Top)
               }
-              .tabBar(this.buildNativeTabBar('设备', $r('sys.symbol.pc_and_phone_fill'), 21, 'tab-devices'))
+              .tabBar(this.CustomNativeTabBar('设备', $r('sys.symbol.pc_and_phone_fill'), 21, 0, 'tab-devices'))
 
               TabContent() {
                 Scroll() {
@@ -1174,7 +1185,7 @@ struct Index {
                 .scrollBar(BarState.Off)
                 .align(Alignment.Top)
               }
-              .tabBar(this.buildNativeTabBar('传输', $r('sys.symbol.arrow_left_arrow_right'), 20, 'tab-transfers'))
+              .tabBar(this.CustomNativeTabBar('传输', $r('sys.symbol.arrow_left_arrow_right'), 20, 1, 'tab-transfers'))
 
               TabContent() {
                 Scroll() {
@@ -1195,12 +1206,13 @@ struct Index {
                 .scrollBar(BarState.Off)
                 .align(Alignment.Top)
               }
-              .tabBar(this.buildNativeTabBar('设置', $r('sys.symbol.gearshape'), 20, 'tab-settings'))
+              .tabBar(this.CustomNativeTabBar('设置', $r('sys.symbol.gearshape'), 20, 2, 'tab-settings'))
             }
             .width('100%')
             .height('100%')
+            .vertical(false)
+            .barPosition(BarPosition.End)
             .scrollable(true)
-            .barMode(BarMode.Fixed)
             .attributeModifier(this.floatingTabsModifier)
             .onChange((idx: number) => {
               this.selectTab(idx, false);

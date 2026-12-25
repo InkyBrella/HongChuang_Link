@@ -27,9 +27,24 @@ export function isImmersiveGlassSupported(): boolean {
   return supported;
 }
 
+let cachedFloatingMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
+
+function getFloatingMaterial(): uiMaterial.ImmersiveMaterial {
+  if (cachedFloatingMaterial === undefined) {
+    const lightOpt: uiMaterial.LightEffectOptions = {};
+    cachedFloatingMaterial = new uiMaterial.ImmersiveMaterial({
+      style: uiMaterial.ImmersiveStyle.REGULAR,
+      applyShadow: true,
+      interactive: true,
+      lightEffect: lightOpt
+    });
+  }
+  return cachedFloatingMaterial;
+}
+
 /**
  * 原生 Tabs 悬浮沉浸光感修饰器：
- * - 支持沉浸材质时：启用 barOverlap + barFloatingStyle + ImmersiveMaterial（THIN + 按压形变 + 光随指动）；
+ * - 支持沉浸材质时：启用 barOverlap + barFloatingStyle + ImmersiveMaterial 单例（按压形变 + 光随指动）；
  * - 不支持时：隐藏原生 tabBar（barHeight(0)），交由页面降级显示自定义毛玻璃悬浮胶囊。
  */
 export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
@@ -42,13 +57,6 @@ export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
   applyNormalAttribute(instance: TabsAttribute): void {
     try {
       if (isImmersiveGlassSupported()) {
-        const lightOpt: uiMaterial.LightEffectOptions = {};
-        const material: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
-          style: uiMaterial.ImmersiveStyle.REGULAR,
-          applyShadow: true,
-          interactive: true,
-          lightEffect: lightOpt
-        });
         const effectiveBottom = Math.max(0, this.bottomSafeInsetVp || (AppStorage.get<number>('bottomSafeInsetVp') ?? 0));
         instance.barOverlap(true);
         instance.barFloatingStyle({
@@ -61,7 +69,7 @@ export class FloatingTabsModifier implements AttributeModifier<TabsAttribute> {
           barBottomMargin: 16 + effectiveBottom,
           maskColor: Color.Transparent,
           maskHeight: 0,
-          systemMaterial: material
+          systemMaterial: getFloatingMaterial()
         });
         return;
       }
