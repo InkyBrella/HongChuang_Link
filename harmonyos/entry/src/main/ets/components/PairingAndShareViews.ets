@@ -343,7 +343,7 @@ export struct QrPairView {
           .width('100%')
           .height(44)
           .attributeModifier(pillGlass((!this.isScanning && !this.isPairing) ? 'primary' : 'disabled'))
-          .fontColor('#FFFFFF')
+          .fontColor((!this.isScanning && !this.isPairing) ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
           .enabled(!this.isScanning && !this.isPairing)
           .onClick(() => { this.scanPairingCode(); })
       }

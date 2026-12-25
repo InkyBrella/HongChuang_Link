@@ -1182,7 +1182,7 @@ export struct DevicesTabView {
             .id('devices-scan-nearby')
             .layoutWeight(1)
             .attributeModifier(pillGlass(!this.scanning ? 'primary' : 'disabled'))
-            .fontColor('#FFFFFF')
+            .fontColor(!this.scanning ? '#FFFFFF' : $r('app.color.btn_disabled_text'))
             .enabled(!this.scanning)
             .onClick(() => { this.startScan(); })
           Button('扫码配对')
