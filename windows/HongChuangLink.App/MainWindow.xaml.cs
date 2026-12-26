@@ -3412,7 +3412,7 @@ public sealed partial class MainWindow : Window
         }
 
         DesktopPreferencesHintText.Text = result.IsEnabled
-            ? "已启用右键发送：单文件直接「发送到手机」，多选可选择打包 ZIP 或分别发送（Win11 在「显示更多选项」中）。"
+            ? "已启用右键发送：单文件直发，多选文件可选 ZIP 或分别发送，文件夹可直接打包 ZIP（Win11 在「显示更多选项」中）。"
             : "已移除文件资源管理器右键菜单项。";
         DesktopPreferencesHintText.Visibility = Visibility.Visible;
     }
@@ -3510,11 +3510,15 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var isZip = string.Equals(request.Mode, ShellSendIpcService.ModeZip, StringComparison.OrdinalIgnoreCase) &&
-                    request.Paths.Count > 1;
+        var isZip = string.Equals(request.Mode, ShellSendIpcService.ModeZip, StringComparison.OrdinalIgnoreCase);
+        var singleFolderName = isZip && request.Paths.Count == 1
+            ? Path.GetFileName(request.Paths[0].TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            : string.Empty;
         _shareBusy = true;
         _reverseShareNotice = isZip
-            ? $"正在将 {request.Paths.Count} 个文件打包为无压缩 ZIP，请稍候…"
+            ? (request.Paths.Count == 1
+                ? $"正在将文件夹「{singleFolderName}」打包为无压缩 ZIP，请稍候…"
+                : $"正在将 {request.Paths.Count} 项打包为无压缩 ZIP，请稍候…")
             : "正在读取文件并计算 SHA-256 校验值，请稍候…";
         _reverseShareNoticeIsError = false;
         if (isZip)
@@ -3562,7 +3566,9 @@ public sealed partial class MainWindow : Window
             if (status.IsActive)
             {
                 _reverseShareNotice = isZip
-                    ? $"已将 {request.Paths.Count} 个文件打包为「{status.FileName}」并发布分享，等待手机接收。"
+                    ? (request.Paths.Count == 1
+                        ? $"已将文件夹「{singleFolderName}」打包为「{status.FileName}」并发布分享，等待手机接收。"
+                        : $"已将 {request.Paths.Count} 项打包为「{status.FileName}」并发布分享，等待手机接收。")
                     : $"「{status.FileName}」已发布分享，等待手机接收。";
                 _reverseShareNoticeIsError = false;
             }

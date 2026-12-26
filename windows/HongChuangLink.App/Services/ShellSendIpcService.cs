@@ -117,6 +117,7 @@ public sealed class ShellSendIpcService : IDisposable
 
         var validPaths = new List<string>(Math.Min(raw.Paths.Count, MaxPathsPerRequest));
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hasDirectory = false;
         foreach (var item in raw.Paths)
         {
             if (validPaths.Count >= MaxPathsPerRequest)
@@ -135,7 +136,7 @@ public sealed class ShellSendIpcService : IDisposable
             {
                 var full = Path.GetFullPath(item);
                 var attrs = File.GetAttributes(full);
-                if ((attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
                 {
                     continue;
                 }
@@ -143,6 +144,10 @@ public sealed class ShellSendIpcService : IDisposable
                 if (seen.Add(full))
                 {
                     validPaths.Add(full);
+                    if ((attrs & FileAttributes.Directory) != 0)
+                    {
+                        hasDirectory = true;
+                    }
                 }
             }
             catch
@@ -155,8 +160,10 @@ public sealed class ShellSendIpcService : IDisposable
             return false;
         }
 
-        // 若经过过滤后只剩 1 个有效文件，自动收敛为 single 直通发送。
-        var normalizedMode = validPaths.Count == 1 ? ModeSingle : mode;
+        // 含文件夹时必须走 ZIP 打包；纯单文件则自动收敛为 single 直通发送。
+        var normalizedMode = hasDirectory
+            ? ModeZip
+            : (validPaths.Count == 1 ? ModeSingle : mode);
         request = new ShellSendRequest(normalizedMode, validPaths);
         return true;
     }

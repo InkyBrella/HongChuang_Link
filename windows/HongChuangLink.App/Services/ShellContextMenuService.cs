@@ -24,6 +24,7 @@ public static class ShellContextMenuService
     public const string ClsidRegistryPath = @"Software\Classes\CLSID\{" + ClsidString + "}";
     public const string InprocServerRegistryPath = ClsidRegistryPath + @"\InprocServer32";
     public const string HandlerRegistryPath = @"Software\Classes\*\shellex\ContextMenuHandlers\HongChuangLink";
+    public const string DirectoryHandlerRegistryPath = @"Software\Classes\Directory\shellex\ContextMenuHandlers\HongChuangLink";
     public const string AppRegistryPath = @"Software\HongChuangLink";
     public const string AppPathValueName = "AppPath";
     public const string ComHostFileName = "HongChuangLink.ShellExt.comhost.dll";
@@ -33,7 +34,8 @@ public static class ShellContextMenuService
         "HongChuangLink.ShellExt.comhost.dll",
         "HongChuangLink.ShellExt.dll",
         "HongChuangLink.ShellExt.deps.json",
-        "HongChuangLink.ShellExt.runtimeconfig.json"
+        "HongChuangLink.ShellExt.runtimeconfig.json",
+        "app_icon.ico"
     ];
 
     private const uint ShcneAssocChanged = 0x08000000;
@@ -131,11 +133,17 @@ public static class ShellContextMenuService
                     handlerKey?.SetValue(null, "{" + ClsidString + "}", RegistryValueKind.String);
                 }
 
+                using (var dirHandlerKey = Registry.CurrentUser.CreateSubKey(DirectoryHandlerRegistryPath, writable: true))
+                {
+                    dirHandlerKey?.SetValue(null, "{" + ClsidString + "}", RegistryValueKind.String);
+                }
+
                 NotifyShellChanged();
                 return new ShellContextMenuResult(true, true);
             }
 
             DeleteSubKeyTreeSafe(HandlerRegistryPath);
+            DeleteSubKeyTreeSafe(DirectoryHandlerRegistryPath);
             DeleteSubKeyTreeSafe(ClsidRegistryPath);
             TryCleanupUnusedDeployments(installRoot ?? DefaultInstallRoot(), keepDirectory: null);
             NotifyShellChanged();

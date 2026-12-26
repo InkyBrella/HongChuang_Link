@@ -107,24 +107,37 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
     private const uint CmfDefaultOnly = 0x00000001;
 
     private const uint MiimId = 0x00000002;
-    private const uint MiimSubMenu = 0x00000004;
     private const uint MiimString = 0x00000040;
+    private const uint MiimBitmap = 0x00000080;
     private const uint MiimFType = 0x00000100;
     private const uint MftString = 0x00000000;
+
+    private const uint ImageIcon = 1;
+    private const uint LrLoadFromFile = 0x00000010;
+    private const uint DiNormal = 0x0003;
+    private const int SmCxSmIcon = 49;
+    private const int SmCySmIcon = 50;
+    private const uint BiRgb = 0;
+    private const uint DibRgbColors = 0;
+    private const string MenuIconFileName = "app_icon.ico";
+
+    private static readonly object MenuIconGate = new();
+    private static string _cachedIconKey = string.Empty;
+    private static nint _cachedMenuBitmap;
 
     private const uint GcsHelpTextW = 0x00000005;
     private const uint GcsVerbW = 0x00000004;
 
     private const int CmdSingleOffset = 0;
-    private const int CmdZipOffset = 1;
-    private const int CmdSeparateOffset = 2;
+    private const int CmdZipOffset = 0;
+    private const int CmdSeparateOffset = 1;
     private const int MaxSelectedFiles = 500;
     private const int PipeConnectTimeoutMs = 450;
 
     private static readonly Guid IidDataObject = new("0000010e-0000-0000-c000-000000000046");
 
     private List<string> _selectedFiles = [];
-    private int _menuMode; // 0 = 无, 1 = 单文件, 2 = 多文件
+    private int _menuMode; // 0 = 无, 1 = 单文件, 2 = 多文件, 3 = 含文件夹（直接打包 ZIP）
 
     public unsafe int Initialize(nint pidlFolder, nint pdtobj, nint hkeyProgID)
     {
@@ -181,6 +194,7 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
 
                     var limit = Math.Min(count, MaxSelectedFiles);
                     var files = new List<string>((int)limit);
+                    var hasDirectory = false;
                     for (uint i = 0; i < limit; i++)
                     {
                         var charLen = DragQueryFileW(hDrop, i, null, 0);
@@ -197,9 +211,13 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
                         }
 
                         var path = buffer.ToString();
-                        if (IsRegularExistingFile(path))
+                        if (TryClassifyRegularPath(path, out var isDirectory))
                         {
                             files.Add(Path.GetFullPath(path));
+                            if (isDirectory)
+                            {
+                                hasDirectory = true;
+                            }
                         }
                     }
 
@@ -209,7 +227,7 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
                     }
 
                     _selectedFiles = files;
-                    _menuMode = files.Count == 1 ? 1 : 2;
+                    _menuMode = hasDirectory ? 3 : (files.Count == 1 ? 1 : 2);
                     return SOk;
                 }
                 finally
@@ -244,56 +262,39 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
             return 0;
         }
 
-        if (_menuMode == 1)
+        var menuBitmap = GetMenuIconBitmap();
+
+        if (_menuMode == 1 || _menuMode == 3)
         {
             if (idCmdFirst > idCmdLast)
             {
                 return 0;
             }
 
-            return InsertStringItem(hmenu, indexMenu, idCmdFirst + CmdSingleOffset, "发送到手机（鸿窗互联）", 0)
+            var title = _menuMode == 1
+                ? "使用鸿窗互联发送到手机"
+                : (_selectedFiles.Count == 1
+                    ? "使用鸿窗互联打包为 ZIP 发送到手机"
+                    : $"使用鸿窗互联打包为 ZIP 发送到手机（{_selectedFiles.Count} 项）");
+            return InsertStringItem(hmenu, indexMenu, idCmdFirst + CmdSingleOffset, title, menuBitmap)
                 ? 1
                 : 0;
         }
 
-        // 多文件场景：需要 3 个命令槽位（父项占位 + ZIP 子项 + 分别发送子项）
-        if (idCmdLast - idCmdFirst < 2)
+        // 多文件场景：顶层直接并列插入「打包为 ZIP 发送到手机」与「分别发送到手机」两项（均带图标）。
+        if (idCmdLast - idCmdFirst < 1)
         {
             return 0;
         }
 
-        var subMenu = CreatePopupMenu();
-        if (subMenu == 0)
+        var zipOk = InsertStringItem(hmenu, indexMenu, idCmdFirst + CmdZipOffset, "使用鸿窗互联打包为 ZIP 发送到手机", menuBitmap);
+        if (!zipOk)
         {
             return 0;
         }
 
-        var attached = false;
-        try
-        {
-            var zipOk = InsertStringItem(subMenu, 0, idCmdFirst + CmdZipOffset, "打包为 ZIP 发送到手机", 0);
-            var sepOk = InsertStringItem(subMenu, 1, idCmdFirst + CmdSeparateOffset, "分别发送到手机", 0);
-            if (!zipOk || !sepOk)
-            {
-                return 0;
-            }
-
-            var parentTitle = $"发送到手机（鸿窗互联 · {_selectedFiles.Count} 个文件）";
-            if (!InsertStringItem(hmenu, indexMenu, idCmdFirst, parentTitle, subMenu))
-            {
-                return 0;
-            }
-
-            attached = true;
-            return 3;
-        }
-        finally
-        {
-            if (!attached)
-            {
-                DestroyMenu(subMenu);
-            }
-        }
+        var sepOk = InsertStringItem(hmenu, indexMenu + 1, idCmdFirst + CmdSeparateOffset, "使用鸿窗互联分别发送到手机", menuBitmap);
+        return sepOk ? 2 : 1;
     }
 
     public int InvokeCommand(nint pici)
@@ -316,6 +317,7 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
             string? mode = offset switch
             {
                 CmdSingleOffset when _menuMode == 1 => "single",
+                CmdSingleOffset when _menuMode == 3 => "zip",
                 CmdZipOffset when _menuMode == 2 => "zip",
                 CmdSeparateOffset when _menuMode == 2 => "separate",
                 _ => null
@@ -347,16 +349,18 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
         {
             GcsHelpTextW => idCmd switch
             {
+                CmdZipOffset when _menuMode == 2 => "将所选多个文件打包为无压缩 ZIP 发送到手机",
+                CmdSeparateOffset when _menuMode == 2 => "按队列逐个将所选文件分别发送到手机",
+                CmdSingleOffset when _menuMode == 3 => "将所选文件夹或混合内容打包为无压缩 ZIP 发送到手机",
                 CmdSingleOffset => "通过鸿窗互联将所选文件发送到手机",
-                CmdZipOffset => "将所选多个文件打包为无压缩 ZIP 发送到手机",
-                CmdSeparateOffset => "按队列逐个将所选文件分别发送到手机",
                 _ => null
             },
             GcsVerbW => idCmd switch
             {
+                CmdZipOffset when _menuMode == 2 => "hcl_send_zip",
+                CmdSeparateOffset when _menuMode == 2 => "hcl_send_separate",
+                CmdSingleOffset when _menuMode == 3 => "hcl_send_zip",
                 CmdSingleOffset => "hcl_send_single",
-                CmdZipOffset => "hcl_send_zip",
-                CmdSeparateOffset => "hcl_send_separate",
                 _ => null
             },
             _ => null
@@ -484,8 +488,9 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
         }
     }
 
-    private static bool IsRegularExistingFile(string path)
+    private static bool TryClassifyRegularPath(string path, out bool isDirectory)
     {
+        isDirectory = false;
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
         {
             return false;
@@ -494,7 +499,13 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
         try
         {
             var attrs = File.GetAttributes(path);
-            return (attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
+            isDirectory = (attrs & FileAttributes.Directory) != 0;
+            return true;
         }
         catch
         {
@@ -502,7 +513,7 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
         }
     }
 
-    private static bool InsertStringItem(nint hmenu, uint position, uint id, string text, nint subMenu)
+    private static bool InsertStringItem(nint hmenu, uint position, uint id, string text, nint hBitmap)
     {
         var textPtr = Marshal.StringToHGlobalUni(text);
         try
@@ -510,10 +521,10 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
             var info = new MENUITEMINFOW
             {
                 cbSize = (uint)Marshal.SizeOf<MENUITEMINFOW>(),
-                fMask = MiimId | MiimString | MiimFType | (subMenu != 0 ? MiimSubMenu : 0u),
+                fMask = MiimId | MiimString | MiimFType | (hBitmap != 0 ? MiimBitmap : 0u),
                 fType = MftString,
                 wID = id,
-                hSubMenu = subMenu,
+                hbmpItem = hBitmap,
                 dwTypeData = textPtr,
                 cch = (uint)text.Length
             };
@@ -523,6 +534,165 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
         {
             Marshal.FreeHGlobal(textPtr);
         }
+    }
+
+    /// <summary>
+    /// 从同目录的 app_icon.ico 生成 32 位预乘 Alpha（PARGB32）菜单位图并缓存复用，
+    /// 避免 Windows 浅/深色右键菜单出现黑底并防止每次右键重复读盘或泄漏 GDI 句柄。
+    /// </summary>
+    private static unsafe nint GetMenuIconBitmap()
+    {
+        try
+        {
+            var baseDir = Path.GetDirectoryName(typeof(SendToPhoneContextMenu).Assembly.Location);
+            if (string.IsNullOrWhiteSpace(baseDir))
+            {
+                return 0;
+            }
+
+            var icoPath = Path.Combine(baseDir, MenuIconFileName);
+            if (!File.Exists(icoPath))
+            {
+                return 0;
+            }
+
+            var width = Math.Clamp(GetSystemMetrics(SmCxSmIcon), 16, 64);
+            var height = Math.Clamp(GetSystemMetrics(SmCySmIcon), 16, 64);
+            var cacheKey = $"{icoPath}|{width}x{height}";
+
+            lock (MenuIconGate)
+            {
+                if (_cachedMenuBitmap != 0 && string.Equals(_cachedIconKey, cacheKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return _cachedMenuBitmap;
+                }
+
+                var hBitmap = CreatePargb32BitmapFromIcon(icoPath, width, height);
+                if (hBitmap == 0)
+                {
+                    return 0;
+                }
+
+                if (_cachedMenuBitmap != 0)
+                {
+                    DeleteObject(_cachedMenuBitmap);
+                }
+
+                _cachedIconKey = cacheKey;
+                _cachedMenuBitmap = hBitmap;
+                return hBitmap;
+            }
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static unsafe nint CreatePargb32BitmapFromIcon(string icoPath, int width, int height)
+    {
+        var hIcon = LoadImageW(0, icoPath, ImageIcon, width, height, LrLoadFromFile);
+        if (hIcon == 0)
+        {
+            return 0;
+        }
+
+        nint memDc = 0;
+        nint hBitmap = 0;
+        nint oldObj = 0;
+        try
+        {
+            memDc = CreateCompatibleDC(0);
+            if (memDc == 0)
+            {
+                return 0;
+            }
+
+            var bmi = new BITMAPINFOHEADER
+            {
+                biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                biWidth = width,
+                biHeight = -height, // Top-down DIB
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = BiRgb
+            };
+
+            hBitmap = CreateDIBSection(memDc, ref bmi, DibRgbColors, out var bits, 0, 0);
+            if (hBitmap == 0 || bits == 0)
+            {
+                if (hBitmap != 0)
+                {
+                    DeleteObject(hBitmap);
+                    hBitmap = 0;
+                }
+                return 0;
+            }
+
+            // 预清零确保透明背景像素 Alpha = 0。
+            var byteCount = width * height * 4;
+            new Span<byte>((void*)bits, byteCount).Clear();
+
+            oldObj = SelectObject(memDc, hBitmap);
+            var drawn = DrawIconEx(memDc, 0, 0, hIcon, width, height, 0, 0, DiNormal);
+            SelectObject(memDc, oldObj);
+            oldObj = 0;
+
+            if (!drawn || !HasVisibleAlphaPixel((byte*)bits, byteCount))
+            {
+                DeleteObject(hBitmap);
+                hBitmap = 0;
+                return 0;
+            }
+
+            var result = hBitmap;
+            hBitmap = 0;
+            return result;
+        }
+        finally
+        {
+            if (oldObj != 0 && memDc != 0)
+            {
+                SelectObject(memDc, oldObj);
+            }
+            if (hBitmap != 0)
+            {
+                DeleteObject(hBitmap);
+            }
+            if (memDc != 0)
+            {
+                DeleteDC(memDc);
+            }
+            DestroyIcon(hIcon);
+        }
+    }
+
+    private static unsafe bool HasVisibleAlphaPixel(byte* pixels, int byteCount)
+    {
+        for (var i = 3; i < byteCount; i += 4)
+        {
+            if (pixels[i] != 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
     }
 
     [DllImport("kernel32.dll")]
@@ -538,15 +708,41 @@ public sealed class SendToPhoneContextMenu : IShellExtInit, IContextMenu
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern uint DragQueryFileW(nint hDrop, uint iFile, StringBuilder? lpszFile, uint cch);
 
-    [DllImport("user32.dll")]
-    private static extern nint CreatePopupMenu();
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DestroyMenu(nint hMenu);
-
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool InsertMenuItemW(nint hmenu, uint item,
         [MarshalAs(UnmanagedType.Bool)] bool fByPosition, ref MENUITEMINFOW lpmi);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint LoadImageW(nint hInst, string name, uint type, int cx, int cy, uint fuLoad);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(nint hIcon);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DrawIconEx(nint hdc, int xLeft, int yTop, nint hIcon, int cxWidth, int cyWidth,
+        uint istepIfAniCur, nint hbrFlickerFreeDraw, uint diFlags);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint CreateCompatibleDC(nint hdc);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteDC(nint hdc);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint CreateDIBSection(nint hdc, ref BITMAPINFOHEADER pbmi, uint usage, out nint ppvBits,
+        nint hSection, uint offset);
+
+    [DllImport("gdi32.dll")]
+    private static extern nint SelectObject(nint hdc, nint h);
+
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeleteObject(nint ho);
 }

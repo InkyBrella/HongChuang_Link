@@ -57,6 +57,7 @@
       <ShellExtFiles Include="$(ShellExtOutDir)HongChuangLink.ShellExt.dll" />
       <ShellExtFiles Include="$(ShellExtOutDir)HongChuangLink.ShellExt.deps.json" />
       <ShellExtFiles Include="$(ShellExtOutDir)HongChuangLink.ShellExt.runtimeconfig.json" />
+      <ShellExtFiles Include="Assets\app_icon.ico" />
     </ItemGroup>
     <Copy SourceFiles="@(ShellExtFiles)" DestinationFolder="$(OutputPath)ShellExt\" SkipUnchangedFiles="true" />
   </Target>
@@ -76,6 +77,7 @@
       <ShellExtPublishFiles Include="$(ShellExtPublishOutDir)HongChuangLink.ShellExt.dll" />
       <ShellExtPublishFiles Include="$(ShellExtPublishOutDir)HongChuangLink.ShellExt.deps.json" />
       <ShellExtPublishFiles Include="$(ShellExtPublishOutDir)HongChuangLink.ShellExt.runtimeconfig.json" />
+      <ShellExtPublishFiles Include="Assets\app_icon.ico" />
     </ItemGroup>
     <Copy SourceFiles="@(ShellExtPublishFiles)" DestinationFolder="$(PublishDir)ShellExt\" SkipUnchangedFiles="true" />
   </Target>
