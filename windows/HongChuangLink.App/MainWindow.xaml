@@ -111,16 +111,14 @@
 
                 <Button x:Name="TopPairQrButton"
                         Grid.Column="2"
-                        CornerRadius="16"
                         Padding="16,7"
                         Content="配对二维码"
-                        Style="{StaticResource AccentButtonStyle}"
+                        Style="{StaticResource CapsuleAccentButtonStyle}"
                         AutomationProperties.Name="显示配对二维码弹窗"
                         Click="OnOpenPairQrClick" />
 
                 <Button x:Name="TopScreenShareButton"
                         Grid.Column="3"
-                        CornerRadius="16"
                         Padding="16,7"
                         Content="独立投屏窗口"
                         AutomationProperties.Name="打开独立投屏窗口"
@@ -158,7 +156,6 @@
                 <Button x:Name="BannerEmergencyStopButton"
                         Grid.Column="1"
                         Content="一键急停"
-                        CornerRadius="12"
                         Padding="14,4"
                         Background="#33EF4444"
                         BorderBrush="#66FCA5A5"
@@ -282,7 +279,7 @@
                                     <Button Grid.Column="1"
                                             VerticalAlignment="Center"
                                             Content="生成配对二维码"
-                                            Style="{StaticResource AccentButtonStyle}"
+                                            Style="{StaticResource CapsuleAccentButtonStyle}"
                                             Click="OnOpenPairQrClick" />
 
                                     <Button x:Name="StopSessionQuickButton"
@@ -435,7 +432,7 @@
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <Button x:Name="ApprovePairRequestButton"
                                             Content="允许连接"
-                                            Style="{StaticResource AccentButtonStyle}"
+                                            Style="{StaticResource CapsuleAccentButtonStyle}"
                                             AutomationProperties.Name="允许该手机连接本机"
                                             Click="OnApprovePairRequestClick" />
                                     <Button x:Name="RejectPairRequestButton"
@@ -617,7 +614,7 @@
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                             <Button x:Name="ConfirmShareButton"
                                                     Content="确认分享"
-                                                    Style="{StaticResource AccentButtonStyle}"
+                                                    Style="{StaticResource CapsuleAccentButtonStyle}"
                                                     AutomationProperties.Name="确认发布当前所选文件分享"
                                                     Click="OnConfirmShareClick" />
                                             <Button x:Name="ClearPendingShareButton"
@@ -806,7 +803,7 @@
                                     <Button x:Name="SendOutboundMessageButton"
                                             Grid.Column="3"
                                             Content="发送到手机"
-                                            Style="{StaticResource AccentButtonStyle}"
+                                            Style="{StaticResource CapsuleAccentButtonStyle}"
                                             VerticalAlignment="Center"
                                             AutomationProperties.Name="把输入的文本发送到所选手机"
                                             Click="OnSendOutboundMessageClick" />
@@ -1110,7 +1107,7 @@
 
                                 <StackPanel Orientation="Horizontal" Spacing="10">
                                     <TextBox x:Name="ProbePortTextBox" Width="110" Header="诊断端口" Text="8443" />
-                                    <Button x:Name="StartProbeButton" VerticalAlignment="Bottom" Content="启动诊断宿主" Style="{StaticResource AccentButtonStyle}" Click="OnStartProbeClick" />
+                                    <Button x:Name="StartProbeButton" VerticalAlignment="Bottom" Content="启动诊断宿主" Style="{StaticResource CapsuleAccentButtonStyle}" Click="OnStartProbeClick" />
                                     <Button x:Name="StopProbeButton" VerticalAlignment="Bottom" Content="停止并释放宿主" IsEnabled="False" Click="OnStopProbeClick" />
                                     <Button x:Name="CheckProbeHealthButton" VerticalAlignment="Bottom" Content="HTTPS 健康自检" IsEnabled="False" Click="OnCheckProbeHealthClick" />
                                 </StackPanel>
@@ -1192,7 +1189,7 @@
 
                 <Button x:Name="ConnectionNoticeActionButton"
                         Grid.Column="2"
-                        Style="{StaticResource AccentButtonStyle}"
+                        Style="{StaticResource CapsuleAccentButtonStyle}"
                         Visibility="Collapsed"
                         VerticalAlignment="Center"
                         Click="OnConnectionNoticeActionClick" />

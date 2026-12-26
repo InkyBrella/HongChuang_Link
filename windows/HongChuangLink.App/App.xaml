@@ -8,6 +8,24 @@
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
+
+            <!-- 全端统一胶囊按钮样式：默认按钮、强调按钮与弹窗按钮均采用胶囊圆角 -->
+            <Style x:Key="CapsuleButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="CornerRadius" Value="18" />
+                <Setter Property="Padding" Value="15,5,15,6" />
+            </Style>
+            <Style TargetType="Button" BasedOn="{StaticResource CapsuleButtonStyle}" />
+
+            <Style x:Key="CapsuleAccentButtonStyle" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
+                <Setter Property="CornerRadius" Value="18" />
+                <Setter Property="Padding" Value="15,5,15,6" />
+            </Style>
+
+            <Style TargetType="ContentDialog" BasedOn="{StaticResource DefaultContentDialogStyle}">
+                <Setter Property="PrimaryButtonStyle" Value="{StaticResource CapsuleButtonStyle}" />
+                <Setter Property="SecondaryButtonStyle" Value="{StaticResource CapsuleButtonStyle}" />
+                <Setter Property="CloseButtonStyle" Value="{StaticResource CapsuleButtonStyle}" />
+            </Style>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

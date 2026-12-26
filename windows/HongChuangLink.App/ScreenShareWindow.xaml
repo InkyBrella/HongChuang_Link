@@ -45,21 +45,18 @@
 
             <Button x:Name="FullScreenButton"
                     Grid.Column="1"
-                    CornerRadius="15"
                     Content="全屏 (Esc)"
                     AutomationProperties.Name="切换全屏"
                     Click="OnToggleFullScreenClick" />
 
             <Button x:Name="HudToggleButton"
                     Grid.Column="2"
-                    CornerRadius="15"
                     Content="指标 HUD"
                     AutomationProperties.Name="切换实时指标面板"
                     Click="OnToggleHudClick" />
 
             <Button x:Name="StopShareButton"
                     Grid.Column="3"
-                    CornerRadius="15"
                     Content="结束共享"
                     AutomationProperties.Name="结束屏幕共享"
                     Background="#D93025"
