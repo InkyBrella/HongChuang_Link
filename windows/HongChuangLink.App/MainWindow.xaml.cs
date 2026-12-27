@@ -124,7 +124,15 @@ public sealed partial class MainWindow : Window
             "深色（黑夜）",
         };
 
-        RootLayout.Loaded += (_, _) => OnEffectiveThemeChanged();
+        RootLayout.Loaded += (_, _) =>
+        {
+            OnEffectiveThemeChanged();
+            UpdateMinWindowSizeForCurrentDpi();
+            if (RootLayout.XamlRoot is { } root)
+            {
+                root.Changed += (_, _) => UpdateMinWindowSizeForCurrentDpi();
+            }
+        };
         RootLayout.ActualThemeChanged += (_, _) => OnEffectiveThemeChanged();
         _hwnd = WindowNative.GetWindowHandle(this);
         AppWindow.Closing += OnAppWindowClosing;
@@ -1335,18 +1343,23 @@ public sealed partial class MainWindow : Window
         card.Padding = new Thickness(14, 12, 14, 12);
 
         var info = new StackPanel { Spacing = 4 };
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var head = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Left };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         head.Children.Add(new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(device.DeviceName) ? "鸿蒙设备" : device.DeviceName,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
         });
-        head.Children.Add(CreateBadge(
+        var platformBadge = CreateBadge(
             string.IsNullOrWhiteSpace(device.Platform) ? "HarmonyOS" : device.Platform,
             BrushOf(0x0A, 0x59, 0xF7),
-            new SolidColorBrush(Colors.White)));
+            new SolidColorBrush(Colors.White));
+        Grid.SetColumn(platformBadge, 1);
+        head.Children.Add(platformBadge);
         info.Children.Add(head);
 
         var endpoint = string.IsNullOrWhiteSpace(device.IpAddress)
@@ -1572,18 +1585,21 @@ public sealed partial class MainWindow : Window
 
         refs.Card = CreateCardBorder();
         refs.Card.Padding = new Thickness(14, 12, 14, 12);
-        var grid = new Grid { ColumnSpacing = 12 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var layout = new StackPanel { Spacing = 10 };
 
         var info = new StackPanel { Spacing = 4 };
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var head = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Left };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         refs.NameText = new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(device.DeviceName) ? "鸿蒙手机" : device.DeviceName,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
         };
         head.Children.Add(refs.NameText);
 
@@ -1595,15 +1611,18 @@ public sealed partial class MainWindow : Window
         refs.StatusBadge = CreateBadge(
             refs.StatusBadgeText,
             device.IsOnline ? BrushOf(0x1E, 0x8E, 0x3E) : BrushOf(0x6B, 0x72, 0x80));
+        Grid.SetColumn(refs.StatusBadge, 1);
         head.Children.Add(refs.StatusBadge);
 
         refs.BatteryBadgeText = new TextBlock { FontSize = 11 };
         refs.BatteryBadge = CreateBadge(refs.BatteryBadgeText, BrushOf(0xE2, 0xE8, 0xF0));
         refs.BatteryBadge.Visibility = Visibility.Collapsed;
+        Grid.SetColumn(refs.BatteryBadge, 2);
         head.Children.Add(refs.BatteryBadge);
 
-        refs.DefaultBadge = CreateBadge("★ 默认发送设备", BrushOf(0xF5, 0xA6, 0x23), new SolidColorBrush(Colors.White));
+        refs.DefaultBadge = CreateBadge("默认发送设备", BrushOf(0xF5, 0xA6, 0x23), new SolidColorBrush(Colors.White));
         refs.DefaultBadge.Visibility = device.IsDefault ? Visibility.Visible : Visibility.Collapsed;
+        Grid.SetColumn(refs.DefaultBadge, 3);
         head.Children.Add(refs.DefaultBadge);
 
         info.Children.Add(head);
@@ -1613,6 +1632,7 @@ public sealed partial class MainWindow : Window
             Text = $"{(string.IsNullOrWhiteSpace(device.Platform) ? "HarmonyOS" : device.Platform)} · 上次连接 IP：{(string.IsNullOrWhiteSpace(device.LastKnownIp) ? "上次地址未知" : device.LastKnownIp)}{DescribeClientKeyTier(ResolveClientKeyTier(device.DeviceId))}",
             FontSize = 12,
             Foreground = SecondaryTextBrush(),
+            TextWrapping = TextWrapping.Wrap,
         };
         info.Children.Add(refs.EndpointText);
 
@@ -1621,6 +1641,7 @@ public sealed partial class MainWindow : Window
             Text = string.Empty,
             FontSize = 11,
             Foreground = SecondaryTextBrush(),
+            TextWrapping = TextWrapping.Wrap,
         };
         info.Children.Add(refs.TimeText);
 
@@ -1660,10 +1681,9 @@ public sealed partial class MainWindow : Window
         refs.RevokeButton.Click += async (_, _) => await RevokeDeviceAsync(deviceId, refs.CurrentName);
         actions.Children.Add(refs.RevokeButton);
 
-        grid.Children.Add(info);
-        Grid.SetColumn(actions, 1);
-        grid.Children.Add(actions);
-        refs.Card.Child = grid;
+        layout.Children.Add(info);
+        layout.Children.Add(actions);
+        refs.Card.Child = layout;
         return refs;
     }
 
@@ -3144,7 +3164,9 @@ public sealed partial class MainWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var info = new StackPanel { Spacing = 6 };
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var head = new Grid { ColumnSpacing = 8 };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         head.Children.Add(CreateBadge("文件", BrushOf(0x0A, 0x59, 0xF7), new SolidColorBrush(Colors.White)));
         var name = new TextBlock
         {
@@ -3155,6 +3177,7 @@ public sealed partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
         };
         ToolTipService.SetToolTip(name, file.Name);
+        Grid.SetColumn(name, 1);
         head.Children.Add(name);
         info.Children.Add(head);
 
@@ -3762,6 +3785,46 @@ public sealed partial class MainWindow : Window
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetForegroundWindow")]
     private static extern bool SetForegroundWindowNative(nint hWnd);
 
+    private double _lastMinSizeDpiScale;
+
+    private void UpdateMinWindowSizeForCurrentDpi()
+    {
+        if (_isClosingCleanedUp || AppWindow.Presenter is not Microsoft.UI.Windowing.OverlappedPresenter overlapped)
+        {
+            return;
+        }
+
+        var scale = RootLayout.XamlRoot?.RasterizationScale ?? GetWindowDpiScale(_hwnd);
+        if (scale <= 0 || Math.Abs(scale - _lastMinSizeDpiScale) < 0.01)
+        {
+            return;
+        }
+
+        _lastMinSizeDpiScale = scale;
+        var minWidth = (int)Math.Round(720 * scale);
+        var minHeight = (int)Math.Round(540 * scale);
+        try
+        {
+            var displayArea = Microsoft.UI.Windowing.DisplayArea
+                .GetFromWindowId(AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary);
+            if (displayArea is not null)
+            {
+                var workArea = displayArea.WorkArea;
+                if (workArea.Width > 0 && workArea.Height > 0)
+                {
+                    minWidth = Math.Min(minWidth, (int)(workArea.Width * 0.94));
+                    minHeight = Math.Min(minHeight, (int)(workArea.Height * 0.92));
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+
+        overlapped.PreferredMinimumWidth = minWidth;
+        overlapped.PreferredMinimumHeight = minHeight;
+    }
+
     private void ResizeWindowForDpi(int logicalWidth, int logicalHeight)
     {
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -3788,6 +3851,13 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception)
         {
+        }
+
+        if (AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter overlapped)
+        {
+            _lastMinSizeDpiScale = scale;
+            overlapped.PreferredMinimumWidth = minWidth;
+            overlapped.PreferredMinimumHeight = minHeight;
         }
 
         AppWindow.Resize(new SizeInt32(Math.Max(minWidth, targetWidth), Math.Max(minHeight, targetHeight)));

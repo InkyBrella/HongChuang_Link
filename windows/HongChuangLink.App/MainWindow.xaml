@@ -203,7 +203,7 @@
                         Grid.Row="2"
                         IsBackButtonVisible="Collapsed"
                         IsSettingsVisible="False"
-                        PaneDisplayMode="Left"
+                        PaneDisplayMode="Auto"
                         OpenPaneLength="190"
                         SelectionChanged="OnNavSelectionChanged">
             <NavigationView.Resources>
@@ -247,53 +247,52 @@
                             <StackPanel Spacing="12">
                                 <TextBlock Text="本机名称与局域网监听网卡" FontWeight="SemiBold" />
 
-                                <StackPanel Orientation="Horizontal" Spacing="12">
-                                    <TextBox x:Name="PcNameTextBox" Width="210" Header="电脑显示名称" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="2*" />
+                                        <ColumnDefinition Width="3*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="PcNameTextBox"
+                                             MinWidth="120"
+                                             HorizontalAlignment="Stretch"
+                                             Header="电脑显示名称" />
                                     <ComboBox x:Name="NetworkInterfaceComboBox"
-                                              MinWidth="250"
-                                              MaxWidth="340"
+                                              Grid.Column="1"
+                                              MinWidth="160"
+                                              HorizontalAlignment="Stretch"
                                               Header="监听局域网网卡 (IPv4)"
                                               SelectionChanged="OnNetworkInterfaceSelectionChanged" />
                                     <Button x:Name="RefreshNetworkInterfacesButton"
+                                            Grid.Column="2"
                                             Content="刷新网卡"
                                             VerticalAlignment="Bottom"
                                             AutomationProperties.Name="刷新可用局域网网卡列表"
                                             Click="OnRefreshNetworkInterfacesClick" />
-                                </StackPanel>
+                                </Grid>
 
-                                <Grid ColumnSpacing="12">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="PairingSessionSummaryText"
+                                           Text="当前连接会话：未启动（点击「生成配对二维码」即可开启收发会话）"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                           TextWrapping="Wrap" />
 
-                                    <TextBlock x:Name="PairingSessionSummaryText"
-                                               Text="当前连接会话：未启动（点击「生成配对二维码」即可开启收发会话）"
-                                               FontSize="12"
-                                               VerticalAlignment="Center"
-                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                               TextWrapping="Wrap" />
-
-                                    <Button Grid.Column="1"
-                                            VerticalAlignment="Center"
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button VerticalAlignment="Center"
                                             Content="生成配对二维码"
                                             Style="{StaticResource CapsuleAccentButtonStyle}"
                                             Click="OnOpenPairQrClick" />
 
                                     <Button x:Name="StopSessionQuickButton"
-                                            Grid.Column="2"
                                             VerticalAlignment="Center"
                                             Content="停止连接会话"
                                             IsEnabled="False"
                                             Click="OnStopProbeClick" />
 
-                                    <Button Grid.Column="3"
-                                            VerticalAlignment="Center"
+                                    <Button VerticalAlignment="Center"
                                             Content="打开投屏接收窗"
                                             Click="OnOpenScreenShareWindowClick" />
-                                </Grid>
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 
@@ -311,16 +310,24 @@
                                 </Grid.ColumnDefinitions>
 
                                 <StackPanel Spacing="6" VerticalAlignment="Center">
-                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                        <TextBlock Text="免扫码配对安全窗口" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <Grid HorizontalAlignment="Left" ColumnSpacing="10" VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="免扫码配对安全窗口"
+                                                   FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
                                         <Border x:Name="SasWindowStateBadgeBorder"
+                                                Grid.Column="1"
                                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                                 CornerRadius="10"
                                                 Padding="8,2"
                                                 VerticalAlignment="Center">
                                             <TextBlock x:Name="SasWindowStateBadgeText" Text="默认已关闭" FontSize="11" />
                                         </Border>
-                                    </StackPanel>
+                                    </Grid>
                                     <TextBlock x:Name="SasWindowStatusText"
                                                Text="默认关闭，按需开启 2 分钟免扫码配对窗口。"
                                                FontSize="13"
@@ -353,16 +360,24 @@
                                 </Grid.ColumnDefinitions>
 
                                 <StackPanel Spacing="6" VerticalAlignment="Center">
-                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                        <TextBlock Text="无线触控与 PPT 遥控" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <Grid HorizontalAlignment="Left" ColumnSpacing="10" VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="无线触控与 PPT 遥控"
+                                                   FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
                                         <Border x:Name="DevicesRemoteInputBadgeBorder"
+                                                Grid.Column="1"
                                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                                 CornerRadius="10"
                                                 Padding="8,2"
                                                 VerticalAlignment="Center">
                                             <TextBlock x:Name="DevicesRemoteInputBadgeText" Text="默认已关闭" FontSize="11" />
                                         </Border>
-                                    </StackPanel>
+                                    </Grid>
                                     <TextBlock x:Name="DevicesRemoteInputStatusText"
                                                Text="默认关闭。开启后，已配对手机可通过加密通道使用无线触控板、PPT 翻页与媒体键。"
                                                FontSize="13"
@@ -456,16 +471,25 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                        <TextBlock Text="附近发现的设备" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <Grid HorizontalAlignment="Left" ColumnSpacing="10" VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="附近发现的设备"
+                                                   FontSize="16"
+                                                   FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center" />
                                         <Border x:Name="AutoScanBadgeBorder"
+                                                Grid.Column="1"
                                                 Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                                 CornerRadius="10"
                                                 Padding="8,2"
                                                 VerticalAlignment="Center">
                                             <TextBlock x:Name="AutoScanBadgeText" Text="自动扫描已开启" FontSize="11" />
                                         </Border>
-                                    </StackPanel>
+                                    </Grid>
                                     <Button x:Name="ScanNowButton"
                                             Grid.Column="1"
                                             Content="立即扫描"
@@ -523,47 +547,32 @@
                                 BorderThickness="1"
                                 Padding="16">
                             <StackPanel Spacing="12">
-                                <Grid ColumnSpacing="10">
+                                <Grid HorizontalAlignment="Left" ColumnSpacing="10">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                        <TextBlock Text="向手机分享文件（Windows → 鸿蒙）" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
-                                        <Border x:Name="ReverseShareBadgeBorder"
-                                                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
-                                                CornerRadius="10"
-                                                Padding="8,2"
-                                                VerticalAlignment="Center">
-                                            <TextBlock x:Name="ReverseShareBadgeText" Text="未配对" FontSize="11" />
-                                        </Border>
-                                        <ProgressRing x:Name="ReverseShareBusyRing"
-                                                      Width="18"
-                                                      Height="18"
-                                                      IsActive="False"
-                                                      Visibility="Collapsed"
-                                                      VerticalAlignment="Center" />
-                                    </StackPanel>
-
-                                    <Button x:Name="PickShareFileButton"
+                                    <TextBlock Text="向手机分享文件（Windows → 鸿蒙）"
+                                               FontSize="16"
+                                               FontWeight="SemiBold"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center" />
+                                    <Border x:Name="ReverseShareBadgeBorder"
                                             Grid.Column="1"
-                                            Content="选择文件（可多选）…"
-                                            AutomationProperties.Name="选择一个或多个要分享给手机的文件"
-                                            Click="OnPickShareFileClick" />
-
-                                    <Button x:Name="PickShareFolderButton"
-                                            Grid.Column="2"
-                                            Content="选择文件夹…"
-                                            AutomationProperties.Name="选择要打包分享给手机的文件夹"
-                                            Click="OnPickShareFolderClick" />
-
-                                    <Button x:Name="RefreshShareStatusButton"
-                                            Grid.Column="3"
-                                            Content="刷新状态"
-                                            AutomationProperties.Name="刷新当前文件分享状态"
-                                            Click="OnRefreshShareStatusClick" />
+                                            Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                            CornerRadius="10"
+                                            Padding="8,2"
+                                            VerticalAlignment="Center">
+                                        <TextBlock x:Name="ReverseShareBadgeText" Text="未配对" FontSize="11" />
+                                    </Border>
+                                    <ProgressRing x:Name="ReverseShareBusyRing"
+                                                  Grid.Column="2"
+                                                  Width="18"
+                                                  Height="18"
+                                                  IsActive="False"
+                                                  Visibility="Collapsed"
+                                                  VerticalAlignment="Center" />
                                 </Grid>
 
                                 <TextBlock x:Name="ReverseShareStatusText"
@@ -571,6 +580,23 @@
                                            FontSize="13"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                            TextWrapping="Wrap" />
+
+                                <StackPanel Orientation="Horizontal" Spacing="10">
+                                    <Button x:Name="PickShareFileButton"
+                                            Content="选择文件（可多选）…"
+                                            AutomationProperties.Name="选择一个或多个要分享给手机的文件"
+                                            Click="OnPickShareFileClick" />
+
+                                    <Button x:Name="PickShareFolderButton"
+                                            Content="选择文件夹…"
+                                            AutomationProperties.Name="选择要打包分享给手机的文件夹"
+                                            Click="OnPickShareFolderClick" />
+
+                                    <Button x:Name="RefreshShareStatusButton"
+                                            Content="刷新状态"
+                                            AutomationProperties.Name="刷新当前文件分享状态"
+                                            Click="OnRefreshShareStatusClick" />
+                                </StackPanel>
 
                                 <!-- 待确认分享预览区 -->
                                 <Border x:Name="PendingSharePanel"
@@ -685,9 +711,18 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Spacing="4">
-                                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                            <TextBlock Text="手机 → 电脑文件接收" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                        <Grid HorizontalAlignment="Left" ColumnSpacing="10" VerticalAlignment="Center">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="手机 → 电脑文件接收"
+                                                       FontSize="16"
+                                                       FontWeight="SemiBold"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       VerticalAlignment="Center" />
                                             <Border x:Name="InboundUploadBadgeBorder"
+                                                    Grid.Column="1"
                                                     Background="{ThemeResource SubtleFillColorSecondaryBrush}"
                                                     CornerRadius="10"
                                                     Padding="8,2"
@@ -695,7 +730,7 @@
                                                     VerticalAlignment="Center">
                                                 <TextBlock x:Name="InboundUploadBadgeText" Text="接收中" FontSize="11" Foreground="White" />
                                             </Border>
-                                        </StackPanel>
+                                        </Grid>
                                         <TextBlock x:Name="TransfersInboxSummaryText"
                                                    Text="接收目录暂无文件。配对后从鸿蒙手机发送的文件将保存在此处。"
                                                    FontSize="13"
@@ -777,31 +812,30 @@
                                 BorderThickness="1"
                                 Padding="16">
                             <StackPanel Spacing="12">
-                                <Grid ColumnSpacing="12">
+                                <TextBlock Text="向手机发送文本与链接（Windows → 鸿蒙）"
+                                           FontSize="16"
+                                           FontWeight="SemiBold"
+                                           TextTrimming="CharacterEllipsis" />
+                                <Grid ColumnSpacing="10">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="Auto" />
-                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Text="向手机发送文本与链接（Windows → 鸿蒙）"
-                                               FontSize="16"
-                                               FontWeight="SemiBold"
-                                               VerticalAlignment="Center" />
                                     <ComboBox x:Name="OutboundMessageTargetComboBox"
-                                              Grid.Column="1"
-                                              MinWidth="190"
+                                              HorizontalAlignment="Stretch"
+                                              MinWidth="160"
                                               VerticalAlignment="Center"
                                               SelectionChanged="OnOutboundMessageTargetChanged"
                                               AutomationProperties.Name="选择要发送文本的目标手机" />
                                     <Button x:Name="PasteClipboardButton"
-                                            Grid.Column="2"
+                                            Grid.Column="1"
                                             Content="粘贴剪贴板"
                                             VerticalAlignment="Center"
                                             AutomationProperties.Name="从剪贴板粘贴文本"
                                             Click="OnPasteClipboardClick" />
                                     <Button x:Name="SendOutboundMessageButton"
-                                            Grid.Column="3"
+                                            Grid.Column="2"
                                             Content="发送到手机"
                                             Style="{StaticResource CapsuleAccentButtonStyle}"
                                             VerticalAlignment="Center"

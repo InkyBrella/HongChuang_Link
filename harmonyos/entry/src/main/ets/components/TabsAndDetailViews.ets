@@ -989,7 +989,7 @@ export struct DevicesTabView {
             .borderRadius(999)
         }
         if (item.isDefault) {
-          Text('★ 默认连接设备')
+          Text('默认连接设备')
             .fontSize(11)
             .fontColor($r('app.color.status_default_badge_fg'))
             .backgroundColor($r('app.color.status_default_badge_bg'))

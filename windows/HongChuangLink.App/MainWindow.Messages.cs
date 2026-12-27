@@ -78,7 +78,7 @@ public sealed partial class MainWindow
                 {
                     var name = ResolveDeviceName(device);
                     var onlineText = device.IsOnline ? " · 在线" : " · 离线";
-                    var defaultMark = device.IsDefault ? " · ★ 默认发送设备" : string.Empty;
+                    var defaultMark = device.IsDefault ? " · 默认发送设备" : string.Empty;
                     return new OutboundTargetOption(device.DeviceId, $"{name}{onlineText}{defaultMark}");
                 })
                 .ToArray();
@@ -121,7 +121,9 @@ public sealed partial class MainWindow
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var info = new StackPanel { Spacing = 6 };
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var head = new Grid { ColumnSpacing = 8 };
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         var isInbound = string.Equals(record.Direction, MessageStore.DirectionPhoneToPc, StringComparison.Ordinal);
         var isLink = string.Equals(record.Kind, MessageStore.KindLink, StringComparison.Ordinal);
@@ -139,14 +141,16 @@ public sealed partial class MainWindow
         }
 
         head.Children.Add(CreateBadge(badgeText, badgeColor, new SolidColorBrush(Colors.White)));
-        head.Children.Add(new TextBlock
+        var titleText = new TextBlock
         {
             Text = string.IsNullOrWhiteSpace(record.Title) ? (isLink ? "链接分享" : "文本消息") : record.Title,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 1,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        Grid.SetColumn(titleText, 1);
+        head.Children.Add(titleText);
         info.Children.Add(head);
 
         var peerPrefix = isInbound ? "来源设备" : "目标设备";
