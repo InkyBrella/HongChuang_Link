@@ -18,6 +18,8 @@ export interface DownloadOffer {
   sha256: string;
   chunkSize: number;
   chunkSha256?: string[];
+  queueIndex?: number;
+  queueTotal?: number;
 }
 
 interface OfferList {
@@ -50,6 +52,16 @@ export function validDownloadOffer(offer: DownloadOffer | null): boolean {
       if (typeof item !== 'string' || !/^[a-f0-9]{64}$/.test(item)) {
         return false;
       }
+    }
+  }
+  if (offer.queueIndex !== undefined && offer.queueIndex !== null) {
+    if (!Number.isSafeInteger(offer.queueIndex) || offer.queueIndex < 1) {
+      return false;
+    }
+  }
+  if (offer.queueTotal !== undefined && offer.queueTotal !== null) {
+    if (!Number.isSafeInteger(offer.queueTotal) || offer.queueTotal < 1) {
+      return false;
     }
   }
   return true;

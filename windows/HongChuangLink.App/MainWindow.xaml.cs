@@ -3635,7 +3635,11 @@ public sealed partial class MainWindow : Window
                 RefreshProbeUi();
                 try
                 {
-                    var status = await ReverseShareBridge.PublishPathsAsync(_diagnostics, new[] { nextPath });
+                    var status = await ReverseShareBridge.PublishPathsAsync(
+                        _diagnostics,
+                        new[] { nextPath },
+                        queueIndex: nextIndex,
+                        queueTotal: _outgoingQueueTotal);
                     if (status.IsActive)
                     {
                         _outgoingQueueSent = nextIndex;

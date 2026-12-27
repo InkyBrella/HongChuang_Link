@@ -59,6 +59,8 @@ interface ControlEventPayload {
   offerId?: string;
   fileName?: string;
   size?: number;
+  queueIndex?: number;
+  queueTotal?: number;
   messageId?: string;
   kind?: string;
   title?: string;
@@ -79,6 +81,8 @@ interface ControlInboundFrame {
   offerId?: string;
   fileName?: string;
   size?: number;
+  queueIndex?: number;
+  queueTotal?: number;
   autoScanEnabled?: boolean;
   serverPublicKey?: string;
   serverProof?: string;
@@ -234,6 +238,8 @@ export interface ControlOfferNotice {
   offerId: string;
   fileName: string;
   size: number;
+  queueIndex?: number;
+  queueTotal?: number;
 }
 
 export type OfferChangedListener = (notice: ControlOfferNotice) => void;
@@ -509,7 +515,16 @@ export class ControlChannelManager {
   }
 
   onOfferChanged(listener: OfferChangedListener): void {
-    this.offerChangedListeners.push(listener);
+    if (this.offerChangedListeners.indexOf(listener) < 0) {
+      this.offerChangedListeners.push(listener);
+    }
+  }
+
+  offOfferChanged(listener: OfferChangedListener): void {
+    const index = this.offerChangedListeners.indexOf(listener);
+    if (index >= 0) {
+      this.offerChangedListeners.splice(index, 1);
+    }
   }
 
   onPreferencesPushed(listener: PreferencesPushListener): void {
@@ -1014,10 +1029,13 @@ export class ControlChannelManager {
       active: payload.active === true,
       offerId: typeof payload.offerId === 'string' ? payload.offerId : '',
       fileName: typeof payload.fileName === 'string' ? payload.fileName : '',
-      size: typeof payload.size === 'number' ? payload.size : 0
+      size: typeof payload.size === 'number' ? payload.size : 0,
+      queueIndex: typeof payload.queueIndex === 'number' && payload.queueIndex > 0 ? payload.queueIndex : undefined,
+      queueTotal: typeof payload.queueTotal === 'number' && payload.queueTotal > 0 ? payload.queueTotal : undefined
     };
-    for (let index = 0; index < this.offerChangedListeners.length; index++) {
-      this.offerChangedListeners[index](notice);
+    const listeners = this.offerChangedListeners.slice();
+    for (let index = 0; index < listeners.length; index++) {
+      listeners[index](notice);
     }
   }
 
@@ -1028,6 +1046,8 @@ export class ControlChannelManager {
       offerId: base.offerId !== undefined ? base.offerId : frame.offerId,
       fileName: base.fileName !== undefined ? base.fileName : frame.fileName,
       size: base.size !== undefined ? base.size : frame.size,
+      queueIndex: base.queueIndex !== undefined ? base.queueIndex : frame.queueIndex,
+      queueTotal: base.queueTotal !== undefined ? base.queueTotal : frame.queueTotal,
       messageId: base.messageId,
       kind: base.kind,
       title: base.title,

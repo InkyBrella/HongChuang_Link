@@ -1174,7 +1174,9 @@ public static class ProbeHost
                 active,
                 offerId = status.OfferId,
                 fileName = status.FileName,
-                size = status.Size
+                size = status.Size,
+                queueIndex = status.QueueIndex,
+                queueTotal = status.QueueTotal
             };
 
             var pairedIds = devices.GetDevices().Select(device => device.DeviceId).ToArray();
@@ -1192,6 +1194,8 @@ public static class ProbeHost
                     offerId = status.OfferId,
                     fileName = status.FileName,
                     size = status.Size,
+                    queueIndex = status.QueueIndex,
+                    queueTotal = status.QueueTotal,
                     payload = offerPayload
                 });
             }

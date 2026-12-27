@@ -10,21 +10,22 @@ namespace HongChuangLink.Host;
 /// 桌面端反向文件分享条目元数据；列表摘要视图省略 ChunkSha256 以控制报文体积，单条详情视图附带完整逐块 SHA-256 清单。
 /// </summary>
 public sealed record ShareOffer(string OfferId, string FileName, long Size, string Sha256, int ChunkSize,
-    IReadOnlyList<string>? ChunkSha256 = null);
+    IReadOnlyList<string>? ChunkSha256 = null, int? QueueIndex = null, int? QueueTotal = null);
 
 /// <summary>
 /// 桌面端当前反向分享槽位的公开状态快照（none 或 active，附带手机端实时拉取进度统计）。
 /// </summary>
 public sealed record ShareStatus(string State, string? OfferId = null, string? FileName = null,
     long? Size = null, string? Sha256 = null, int? ChunkSize = null,
-    long TransferredBytes = 0, bool IsTransferActive = false, bool IsTransferCompleted = false)
+    long TransferredBytes = 0, bool IsTransferActive = false, bool IsTransferCompleted = false,
+    int? QueueIndex = null, int? QueueTotal = null)
 {
     public static ShareStatus None { get; } = new("none");
 
     public static ShareStatus Active(ShareOffer offer, long transferredBytes = 0, bool isTransferActive = false,
         bool isTransferCompleted = false) =>
         new("active", offer.OfferId, offer.FileName, offer.Size, offer.Sha256, offer.ChunkSize,
-            transferredBytes, isTransferActive, isTransferCompleted);
+            transferredBytes, isTransferActive, isTransferCompleted, offer.QueueIndex, offer.QueueTotal);
 }
 
 /// <summary>
@@ -163,8 +164,9 @@ public sealed class ShareStore : IDisposable
     /// 预扫描目标本地文件（锁外流式计算整文件与逐块 SHA-256 并绑定随机访问句柄），随后原子切换为当前唯一活动分享并退役旧分享。
     /// </summary>
     public Task<ShareStatus> PublishAsync(string selectedFilePath,
-        CancellationToken cancellationToken = default) =>
-        PublishInternalAsync(selectedFilePath, deleteSourceOnRetire: false, cancellationToken);
+        CancellationToken cancellationToken = default,
+        int? queueIndex = null, int? queueTotal = null) =>
+        PublishInternalAsync(selectedFilePath, deleteSourceOnRetire: false, queueIndex, queueTotal, cancellationToken);
 
     /// <summary>
     /// 发布由 <see cref="SharePackageBuilder"/> 生成的受控临时文件，并将该文件所有权移交给当前存储；
@@ -172,15 +174,15 @@ public sealed class ShareStore : IDisposable
     /// </summary>
     public Task<ShareStatus> PublishOwnedTempFileAsync(string ownedTempFilePath,
         CancellationToken cancellationToken = default) =>
-        PublishInternalAsync(ownedTempFilePath, deleteSourceOnRetire: true, cancellationToken);
+        PublishInternalAsync(ownedTempFilePath, deleteSourceOnRetire: true, null, null, cancellationToken);
 
     private async Task<ShareStatus> PublishInternalAsync(string selectedFilePath, bool deleteSourceOnRetire,
-        CancellationToken cancellationToken)
+        int? queueIndex, int? queueTotal, CancellationToken cancellationToken)
     {
         ShareEntry staged;
         try
         {
-            staged = await PrepareAsync(selectedFilePath, deleteSourceOnRetire, cancellationToken);
+            staged = await PrepareAsync(selectedFilePath, deleteSourceOnRetire, queueIndex, queueTotal, cancellationToken);
         }
         catch
         {
@@ -503,7 +505,7 @@ public sealed class ShareStore : IDisposable
     // 锁外文件预备阶段：以允许外部读写删除的共享模式顺序扫描全文，一次遍历同时生成整文件 SHA-256 与各分块 SHA-256 清单；
     // 扫描完成后二次核验文件长度与 LastWriteTimeUtc 未在扫描期间发生漂移，最后打开支持并发定位读取的 RandomAccess 文件句柄。
     private async Task<ShareEntry> PrepareAsync(string selectedFilePath, bool deleteSourceOnRetire,
-        CancellationToken cancellationToken)
+        int? queueIndex, int? queueTotal, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(selectedFilePath))
         {
@@ -575,8 +577,11 @@ public sealed class ShareStore : IDisposable
                 throw InvalidFile();
             }
 
+            var hasValidQueue = queueIndex is int qIdx && queueTotal is int qTot && qTot > 1 && qIdx >= 1 && qIdx <= qTot;
             var offer = new ShareOffer(NewOfferId(), fileName, size,
-                Convert.ToHexStringLower(wholeFileHash.GetHashAndReset()), chunkSize);
+                Convert.ToHexStringLower(wholeFileHash.GetHashAndReset()), chunkSize,
+                QueueIndex: hasValidQueue ? queueIndex : null,
+                QueueTotal: hasValidQueue ? queueTotal : null);
             var detailed = offer with { ChunkSha256 = digestHex.ToArray() };
             var fullPath = Path.GetFullPath(selectedFilePath);
             var handle = File.OpenHandle(fullPath, FileMode.Open, FileAccess.Read,

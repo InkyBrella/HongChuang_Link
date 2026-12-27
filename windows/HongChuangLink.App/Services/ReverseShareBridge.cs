@@ -11,7 +11,9 @@ public sealed record ReverseShareSnapshot(
     int? ChunkSize = null,
     long TransferredBytes = 0,
     bool IsTransferActive = false,
-    bool IsTransferCompleted = false)
+    bool IsTransferCompleted = false,
+    int? QueueIndex = null,
+    int? QueueTotal = null)
 {
     public bool IsActive => string.Equals(State, "active", StringComparison.OrdinalIgnoreCase);
 
@@ -48,10 +50,12 @@ public static class ReverseShareBridge
         DiagnosticsHostService host,
         IReadOnlyList<string> paths,
         IProgress<SharePackageProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? queueIndex = null, int? queueTotal = null)
     {
         ArgumentNullException.ThrowIfNull(host);
-        var status = await host.PublishPathsAsync(paths, progress, cancellationToken).ConfigureAwait(false);
+        var status = await host.PublishPathsAsync(paths, progress, cancellationToken, queueIndex, queueTotal)
+            .ConfigureAwait(false);
         return MapStatus(status);
     }
 
@@ -74,5 +78,7 @@ public static class ReverseShareBridge
             ChunkSize: status.ChunkSize,
             TransferredBytes: status.TransferredBytes,
             IsTransferActive: status.IsTransferActive,
-            IsTransferCompleted: status.IsTransferCompleted);
+            IsTransferCompleted: status.IsTransferCompleted,
+            QueueIndex: status.QueueIndex,
+            QueueTotal: status.QueueTotal);
 }

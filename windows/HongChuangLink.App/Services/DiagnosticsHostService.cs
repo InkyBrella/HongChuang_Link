@@ -431,7 +431,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     }
 
     public async Task<ShareStatus> PublishShareAsync(string selectedFilePath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? queueIndex = null, int? queueTotal = null)
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -441,7 +442,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                 throw new InvalidOperationException("已配对的文件接收宿主未运行，无法发布文件分享。");
             }
 
-            return await _shareStore.PublishAsync(selectedFilePath, cancellationToken);
+            return await _shareStore.PublishAsync(selectedFilePath, cancellationToken, queueIndex, queueTotal);
         }
         finally
         {
@@ -456,7 +457,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public async Task<ShareStatus> PublishPathsAsync(
         IReadOnlyList<string> paths,
         IProgress<SharePackageProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        int? queueIndex = null, int? queueTotal = null)
     {
         ArgumentNullException.ThrowIfNull(paths);
         if (paths.Count == 0)
@@ -467,7 +469,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         // 若仅为单个普通文件，直接走零拷贝单文件分享路径。
         if (SharePackageBuilder.IsSingleRegularFile(paths, out var singleFilePath))
         {
-            return await PublishShareAsync(singleFilePath, cancellationToken);
+            return await PublishShareAsync(singleFilePath, cancellationToken, queueIndex, queueTotal);
         }
 
         ShareStore expectedStore;
