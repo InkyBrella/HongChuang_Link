@@ -271,6 +271,11 @@ public static class ShellContextMenuService
                     continue;
                 }
 
+                if (IsAnyFileLocked(full))
+                {
+                    continue;
+                }
+
                 Directory.Delete(full, recursive: true);
             }
             catch
@@ -278,6 +283,23 @@ public static class ShellContextMenuService
                 // 旧版 DLL 可能仍被运行中的 explorer.exe 占用，下次切换或重启后自动清理。
             }
         }
+    }
+
+    private static bool IsAnyFileLocked(string directory)
+    {
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            try
+            {
+                using var _ = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static void NotifyShellChanged()
