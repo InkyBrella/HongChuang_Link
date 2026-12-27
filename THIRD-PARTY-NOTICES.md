@@ -15,7 +15,7 @@
 | xunit.runner.visualstudio | 3.0.2 | `dotnet test` VSTest 测试发现与执行适配器（仅测试工程） | Apache-2.0 | `windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj` |
 | Microsoft.NET.Test.Sdk | 17.13.0 | .NET 标准测试平台宿主 SDK（仅测试工程） | MIT | `windows/HongChuangLink.Tests/HongChuangLink.Tests.csproj` |
 
-> 说明：`HongChuangLink.Core`、`HongChuangLink.Host` 与 `HongChuangLink.Probe` 均无第三方 NuGet 包引用。
+> 说明：`HongChuangLink.Core`、`HongChuangLink.Host` 与 `HongChuangLink.ShellExt`（`EnableComHosting=true` 原生 COM 外壳扩展）均无任何第三方 NuGet 包直接引用；`HongChuangLink.Probe` 自身无直接 NuGet 包引用，仅通过项目引用 `HongChuangLink.Media` 传递引入 `Vortice.MediaFoundation`。`v0.2.0` 未新增任何外部 NuGet 依赖。
 
 ## 2. Windows 端传递依赖（NuGet）
 
@@ -40,21 +40,27 @@ dotnet list HongChuangLink.slnx package --include-transitive
 
 ## 3. HarmonyOS 端
 
-未引入任何第三方 `ohpm` 包，`harmonyos/oh-package.json5` 与 `harmonyos/entry/oh-package.json5` 的 `dependencies` 均为空。仅调用 HarmonyOS NEXT SDK 提供的系统 Kit 接口，SDK 不随本仓库分发。
+未引入任何第三方 `ohpm` 包（`v0.2.0` 零新增外部依赖）：`harmonyos/oh-package.json5` 的 `dependencies` 为空，`harmonyos/entry/oh-package.json5` 的 `dependencies` 仅包含本仓库自研 C++17 NAPI 原生模块 `libhcl_screen.so` 与 `libhcl_screen_spike.so` 的本地路径引用（`file:./src/main/cpp/types/...`）。仅调用 HarmonyOS NEXT API 26 SDK 提供的系统 Kit 接口，SDK 不随本仓库分发。
 
-## 4. 测试数据
+## 4. 新增操作系统原生 API / Kit 能力边界（非第三方依赖）
+
+`v0.2.0` 新增使用的双端操作系统原生接口均由操作系统或官方 SDK 原生提供，不涉及任何外部第三方库：
+- **Windows 原生**：`user32.dll` `SendInput`（受 UIPI 限制、默认关闭的单向输入注入）、`Shell_NotifyIconW`（纯 Win32 系统托盘与 `TaskbarCreated` 重建）、`HKCU\Software\Classes` 免管理员 COM 外壳扩展与 `HKCU\...\Run` 开机自启、`PipeOptions.CurrentUserOnly` 当前用户命名管道及 `System.IO.Compression.ZipArchive`（`NoCompression`）。
+- **HarmonyOS NEXT API 26 原生**：`@kit.BasicServicesKit`（`batteryInfo` 电量读取）、`@kit.FormKit`（`2×2` 桌面万能服务卡片）、`@kit.CameraKit`（`cameraPicker` 免 `CAMERA` 敏感权限系统拍照直传）、`@kit.SensorServiceKit`（`vibrator` 与普通权限 `ohos.permission.VIBRATE` 线性马达触感反馈）、`@kit.BackgroundTasksKit`（可选默认关闭的 `multiDeviceConnection` 后台保活长时任务）、`@kit.NotificationKit`（`LEVEL_HIGH` 后台实时提醒横幅通知）、`@kit.ArkUI`（`uiMaterial` / `ohos.arkui.UIMaterial.state` 光感玻璃沉浸材质）。
+
+## 5. 测试数据
 
 | 数据 | 来源 | 位置 |
 | --- | --- | --- |
 | 64×64 纯色合成 H.264 Annex B 码流 | 使用 `libx264` 编码生成的合成几何色块测试夹具，不含任何第三方受版权保护的音视频内容 | `windows/HongChuangLink.Tests/H264DecoderTests.cs` |
 
-## 5. 图片资源
+## 6. 图片资源
 
 | 资源 | 位置 | 来源与授权 |
 | --- | --- | --- |
-| 应用图标与启动分层图标 | `harmonyos/AppScope/resources/base/media/`、`harmonyos/entry/src/main/resources/base/media/`、`windows/HongChuangLink.App/Assets/` | 生成并由项目维护者裁切导出适配双端各分辨率规格；不含第三方版权商标或图库素材 |
+| 应用图标、启动分层图标与快捷菜单图标 | `harmonyos/AppScope/resources/base/media/`、`harmonyos/entry/src/main/resources/base/media/`、`windows/HongChuangLink.App/Assets/` | 生成并由项目维护者裁切导出适配双端各分辨率规格（快捷菜单图标对齐 App 内系统符号造型）；不含第三方版权商标或图库素材 |
 
-## 6. 复制或改写的外部代码
+## 7. 复制或改写的外部代码
 
 当前仓库未复制任何第三方开源项目的源代码文件。若后续开发引入改编片段，须在源文件原位置注释来源并在此登记：
 

@@ -41,7 +41,7 @@
 ### 1.3 按设备隔离的上传任务
 - 宿主根据会话令牌解析出调用方 `deviceId`，记录为任务的 `ownerDeviceId` 并写入 `meta.json`。
 - 其他设备访问该任务（查询、写块、完成、取消）一律返回 `404 upload_not_found`，不泄露任务是否存在。
-- “同时只允许一个接收中任务”的限制按设备计算：不同设备可以并发上传；同一设备若已有空闲未满 **30 分钟**的活动接收任务，新任务返回 `409 {"code":"upload_in_progress","activeUploadId":"<旧任务ID>"}`（正在执行锁外哈希校验期间返回 `409 {"code":"upload_busy","activeUploadId":"<任务ID>"}`）；若同设备旧 `receiving` 任务闲置超过 **30 分钟**，新任务自动将旧任务置为 `cancelled`、清理 `data.part` 并接管上传。宿主重启后的 `Recover()` 同样按设备分组，每台设备最多保留一个接收中任务。
+- “同时只允许一个接收中任务”的限制按设备计算：不同设备可以并发上传；同一设备若已有空闲未满 **30 分钟**的活动接收任务，发起新上传（`POST /v1/uploads`）返回 `409 {"code":"upload_in_progress","activeUploadId":"<旧任务ID>"}`（针对该任务并发发起写块、完成或取消时，若其正处于锁外哈希校验/收尾期间则返回 `409 {"code":"upload_busy","activeUploadId":"<任务ID>"}`）；若同设备旧 `receiving` 任务闲置超过 **30 分钟**，新任务自动将旧任务置为 `cancelled`、清理 `data.part` 并接管上传。宿主重启后的 `Recover()` 同样按设备分组，每台设备最多保留一个接收中任务。
 - 设备被撤销或因同一手机重新配对而被替换时，宿主立即清除该设备所有未完成任务的内存记录与磁盘目录；已交付至 `inbox/` 的文件保留。
 - `Recover()` 会清除所有状态（含 `completed`、`cancelled`、`failed`、`receiving`）`updatedAtUtc` 距今超过 **7 天**的任务元数据目录（`uploads/{id}`），不删除 `inbox/` 中用户已收到的文件。
 

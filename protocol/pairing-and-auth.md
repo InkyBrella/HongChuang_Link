@@ -202,7 +202,7 @@ $$\text{Transcript}_{\text{cli}} = \text{UTF8}(\text{"hcl-cli-auth-v1"}) \parall
 
 ### 3.3 `POST /v1/auth/ws-ticket`（续签单次 WebSocket 票据）
 
-在 `sessionToken` 有效期内重连 `/v1/control` 时，可携带 `Authorization: Bearer <sessionToken>` 与可选请求体 `{"clientNonce":"<64 位十六进制>"}` 请求新票据，返回 `200 OK`：
+在 `sessionToken` 有效期内重连 `/v1/control` 时，可携带 `Authorization: Bearer <sessionToken>` 与 JSON 请求体 `{"clientNonce":"<64 位十六进制>"}`（`clientNonce` 字段可选，缺省时传空对象 `{}`）请求新票据，返回 `200 OK`：
 
 ```json
 {
@@ -218,7 +218,7 @@ $$\text{Transcript}_{\text{cli}} = \text{UTF8}(\text{"hcl-cli-auth-v1"}) \parall
 
 - **Windows 端（`%LOCALAPPDATA%\HongChuangLink\`）**：
   - 根 CA 私钥按第 5.2 节的档位存放（TPM 2.0 或 DPAPI）；短期叶证书供 Windows Schannel TLS 1.3 握手加载，并在证书轮换及宿主正常关闭时显式删除临时 CNG 密钥容器。
-  - `devices.json` 仅保存设备元数据与客户端公钥 `ClientPublicKey`，采用“写临时文件 → `Flush(true)` → 原子重命名”持久化；启动时若检测到文件损坏，自动重命名为 `.unreadable-<UTC时间>` 保留现场并告警，绝不静默覆盖。
+  - `devices.json` 仅保存设备元数据与客户端公钥 `publicKeySpki`（Windows 上经当前用户 DPAPI 加密后采用“写临时文件 → `Flush(true)` → 原子重命名”持久化）；若文件损坏不可读，拒绝覆盖并在首次写盘时自动将原文件重命名为 `.unreadable-<UTC时间>` 保留现场并告警。
 - **HarmonyOS 端**：
   - `PairingAsset` 将紧凑机密材料 `{ deviceId, credential, privateKey }`（约 260 字节，远低于 `AssetStoreKit` 单条 1024 字节上限）存入系统受保护的 `AssetStoreKit`（别名 `hongchuang-link-win-dev-<deviceId>`）。
   - 体积较大的公开端点与 `caDer` 证书元数据分离存放于应用沙箱 `${filesDir}/pairing-meta/`，配对记录表与连接偏好由 `DeviceSettingsStore` 经 `runExclusive` 互斥串行队列在首选项 `hongchuang-link-discovery` 中维护。
