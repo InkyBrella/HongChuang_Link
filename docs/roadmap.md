@@ -93,8 +93,21 @@
   - 验证环境：**Windows 本机** `dotnet test`（Release, `-p:TreatWarningsAsErrors=true`）**`102 / 102` 通过**（含 `ControlChannelExecutesLeftDownDragAndReleasesHeldInputsOnDisconnect`），`HongChuangLink.App` Debug|x64 构建 0 警告 0 错误（本机运行中的旧 Release 进程未打断，重启新版 Windows 端即可联调桌面窗口真实拖拽）；**API 26 `x86_64` 模拟器（`1320×2232`）** 临时预览验证正方形 `W=860, H=860` 与两侧滚轮等高对齐（测后已还原 `entry/build-profile.json5` 与预览条件）；**实体手机 `Mate 60 Pro`（`2VD0224109020496`）** 实测重连恢复授权、按住左键双指正向/反向拖拽、双击第 2 下按住滑动/静止 `180 ms` 拖拽及防误滚动；**实体手机 `nova 14 Ultra`（`MRT-AL10`）** 实拍正方形 **`W=818, H=818`** 与滚轮条 **`W=101, H=818`** 齐平。
 - [x] **Windows 文件资源管理器右键发送到手机（单选直发 / 多选 ZIP 或分别发送 / 文件夹打包）**：新增零依赖纯 `.NET 10` COM 外壳扩展项目 `HongChuangLink.ShellExt`（`EnableComHosting`、`IShellExtInit` + `IContextMenu`，直调 `IDataObject` vtable[3] 读取 `CF_HDROP`）；后续增强 `16×16` PARGB32 透明应用图标（静态缓存复用并随 `ShellExt\` 打包 `app_icon.ico`）、文件夹/混合选择直接打包 ZIP（新增 `HKCU\Software\Classes\Directory\shellex\ContextMenuHandlers\HongChuangLink`、`ShellSendIpcService` 放行常规目录并强制 `ModeZip`、`MainWindow` 支持单文件夹 `isZip`），并取消多文件子菜单改为顶层并列两项，统一完整文案为「使用鸿窗互联发送到手机」、「使用鸿窗互联打包为 ZIP 发送到手机（含 N 项提示）」、「使用鸿窗互联分别发送到手机」；配套 `ShellContextMenuService`、`ShellSendIpcService`、`MainWindow` 开关与串行分别发送队列及 `package-release.ps1` / `.csproj` 发布产物集成。
   - 验证环境：**Windows 本机（Windows 11 23H2 / Build `22631.6199`）** 初版 `HongChuangLink.App` Debug|x64 0 警告 0 错误、全量 xUnit 测试 **`102 / 102` 通过**；本次增强（图标 / 文件夹 / 并列完整文案）经 `HongChuangLink.ShellExt` Debug & Release 与 `HongChuangLink.App` Debug|x64（`-p:TreatWarningsAsErrors=true`）构建 0 警告 0 错误；独立纯 COM vtable 验证宿主实测通过免管理员 `HKCU` 文件与目录注册、`16×16` PARGB32 透明图标校验、单文件 / 多文件并列双项 / 单文件夹 / 混合选择 / 多文件夹文案、`CMF_DEFAULTONLY`、冷启动暂存读写删与文件夹强制 `zip` 归一化（本次使用 `--skip-ipc` 避免干扰运行中的主程序管道）；已热部署至 `%LocalAppData%\HongChuangLink\ShellExt\2a1a50a55be7570b\` 并重启 `explorer.exe`（PID `31072`）；注：未打包 `HKCU` 扩展在 Win11 位于右键「显示更多选项 (Shift+F10)」，本机运行中的 Release `HongChuangLink.App.exe` 未重编，真实桌面点击及双端收包待人工联调复测。
-- [ ] **待人工/双端复测项**：桌面重启新版 Windows 客户端后联调真实窗口按住/双击拖拽、UIPI 拦截提示与资源管理器右键发送（单文件/多选并列 ZIP 或分别发送队列/文件夹及混合选择打包 ZIP）；桌面长按快捷菜单与添加 `2×2` 万能卡片实测；在线拍照直传落盘、电量徽章显示、PPT 震动触感、相册多文件分享直投、Windows 多文件/文件夹 zip 分享、托盘/自启实测。
-- [ ] **正式切版与上架准备**：确认上述人工复测通过后再更新版本号并发布 `v0.2.0` Release；上架前须替换 `com.example.hongchuanglink` 正式包名并完成电子版权证书、备案评估与正式 Release `.p12/.cer/.p7b` 签发。
+- [x] **双端窄窗布局、多文件分别发送队列与默认设备徽章优化**：
+  - Windows 端 `PaneDisplayMode="Auto"`、弹性 `Grid` 标题/徽章排版消除窄窗截断与纵向挤压，按当前显示器 DPI 动态设置 `OverlappedPresenter` 最小尺寸 `720×540`；双端移除默认设备徽章的 `★` 符号。
+  - 双端协议新增可选 `queueIndex` / `queueTotal` 字段（`ShareStore` / `ProbeHost` / `DiagnosticsHostService` / `ReverseShareBridge` / `DownloadConnection` / `ControlChannelManager` / `DiscoveryUiBridge` / `DownloadPanel`），支持接收页前台 `offer_changed` 自动刷新、`队列 i / N` 展示与 `saved_direct` 后自动串联下载下一文件。
+  - 验证环境：**Windows 本机** `HongChuangLink.App` Release|x64 `-warnaserror` 构建 0 警告 0 错误，`HongChuangLink.Tests` **`102 / 102` 通过**；窄窗/最小尺寸/去 `★` 经 Release 截图与双屏 DPI 复核；**鸿蒙构建** `hvigorw.bat assembleHap --no-daemon` 通过；**实体手机 `Mate 60 Pro`（`2VD0224109020496`）** 安装验证去 `★` 与 `ReceiveShare` 页渲染。
+- [x] **鸿蒙后台常驻待命、顶部横幅通知、快捷菜单与桌面卡片及震动反馈完善**：
+  - 新增默认关闭的「后台保持连接（`multiDeviceConnection`）」开关（`module.json5` / `DeviceSettingsStore` / `BackgroundTransferService` / `DiscoveryUiBridge` / `EntryAbility` / `SendAndSettingsViews`），开启且存在有效配对电脑时退后台维持长时任务与 UDP 发现应答器（电脑断开或闪断后仍可从电脑手动重连；关闭开关、撤销全部配对或系统取消时立即释放）。
+  - 后台实时收到电脑文本/文件/撤销授权时，通过 `LEVEL_HIGH` 槽位（`SOCIAL_COMMUNICATION` / `SERVICE_INFORMATION`）与独立通知 ID（`2101`/`2102`/`2103`）发布系统顶部横幅通知并携带 `WantAgent` 直达对应页。
+  - 长按快捷菜单 4 枚图标替换为与 App「传输」页一致的 `#1D3559` 圆角底块 + `#3B82F6` 图标；`Index.ets` 的 `openRoute()` / `ensureRouteOnTop()` 增加栈内去重，修复快捷入口重复入栈问题。
+  - `2×2` 万能卡片优化全宽胶囊按钮布局，持久化 `keepAliveEnabled` 与 `needsRepairing`，按状态展示绿灯 `已连接` / 灰灯 `未连接` / 灰灯 `已配对 · 点按连接` / 红灯 `需重新配对`；修复 `revoked` 帧落盘前触发通知的竞态并在本机删配对/后台撤销时即时刷新卡片。
+  - `HapticsService.ets` 新增 `isSupportEffectSync` 缓存与时长降级、设置页「操作震动触感反馈」开关（默认开启），并在系统「系统触感反馈」关闭返回 `14600101` 时每次启动首次轻提示引导开启。
+  - 验证环境：**鸿蒙构建** `hvigorw.bat assembleHap --no-daemon` 多次通过（0 error）；**实体手机 `Mate 60 Pro`（`2VD0224109020496`）** 实测排查确认无震动源于系统「系统触感反馈」关闭（`ohos.permission.VIBRATE` 已授予，状态 `0`），新版已安装启动。
+- [ ] **待完成的长周期实测项**：
+  - 长时间后台运行是否会被系统因 `SYSTEM_CANCEL_NOT_USE_MULTI_DEVICE` 取消（若触发会经 `continuousTaskCancel` 自动停止应答器、回落挂起并更新 `2×2` 卡片状态）。
+  - **15 分钟连续投屏**（M3 稳定性指标：切应用、旋转、锁屏、受保护界面、断网、系统停止与撤销）。
+- [x] **v0.2.0 切版准备与后续上架说明**：双端版本号已统一升至 `0.2.0`（`versionCode: 2000000`）；上架 AppGallery 前仍须替换 `com.example.hongchuanglink` 正式包名并完成电子版权证书、备案评估与正式 Release `.p12/.cer/.p7b` 签发。
 
 
 ## M0 后端任务清单

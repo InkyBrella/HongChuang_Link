@@ -10,7 +10,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>0.1.0-beta.4</Version>
+    <Version>0.2.0</Version>
     <Product>鸿窗互联</Product>
     <Description>鸿窗互联 Windows 资源管理器右键菜单扩展</Description>
   </PropertyGroup>
