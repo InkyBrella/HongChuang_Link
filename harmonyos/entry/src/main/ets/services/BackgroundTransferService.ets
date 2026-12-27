@@ -27,6 +27,9 @@ let activeTransferTasks: number = 0;
 /** 当前正在进行的屏幕共享任务数量。 */
 let activeScreenTasks: number = 0;
 
+/** 是否已开启空闲态多设备后台保活（multiDeviceConnection）。 */
+let multiDeviceKeepAliveActive: boolean = false;
+
 /** 长时任务是否已启动。 */
 let bgRunningStarted: boolean = false;
 
@@ -118,6 +121,7 @@ async function syncBackgroundRunning(context: common.Context, allowStart: boolea
           bgRunningStarted = false;
           activeBgModesKey = '';
           activeNotificationId = transferNotificationId;
+          multiDeviceKeepAliveActive = false;
           hilog.warn(logDomain, logTag, '系统触发长时任务取消回调 reason=%{public}d id=%{public}d',
             typeof info.reason === 'number' ? info.reason : -1,
             typeof info.id === 'number' ? info.id : -1);
@@ -139,6 +143,9 @@ async function syncBackgroundRunning(context: common.Context, allowStart: boolea
   }
   if (activeScreenTasks > 0) {
     modes.push('audioRecording');
+  }
+  if (multiDeviceKeepAliveActive) {
+    modes.push('multiDeviceConnection');
   }
   if (modes.length === 0) {
     if (bgRunningStarted) {
@@ -191,7 +198,8 @@ async function syncBackgroundRunning(context: common.Context, allowStart: boolea
         try {
           await backgroundTaskManager.startBackgroundRunning(context,
             activeScreenTasks > 0 ? backgroundTaskManager.BackgroundMode.AUDIO_RECORDING :
-              backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
+              (activeTransferTasks > 0 ? backgroundTaskManager.BackgroundMode.DATA_TRANSFER :
+                backgroundTaskManager.BackgroundMode.MULTI_DEVICE_CONNECTION), agent);
           bgRunningStarted = true;
           activeBgModesKey = modes.join(',');
         } catch (fallbackError) {
@@ -357,4 +365,130 @@ export async function endScreenKeepAlive(context: common.Context): Promise<void>
     activeScreenTasks -= 1;
   }
   await syncBackgroundRunning(context, false);
+}
+
+/**
+ * 查询多设备后台保活（multiDeviceConnection）长时任务当前是否实际生效。
+ */
+export function isMultiDeviceKeepAliveRunning(): boolean {
+  return multiDeviceKeepAliveActive && bgRunningStarted &&
+    activeBgModesKey.indexOf('multiDeviceConnection') >= 0;
+}
+
+/**
+ * 启停多设备互联后台保活（multiDeviceConnection）：
+ * 仅在用户显式开启开关且存在在线电脑连接时启动（系统将显示可感知的常驻通知），
+ * 关闭开关、断开连接或撤销授权时立即释放。
+ */
+export async function setMultiDeviceKeepAlive(context: common.Context, active: boolean): Promise<void> {
+  if (!active) {
+    if (!multiDeviceKeepAliveActive) {
+      return;
+    }
+    multiDeviceKeepAliveActive = false;
+    await syncBackgroundRunning(context, false);
+    return;
+  }
+  if (isMultiDeviceKeepAliveRunning()) {
+    return;
+  }
+  multiDeviceKeepAliveActive = true;
+  if (!notificationPermissionPrompted) {
+    notificationPermissionPrompted = true;
+    try {
+      await notificationManager.requestEnableNotification(context as common.UIAbilityContext);
+    } catch (_) {
+    }
+  }
+  await syncBackgroundRunning(context, !appInBackground);
+}
+
+/** 后台收到电脑文件分享的独立通知 ID（不与长时任务通知 2026 冲突）。 */
+const incomingFileBannerId: number = 2101;
+
+/** 后台收到电脑文本/链接的独立通知 ID（不与长时任务通知 2026 冲突）。 */
+const incomingMessageBannerId: number = 2102;
+
+/** 后台收到电脑撤销授权/删除配对的独立通知 ID。 */
+const revokedBannerId: number = 2103;
+
+/** 已尝试注册过的横幅通知槽位集合。 */
+const registeredBannerSlots: Set<number> = new Set<number>();
+
+/**
+ * 后台常驻期间收到电脑文本或文件时发布系统顶部横幅通知（LEVEL_HIGH 槽位），
+ * 点击通知直接携带 hcl_quick_action 拉起对应功能页。
+ */
+export async function publishIncomingArrivalBanner(
+  context: common.Context,
+  kind: 'file' | 'message' | 'revoked',
+  title: string,
+  text: string,
+  quickAction: 'ReceiveShare' | 'SendConfirm' | 'Home'
+): Promise<void> {
+  const slotType: notificationManager.SlotType = kind === 'message'
+    ? notificationManager.SlotType.SOCIAL_COMMUNICATION
+    : notificationManager.SlotType.SERVICE_INFORMATION;
+  if (!registeredBannerSlots.has(slotType)) {
+    registeredBannerSlots.add(slotType);
+    try {
+      await notificationManager.addSlot(slotType);
+    } catch (_) {
+    }
+  }
+  try {
+    const setting = await notificationManager.getNotificationSetting();
+    if (setting.notificationEnabled === false || setting.bannerEnabled === false) {
+      hilog.warn(logDomain, logTag, '系统通知或横幅权限未开启，后台提醒可能无法弹出 notification=%{public}s banner=%{public}s',
+        String(setting.notificationEnabled), String(setting.bannerEnabled));
+    }
+  } catch (_) {
+  }
+  let agent: WantAgent | undefined = undefined;
+  try {
+    const abilityCtx: common.UIAbilityContext = context as common.UIAbilityContext;
+    const resolvedBundleName: string =
+      abilityCtx.abilityInfo !== undefined && abilityCtx.abilityInfo.bundleName.length > 0
+        ? abilityCtx.abilityInfo.bundleName
+        : context.applicationInfo.name;
+    const resolvedAbilityName: string =
+      abilityCtx.abilityInfo !== undefined && abilityCtx.abilityInfo.name.length > 0
+        ? abilityCtx.abilityInfo.name
+        : 'EntryAbility';
+    const info: wantAgent.WantAgentInfo = {
+      wants: [{
+        bundleName: resolvedBundleName,
+        abilityName: resolvedAbilityName,
+        parameters: {
+          'hcl_quick_action': quickAction
+        }
+      }],
+      actionType: wantAgent.OperationType.START_ABILITY,
+      requestCode: kind === 'file' ? incomingFileBannerId : (kind === 'message' ? incomingMessageBannerId : revokedBannerId),
+      actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    };
+    agent = await wantAgent.getWantAgent(info);
+  } catch (_) {
+    agent = undefined;
+  }
+  const request: notificationManager.NotificationRequest = {
+    id: kind === 'file' ? incomingFileBannerId : (kind === 'message' ? incomingMessageBannerId : revokedBannerId),
+    notificationSlotType: slotType,
+    tapDismissed: true,
+    isAlertOnce: false,
+    wantAgent: agent,
+    content: {
+      notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+      normal: {
+        title: title,
+        text: text
+      }
+    }
+  };
+  try {
+    await notificationManager.publish(request);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    hilog.warn(logDomain, logTag, '发布后台顶部横幅通知失败 kind=%{public}s: %{public}s', kind, msg);
+  }
 }

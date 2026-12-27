@@ -17,6 +17,7 @@ import {
   beginTransferKeepAlive,
   endTransferKeepAlive,
   isAbilityInBackground,
+  isMultiDeviceKeepAliveRunning,
   registerContinuousTaskCancelHandler,
   updateTransferKeepAliveProgress
 } from '../services/BackgroundTransferService';
@@ -774,7 +775,7 @@ export async function receiveDownload(context: common.Context, draft: DownloadDr
   } finally {
     controlChannelManager().endActiveTransfer();
     await endTransferKeepAlive(context);
-    if (isAbilityInBackground() && !controlChannelManager().hasActiveTransfer()) {
+    if (isAbilityInBackground() && !controlChannelManager().hasActiveTransfer() && !isMultiDeviceKeepAliveRunning()) {
       controlChannelManager().suspendForBackground();
     }
   }

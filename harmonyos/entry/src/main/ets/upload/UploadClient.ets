@@ -13,6 +13,7 @@ import {
   beginTransferKeepAlive,
   endTransferKeepAlive,
   isAbilityInBackground,
+  isMultiDeviceKeepAliveRunning,
   registerContinuousTaskCancelHandler,
   updateTransferKeepAliveProgress
 } from '../services/BackgroundTransferService';
@@ -620,7 +621,7 @@ export async function sendUpload(draft: UploadDraft, progress: (committedOffset:
     if (context !== undefined) {
       await endTransferKeepAlive(context);
     }
-    if (isAbilityInBackground() && !controlChannelManager().hasActiveTransfer()) {
+    if (isAbilityInBackground() && !controlChannelManager().hasActiveTransfer() && !isMultiDeviceKeepAliveRunning()) {
       controlChannelManager().suspendForBackground();
     }
   }

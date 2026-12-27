@@ -58,6 +58,7 @@ import {
   unsubscribeWindowFocusActive
 } from '../services/SystemShareBridge';
 import { capturePhotoForUpload } from '../services/CameraShareService';
+import { peekBackgroundKeepAliveEnabled } from '../discovery/DeviceSettingsStore';
 import { syncWidgetCards } from '../services/FormSyncService';
 import {
   ActionModalPrompt,
@@ -122,6 +123,7 @@ struct Index {
     needsRepairing: false
   };
   @State private loadingPairing: boolean = false;
+  private refreshPairingPending: boolean = false;
   @State private pendingMessageCount: number = 0;
   @State private inboundMessages: InboundComputerMessage[] = [];
   @State private sentMessages: SentComputerMessage[] = [];
@@ -307,7 +309,7 @@ struct Index {
     this.clearClipboardCountdownTimer();
     this.clearActionModalTimer();
     unsubscribeWindowFocusActive(this.windowFocusHandler);
-    stopDiscoveryResponder();
+    stopDiscoveryResponder(true);
   }
 
   private currentTopRoute(): string {
@@ -368,12 +370,7 @@ struct Index {
       this.goManageDevicesTab();
       return;
     }
-    const top = this.currentTopRoute();
-    if (top === target) {
-      this.navStack.replacePathByName(target, '', false);
-    } else {
-      this.navStack.pushPathByName(target, '');
-    }
+    this.openRoute(target);
   }
 
   private startActionModalCountdown(): void {
@@ -480,6 +477,7 @@ struct Index {
 
   private async refreshSavedPairing(): Promise<void> {
     if (this.loadingPairing) {
+      this.refreshPairingPending = true;
       return;
     }
     this.loadingPairing = true;
@@ -492,7 +490,9 @@ struct Index {
           ctx,
           this.hasActiveTargetPairing(),
           this.pairedComputerName(),
-          this.targetComputer.isOnline
+          this.targetComputer.isOnline,
+          peekBackgroundKeepAliveEnabled(),
+          this.targetComputer.needsRepairing
         ).catch(() => {
         });
       }
@@ -500,6 +500,10 @@ struct Index {
       this.savedPairing = undefined;
     } finally {
       this.loadingPairing = false;
+      if (this.refreshPairingPending) {
+        this.refreshPairingPending = false;
+        this.refreshSavedPairing();
+      }
     }
   }
 
@@ -659,11 +663,17 @@ struct Index {
       this.selectTab(2);
       return;
     }
-    if (route === 'ScanConfirm') {
-      this.navStack.pushPathByName('QrPair', '');
+    const target: string = route === 'ScanConfirm' ? 'QrPair' : route;
+    const names = this.navStack.getAllPathName();
+    const top = names.length > 0 ? names[names.length - 1] : '';
+    if (top === target) {
       return;
     }
-    this.navStack.pushPathByName(route, '');
+    if (names.indexOf(target) >= 0) {
+      this.navStack.popToName(target);
+      return;
+    }
+    this.navStack.pushPathByName(target, '');
   }
 
   private async handlePasteSuccess(): Promise<void> {
@@ -775,11 +785,14 @@ struct Index {
     return uris;
   }
 
-  /** 确保目标路由位于栈顶；已在栈顶时重建一次，以便上传面板重新同步模块级待发队列。 */
+  /** 确保目标路由位于栈顶；已在栈内时先 pop 到目标再重建，以便上传面板重新同步模块级待发队列且不产生重复实例。 */
   private ensureRouteOnTop(route: string): void {
     const names = this.navStack.getAllPathName();
     const top = names.length > 0 ? names[names.length - 1] : '';
     if (top === route) {
+      this.navStack.replacePathByName(route, '', false);
+    } else if (names.indexOf(route) >= 0) {
+      this.navStack.popToName(route);
       this.navStack.replacePathByName(route, '', false);
     } else {
       this.navStack.pushPathByName(route, '');

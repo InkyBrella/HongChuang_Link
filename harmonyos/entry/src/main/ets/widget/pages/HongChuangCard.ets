@@ -9,6 +9,7 @@ const widgetCardStorage = new LocalStorage();
 struct HongChuangCard {
   @LocalStorageProp('computerName') computerName: string = '鸿窗互联';
   @LocalStorageProp('isOnline') isOnline: boolean = false;
+  @LocalStorageProp('needsRepairing') needsRepairing: boolean = false;
   @LocalStorageProp('statusLabel') statusLabel: string = '轻点进入应用';
 
   private jumpAction(action: string): void {
@@ -22,66 +23,77 @@ struct HongChuangCard {
   }
 
   build() {
-    Column({ space: 10 }) {
-      // 顶部：应用图标 + 状态圆点
-      Row({ space: 8 }) {
+    Column({ space: 6 }) {
+      // 顶部：小图标 + 连接状态
+      Row({ space: 6 }) {
         Image($r('app.media.app_icon'))
-          .width(26)
-          .height(26)
-          .borderRadius(7)
+          .width(20)
+          .height(20)
+          .borderRadius(5)
           .objectFit(ImageFit.Contain)
-        Column({ space: 1 }) {
-          Text(this.computerName)
-            .fontSize(13)
-            .fontWeight(FontWeight.Bold)
-            .fontColor('#F1F5F9')
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Row({ space: 4 }) {
-            Circle()
-              .width(6)
-              .height(6)
-              .fill(this.isOnline ? '#4ADE80' : '#94A3B8')
-            Text(this.statusLabel)
-              .fontSize(10)
-              .fontColor('#CBD5E1')
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
+        Circle()
+          .width(7)
+          .height(7)
+          .fill(this.needsRepairing ? '#F87171' : (this.isOnline ? '#4ADE80' : '#94A3B8'))
+        Text(this.statusLabel)
+          .fontSize(10)
+          .fontColor(this.needsRepairing ? '#FCA5A5' : (this.isOnline ? '#F1F5F9' : '#CBD5E1'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
       .onClick(() => this.jumpAction('Home'))
 
+      // 全宽显示默认电脑名称，避免在 2×2 卡片中被截断
+      Text(this.computerName)
+        .width('100%')
+        .fontSize(12)
+        .fontWeight(FontWeight.Bold)
+        .fontColor('#F1F5F9')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .onClick(() => this.jumpAction('Home'))
+
       Blank()
 
-      // 底部：两个高频一键直达胶囊按钮
-      Row({ space: 8 }) {
-        Button('发文件', { type: ButtonType.Capsule })
-          .layoutWeight(1)
-          .height(34)
+      // 底部：两行全宽胶囊直达按钮，避开 Button 默认大内边距导致的文字省略
+      Row() {
+        Text('发送文件')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor('#FFFFFF')
-          .backgroundColor('#0A59F7')
-          .onClick(() => this.jumpAction('SendFile'))
-        Button('PPT遥控', { type: ButtonType.Capsule })
-          .layoutWeight(1)
-          .height(34)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .width('100%')
+      .height(30)
+      .borderRadius(999)
+      .backgroundColor('#0A59F7')
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => this.jumpAction('SendFile'))
+
+      Row() {
+        Text('PPT 遥控')
           .fontSize(12)
           .fontWeight(FontWeight.Medium)
           .fontColor('#E2E8F0')
-          .backgroundColor('#33FFFFFF')
-          .onClick(() => this.jumpAction('RemoteControl'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       .width('100%')
+      .height(30)
+      .borderRadius(999)
+      .backgroundColor('#2BFFFFFF')
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => this.jumpAction('RemoteControl'))
     }
     .width('100%')
     .height('100%')
-    .padding(14)
+    .padding(12)
     .linearGradient({
       angle: 155,
       colors: [

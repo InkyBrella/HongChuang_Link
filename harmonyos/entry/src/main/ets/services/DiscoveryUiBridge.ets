@@ -17,11 +17,14 @@ import {
   loadAutoCopyForegroundText,
   loadAutoScanEnabled,
   loadAutoSendClipboardOnForeground,
+  loadBackgroundKeepAliveEnabled,
+  loadHapticsEnabled,
   loadLastPasteboardChangeCount,
   loadOrCreateClientInstanceId,
   loadPairedComputerRecords,
   PairedComputerRecord,
   peekAutoCopyForegroundText,
+  peekBackgroundKeepAliveEnabled,
   peekLastSelfWrittenPasteboardText,
   recordSelfWrittenPasteboard,
   removePairedComputerRecord,
@@ -30,6 +33,8 @@ import {
   saveAutoCopyForegroundText,
   saveAutoScanEnabled,
   saveAutoSendClipboardOnForeground,
+  saveBackgroundKeepAliveEnabled,
+  saveHapticsEnabled,
   saveLastPasteboardChangeCount,
   setDefaultPairedComputer
 } from '../discovery/DeviceSettingsStore';
@@ -63,7 +68,15 @@ import {
 } from '../messages/MessageClient';
 import { loadPairingSummary, loadStoredPairingByDevice, removeStoredPairingByDevice } from '../pairing/PairingAsset';
 import { pairedTransferRequest } from '../pairing/PairingConnection';
-import { isAbilityInBackground } from './BackgroundTransferService';
+import {
+  isAbilityInBackground,
+  isMultiDeviceKeepAliveRunning,
+  publishIncomingArrivalBanner,
+  registerContinuousTaskCancelHandler,
+  setMultiDeviceKeepAlive
+} from './BackgroundTransferService';
+import { syncWidgetCards } from './FormSyncService';
+import { registerHapticSystemDisabledHandler } from './HapticsService';
 
 export type AutoConnectMode = 'never' | 'defaultOnly' | 'allPaired';
 export { AppThemeMode };
@@ -504,7 +517,14 @@ export async function syncDiscoveryResponder(context: common.Context): Promise<v
   await syncPhoneDiscoveryResponder(autoScanEnabled, knownIps, clientId, pairedServerIds);
 }
 
-export function stopDiscoveryResponder(): void {
+export function shouldKeepBackgroundReachable(): boolean {
+  return peekBackgroundKeepAliveEnabled() && isMultiDeviceKeepAliveRunning();
+}
+
+export function stopDiscoveryResponder(force: boolean = false): void {
+  if (!force && shouldKeepBackgroundReachable()) {
+    return;
+  }
   stopPhoneDiscoveryResponder();
 }
 
@@ -937,6 +957,7 @@ export async function removePairedComputer(context: common.Context,
     await resetDeviceEventSync(context, deviceId).catch(() => {});
     const remaining = await loadPairedComputerRecords(context).catch((): PairedComputerRecord[] => []);
     syncCachedPairedSets(remaining);
+    syncWidgetCardsFromBridge(context);
   } catch (_) {
     return { success: false, statusText: '删除配对时出现异常，请稍后重试。', isError: true };
   }
@@ -1010,11 +1031,60 @@ export async function syncAutoConnect(context: common.Context): Promise<void> {
   await controlChannelManager().applyAutoConnectPolicy(context);
 }
 
+function syncWidgetCardsFromBridge(context: common.Context | undefined): void {
+  if (context === undefined) {
+    return;
+  }
+  resolvePrimaryTargetComputer(context).then((target: TargetComputerSummary) => {
+    syncWidgetCards(
+      context,
+      target.hasPairing,
+      target.deviceName,
+      target.isOnline,
+      peekBackgroundKeepAliveEnabled(),
+      target.needsRepairing
+    ).catch(() => {
+    });
+  }).catch(() => {
+  });
+}
+
+function applyMultiDeviceKeepAliveDecision(context: common.Context, shouldKeepAlive: boolean): void {
+  setMultiDeviceKeepAlive(context, shouldKeepAlive).then(() => {
+    if (!shouldKeepAlive && isAbilityInBackground()) {
+      stopPhoneDiscoveryResponder();
+    }
+  }).catch(() => {
+  });
+}
+
+function syncMultiDeviceKeepAliveState(context: common.Context | undefined): void {
+  if (context === undefined) {
+    return;
+  }
+  if (!peekBackgroundKeepAliveEnabled()) {
+    applyMultiDeviceKeepAliveDecision(context, false);
+    return;
+  }
+  loadPairedComputerRecords(context).then((records: PairedComputerRecord[]) => {
+    const hasUsablePairing = records.some((record: PairedComputerRecord) => record.needsRepairing !== true);
+    const shouldKeepAlive = peekBackgroundKeepAliveEnabled() &&
+      (hasUsablePairing || controlChannelManager().hasAnyOnline());
+    applyMultiDeviceKeepAliveDecision(context, shouldKeepAlive);
+  }).catch(() => {
+    applyMultiDeviceKeepAliveDecision(context,
+      peekBackgroundKeepAliveEnabled() && controlChannelManager().hasAnyOnline());
+  });
+}
+
 export function suspendControlForBackground(): void {
   clearFocusRetryTimer();
   awaitingOnlineForForegroundClipboard = false;
   dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
   dismissActionModalPrompt();
+  if (shouldKeepBackgroundReachable()) {
+    return;
+  }
   controlChannelManager().suspendForBackground();
 }
 
@@ -1023,9 +1093,42 @@ export async function resumeControlOnForeground(context: common.Context): Promis
   awaitingOnlineForForegroundClipboard = true;
   loadAutoCopyForegroundText(context).catch(() => {
   });
+  await loadBackgroundKeepAliveEnabled(context).catch(() => false);
   ensureClipboardOnlineHookBound();
   await controlChannelManager().resumeOnForeground(context);
+  syncMultiDeviceKeepAliveState(context);
+  syncWidgetCardsFromBridge(context);
   scheduleForegroundClipboardCheck(context);
+}
+
+export async function loadBackgroundKeepAliveSetting(context: common.Context): Promise<boolean> {
+  cachedAppContext = context;
+  try {
+    return await loadBackgroundKeepAliveEnabled(context);
+  } catch (_) {
+    return false;
+  }
+}
+
+export async function saveBackgroundKeepAliveSetting(context: common.Context, enabled: boolean): Promise<void> {
+  cachedAppContext = context;
+  await saveBackgroundKeepAliveEnabled(context, enabled);
+  syncMultiDeviceKeepAliveState(context);
+  syncWidgetCardsFromBridge(context);
+}
+
+export async function loadHapticsSetting(context: common.Context): Promise<boolean> {
+  cachedAppContext = context;
+  try {
+    return await loadHapticsEnabled(context);
+  } catch (_) {
+    return true;
+  }
+}
+
+export async function saveHapticsSetting(context: common.Context, enabled: boolean): Promise<void> {
+  cachedAppContext = context;
+  await saveHapticsEnabled(context, enabled);
 }
 
 export function scheduleForegroundClipboardCheck(context: common.Context): void {
@@ -1284,6 +1387,19 @@ async function handleInboundMessageArrival(msg: InboundComputerMessage, isRealti
       confirmLabel: '查看消息',
       targetRoute: 'SendConfirm'
     });
+  } else if (isRealtime && isAbilityInBackground()) {
+    const peerLabel: string = msg.deviceName.length > 0 ? msg.deviceName : '已配对电脑';
+    if (cachedAppContext !== undefined) {
+      publishIncomingArrivalBanner(
+        cachedAppContext,
+        'message',
+        peerLabel + ' 发来' + kindLabel,
+        preview.length > 0 ? preview : '点按查看收到的' + kindLabel,
+        'SendConfirm'
+      ).catch(() => {
+      });
+    }
+    dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '：' + preview);
   } else {
     dispatchConnectionNotice('online_manual', '电脑发来' + kindLabel + '：' + preview);
   }
@@ -1304,22 +1420,54 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
     handleInboundMessageArrival(msg, isRealtime).catch(() => {
     });
   });
+  registerHapticSystemDisabledHandler(() => {
+    dispatchClipboardToast('未触发震动：请前往系统「设置 → 声音和振动」开启「系统触感反馈」');
+  });
+  registerContinuousTaskCancelHandler(() => {
+    if (isAbilityInBackground() && !controlChannelManager().hasActiveTransfer()) {
+      stopPhoneDiscoveryResponder();
+      controlChannelManager().suspendForBackground();
+      syncWidgetCardsFromBridge(cachedAppContext);
+    }
+  });
   const manager = controlChannelManager();
   manager.onOnlineChanged((_deviceId: string, _online: boolean) => {
+    syncMultiDeviceKeepAliveState(cachedAppContext);
+    syncWidgetCardsFromBridge(cachedAppContext);
     notifyControlEvents();
   });
   manager.onOfferChanged((notice: ControlOfferNotice) => {
     if (notice.active && notice.fileName.length > 0) {
+      const hasQueue = notice.queueTotal !== undefined && notice.queueTotal > 1 &&
+        notice.queueIndex !== undefined && notice.queueIndex > 0;
+      const modalTitle = hasQueue
+        ? `电脑端发送文件（${notice.queueIndex}/${notice.queueTotal}）：「${notice.fileName}」`
+        : '电脑端分享了文件：「' + notice.fileName + '」';
       if (!isAbilityInBackground()) {
         dispatchActionModalPrompt({
           visible: true,
-          title: '电脑端分享了文件：「' + notice.fileName + '」',
-          detail: '是否立即前往文件接收页面查看并下载？',
+          title: modalTitle,
+          detail: hasQueue
+            ? `共 ${notice.queueTotal} 个文件，是否立即前往文件接收页面连续接收？`
+            : '是否立即前往文件接收页面查看并下载？',
           confirmLabel: '前往接收',
           targetRoute: 'ReceiveShare'
         });
       } else {
-        dispatchConnectionNotice('online_manual', '电脑端已分享文件「' + notice.fileName + '」，请前往「传输」接收');
+        if (cachedAppContext !== undefined) {
+          publishIncomingArrivalBanner(
+            cachedAppContext,
+            'file',
+            hasQueue ? `鸿窗互联 · 文件 ${notice.queueIndex}/${notice.queueTotal}` : '鸿窗互联 · 收到电脑文件',
+            `${notice.fileName}（点按前往接收）`,
+            'ReceiveShare'
+          ).catch(() => {
+          });
+        }
+        dispatchConnectionNotice('online_manual',
+          hasQueue
+            ? `电脑端正在发送第 ${notice.queueIndex}/${notice.queueTotal} 个文件「${notice.fileName}」`
+            : '电脑端已分享文件「' + notice.fileName + '」，请前往「传输」接收');
       }
     }
     notifyControlEvents();
@@ -1330,6 +1478,18 @@ export function subscribeControlEvents(onStateChanged: () => void): void {
   manager.onRevoked((_deviceId: string) => {
     cachedPairedServerIds.clear();
     cachedPairedEndpoints.clear();
+    syncMultiDeviceKeepAliveState(cachedAppContext);
+    syncWidgetCardsFromBridge(cachedAppContext);
+    if (isAbilityInBackground() && cachedAppContext !== undefined) {
+      publishIncomingArrivalBanner(
+        cachedAppContext,
+        'revoked',
+        '鸿窗互联 · 授权已失效',
+        '电脑已删除配对或撤销授权，点按重新配对。',
+        'Home'
+      ).catch(() => {
+      });
+    }
     notifyControlEvents();
   });
 }

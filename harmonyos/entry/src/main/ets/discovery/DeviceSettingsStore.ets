@@ -46,6 +46,8 @@ const pairedComputersKey = 'paired-computers-json-v1';
 const maxRecordsJsonLength = 60000;
 const clientInstanceIdKey = 'local-client-instance-id-v1';
 const autoCopyForegroundTextKey = 'auto-copy-foreground-text-v1';
+const backgroundKeepAliveKey = 'background-keep-alive-enabled-v1';
+const hapticsEnabledKey = 'haptics-enabled-v1';
 const autoSendClipboardKey = 'auto-send-clipboard-on-foreground-v1';
 const lastPasteboardChangeCountKey = 'last-pasteboard-change-count-v1';
 const appThemeModeKey = 'app-theme-mode-v1';
@@ -58,6 +60,10 @@ let lastSelfWrittenPasteboardCount: number = -1;
 let cachedClientInstanceId: string = '';
 let cachedAutoCopyForegroundText: boolean = false;
 let cachedAutoCopyLoaded: boolean = false;
+let cachedBackgroundKeepAlive: boolean = false;
+let cachedBackgroundKeepAliveLoaded: boolean = false;
+let cachedHapticsEnabled: boolean = true;
+let cachedHapticsLoaded: boolean = false;
 let storeMutex: Promise<void> = Promise.resolve();
 
 function runExclusive<T>(work: () => Promise<T>): Promise<T> {
@@ -219,6 +225,56 @@ export async function saveAutoCopyForegroundText(context: common.Context, enable
   await store.flush();
   cachedAutoCopyForegroundText = enabled;
   cachedAutoCopyLoaded = true;
+}
+
+export async function loadBackgroundKeepAliveEnabled(context: common.Context): Promise<boolean> {
+  const store = await openStore(context);
+  const value = await store.get(backgroundKeepAliveKey, false);
+  const enabled: boolean = value === true;
+  cachedBackgroundKeepAlive = enabled;
+  cachedBackgroundKeepAliveLoaded = true;
+  return enabled;
+}
+
+export async function saveBackgroundKeepAliveEnabled(context: common.Context, enabled: boolean): Promise<void> {
+  const store = await openStore(context);
+  await store.put(backgroundKeepAliveKey, enabled);
+  await store.flush();
+  cachedBackgroundKeepAlive = enabled;
+  cachedBackgroundKeepAliveLoaded = true;
+}
+
+export function peekBackgroundKeepAliveEnabled(): boolean {
+  return cachedBackgroundKeepAlive;
+}
+
+export function isBackgroundKeepAliveLoaded(): boolean {
+  return cachedBackgroundKeepAliveLoaded;
+}
+
+export async function loadHapticsEnabled(context: common.Context): Promise<boolean> {
+  const store = await openStore(context);
+  const value = await store.get(hapticsEnabledKey, true);
+  const enabled: boolean = value !== false;
+  cachedHapticsEnabled = enabled;
+  cachedHapticsLoaded = true;
+  return enabled;
+}
+
+export async function saveHapticsEnabled(context: common.Context, enabled: boolean): Promise<void> {
+  const store = await openStore(context);
+  await store.put(hapticsEnabledKey, enabled);
+  await store.flush();
+  cachedHapticsEnabled = enabled;
+  cachedHapticsLoaded = true;
+}
+
+export function peekHapticsEnabled(): boolean {
+  return cachedHapticsEnabled;
+}
+
+export function isHapticsLoaded(): boolean {
+  return cachedHapticsLoaded;
 }
 
 export function peekAutoCopyForegroundText(): boolean {

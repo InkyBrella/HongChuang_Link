@@ -7,7 +7,12 @@ import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { setPairingFilesDir } from '../pairing/PairingAsset';
-import { applyAppThemeMode, loadAppThemeMode } from '../discovery/DeviceSettingsStore';
+import {
+  applyAppThemeMode,
+  loadAppThemeMode,
+  loadBackgroundKeepAliveEnabled,
+  loadHapticsEnabled
+} from '../discovery/DeviceSettingsStore';
 import { setAbilityInBackground } from '../services/BackgroundTransferService';
 import { stopDiscoveryResponder, suspendControlForBackground } from '../services/DiscoveryUiBridge';
 import {
@@ -41,6 +46,8 @@ export default class EntryAbility extends UIAbility {
     loadAppThemeMode(this.context).then((mode) => {
       applyAppThemeMode(this.context, mode);
     }).catch(() => {});
+    loadBackgroundKeepAliveEnabled(this.context).catch(() => {});
+    loadHapticsEnabled(this.context).catch(() => {});
     captureQuickActionWant(want);
     captureIncomingShareWant(want).catch(() => {});
   }

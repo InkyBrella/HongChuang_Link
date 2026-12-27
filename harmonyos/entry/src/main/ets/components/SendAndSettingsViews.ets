@@ -9,13 +9,17 @@ import { pillGlass } from './ImmersiveGlass';
 import {
   AppThemeMode,
   AutoConnectMode,
+  loadBackgroundKeepAliveSetting,
   loadDiscoveryPreferences,
   loadForegroundAutoCopySetting,
   loadForegroundAutoSendClipboardSetting,
+  loadHapticsSetting,
   loadThemePreference,
+  saveBackgroundKeepAliveSetting,
   saveDiscoveryPreferences,
   saveForegroundAutoCopySetting,
   saveForegroundAutoSendClipboardSetting,
+  saveHapticsSetting,
   saveThemePreference
 } from '../services/DiscoveryUiBridge';
 
@@ -316,6 +320,8 @@ export struct SettingsPrivacyView {
   @State private themeMode: AppThemeMode = 'system';
   @State private autoScanEnabled: boolean = true;
   @State private autoConnectMode: string = 'defaultOnly';
+  @State private backgroundKeepAlive: boolean = false;
+  @State private hapticsEnabled: boolean = true;
   @State private autoConnectOptions: AutoConnectOption[] = [];
   @State private discoveryStatus: string = '';
   @State private discoveryFailed: boolean = false;
@@ -378,6 +384,8 @@ export struct SettingsPrivacyView {
     const prefs = await loadDiscoveryPreferences(context);
     this.autoScanEnabled = prefs.autoScanEnabled;
     this.autoConnectMode = prefs.autoConnectMode;
+    this.backgroundKeepAlive = await loadBackgroundKeepAliveSetting(context);
+    this.hapticsEnabled = await loadHapticsSetting(context);
     this.autoCopyForegroundText = await loadForegroundAutoCopySetting(context);
     this.autoSendForegroundClipboard = await loadForegroundAutoSendClipboardSetting(context);
   }
@@ -436,6 +444,38 @@ export struct SettingsPrivacyView {
       this.autoCopyStatus = '';
       this.autoCopyStatusTimer = -1;
     }, 3500);
+  }
+
+  private async persistHapticsEnabled(enabled: boolean): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      await saveHapticsSetting(context, enabled);
+    } catch (_) {
+      this.hapticsEnabled = !enabled;
+      this.getUIContext().getPromptAction().showToast({ message: '保存震动触感设置失败，请稍后重试。', duration: 2000 });
+    }
+  }
+
+  private async persistBackgroundKeepAlive(enabled: boolean): Promise<void> {
+    const context = this.hostContext();
+    if (context === undefined) {
+      return;
+    }
+    try {
+      await saveBackgroundKeepAliveSetting(context, enabled);
+      this.discoveryStatus = enabled
+        ? '已开启后台保持连接：退回桌面将显示常驻通知并保持在线/可被电脑重连。'
+        : '已关闭后台保持连接：退回桌面将自动断开控制连接。';
+      this.discoveryFailed = false;
+    } catch (_) {
+      this.backgroundKeepAlive = !enabled;
+      this.discoveryStatus = '保存后台保持连接设置失败，请稍后重试。';
+      this.discoveryFailed = true;
+    }
+    this.scheduleDiscoveryStatusClear();
   }
 
   private async persist(autoScanEnabled: boolean, mode: string): Promise<void> {
@@ -608,6 +648,31 @@ export struct SettingsPrivacyView {
         }
         .width('100%')
 
+        Row() {
+          Column({ space: 2 }) {
+            Text('后台保持连接')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .width('100%')
+            Text('默认关闭。开启后退回桌面仍维持在线与可被电脑重连（断开后仍待命并显示常驻通知，关闭开关或撤销全部配对后停止）。')
+              .fontSize(11)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.backgroundKeepAlive })
+            .id('background-keep-alive-toggle')
+            .onChange((isOn: boolean) => {
+              if (this.backgroundKeepAlive === isOn) {
+                return;
+              }
+              this.backgroundKeepAlive = isOn;
+              this.persistBackgroundKeepAlive(isOn);
+            })
+        }
+        .width('100%')
+
         Text(this.discoveryStatus.length > 0
           ? this.discoveryStatus
           : '仅默认连接设备：仅当默认连接设备在线时自动连接。')
@@ -685,6 +750,45 @@ export struct SettingsPrivacyView {
             .fontColor(this.autoCopyFailed ? $r('app.color.status_danger_fg') : $r('app.color.text_secondary'))
             .width('100%')
         }
+      }
+      .width('100%')
+      .padding(18)
+      .borderRadius(22)
+      .backgroundColor($r('app.color.card_bg'))
+      .border({ width: 0.8, color: $r('app.color.card_border') })
+      .shadow({ radius: 14, color: $r('app.color.card_shadow'), offsetX: 0, offsetY: 4 })
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: 10 }) {
+        Text('触感反馈')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .width('100%')
+        Row() {
+          Column({ space: 2 }) {
+            Text('操作震动触感反馈')
+              .fontSize(14)
+              .fontColor($r('app.color.text_primary'))
+              .width('100%')
+            Text('默认开启。用于 PPT 翻页、触控板点击与滚轮刻度；需同时开启系统「设置 → 声音和振动 → 系统触感反馈」。')
+              .fontSize(11)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.hapticsEnabled })
+            .id('haptics-enabled-toggle')
+            .onChange((isOn: boolean) => {
+              if (this.hapticsEnabled === isOn) {
+                return;
+              }
+              this.hapticsEnabled = isOn;
+              this.persistHapticsEnabled(isOn);
+            })
+        }
+        .width('100%')
       }
       .width('100%')
       .padding(18)

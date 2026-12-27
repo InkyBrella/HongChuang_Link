@@ -12,12 +12,15 @@ const keyFormIds: string = 'active-form-ids';
 const keyComputerName: string = 'card-computer-name';
 const keyIsOnline: string = 'card-is-online';
 const keyHasPairing: string = 'card-has-pairing';
+const keyKeepAliveEnabled: string = 'card-keep-alive-enabled';
+const keyNeedsRepairing: string = 'card-needs-repairing';
 
 export interface WidgetCardState {
   hasPairing: boolean;
   computerName: string;
   isOnline: boolean;
   statusLabel: string;
+  needsRepairing?: boolean;
 }
 
 export function buildCardBindingData(state: WidgetCardState): formBindingData.FormBindingData {
@@ -25,16 +28,28 @@ export function buildCardBindingData(state: WidgetCardState): formBindingData.Fo
     'hasPairing': state.hasPairing,
     'computerName': state.computerName.length > 0 ? state.computerName : '鸿窗互联',
     'isOnline': state.isOnline,
-    'statusLabel': state.statusLabel
+    'statusLabel': state.statusLabel,
+    'needsRepairing': state.needsRepairing === true
   };
   return formBindingData.createFormBindingData(payload);
 }
 
-function makeStatusLabel(hasPairing: boolean, isOnline: boolean): string {
+function makeStatusLabel(
+  hasPairing: boolean,
+  isOnline: boolean,
+  keepAliveEnabled: boolean,
+  needsRepairing: boolean
+): string {
   if (!hasPairing) {
     return '尚未配对电脑';
   }
-  return isOnline ? '已互联 · 在线' : '离线 · 点按进入';
+  if (needsRepairing) {
+    return '需重新配对';
+  }
+  if (isOnline) {
+    return '已连接';
+  }
+  return keepAliveEnabled ? '未连接' : '已配对 · 点按连接';
 }
 
 export async function registerActiveFormId(context: common.Context, formId: string): Promise<void> {
@@ -80,17 +95,23 @@ export async function loadSavedWidgetCardState(context: common.Context): Promise
     const rawName = await store.get(keyComputerName, '');
     const computerName = typeof rawName === 'string' ? rawName : '';
     const isOnline = (await store.get(keyIsOnline, false)) === true;
+    const keepAliveEnabled = (await store.get(keyKeepAliveEnabled, false)) === true;
+    const needsRepairing = (await store.get(keyNeedsRepairing, false)) === true;
+    const safeRepairing = hasPairing && needsRepairing;
+    const safeOnline = hasPairing && !safeRepairing && isOnline;
     return {
       hasPairing: hasPairing,
       computerName: hasPairing ? (computerName.length > 0 ? computerName : 'Windows 电脑') : '鸿窗互联',
-      isOnline: hasPairing && isOnline,
-      statusLabel: makeStatusLabel(hasPairing, hasPairing && isOnline)
+      isOnline: safeOnline,
+      needsRepairing: safeRepairing,
+      statusLabel: makeStatusLabel(hasPairing, safeOnline, keepAliveEnabled, safeRepairing)
     };
   } catch (_) {
     return {
       hasPairing: false,
       computerName: '鸿窗互联',
       isOnline: false,
+      needsRepairing: false,
       statusLabel: '尚未配对电脑'
     };
   }
@@ -103,11 +124,14 @@ export async function syncWidgetCards(
   context: common.Context,
   hasPairing: boolean,
   computerName: string,
-  isOnline: boolean
+  isOnline: boolean,
+  keepAliveEnabled: boolean = false,
+  needsRepairing: boolean = false
 ): Promise<void> {
   const safeName = hasPairing ? (computerName.length > 0 ? computerName : 'Windows 电脑') : '鸿窗互联';
-  const safeOnline = hasPairing && isOnline;
-  const sig = `${hasPairing ? '1' : '0'}|${safeOnline ? '1' : '0'}|${safeName}`;
+  const safeRepairing = hasPairing && needsRepairing;
+  const safeOnline = hasPairing && !safeRepairing && isOnline;
+  const sig = `${hasPairing ? '1' : '0'}|${safeOnline ? '1' : '0'}|${keepAliveEnabled ? '1' : '0'}|${safeRepairing ? '1' : '0'}|${safeName}`;
   if (sig === lastPushedSignature) {
     return;
   }
@@ -116,13 +140,16 @@ export async function syncWidgetCards(
     hasPairing: hasPairing,
     computerName: safeName,
     isOnline: safeOnline,
-    statusLabel: makeStatusLabel(hasPairing, safeOnline)
+    needsRepairing: safeRepairing,
+    statusLabel: makeStatusLabel(hasPairing, safeOnline, keepAliveEnabled, safeRepairing)
   };
   try {
     const store = await preferences.getPreferences(context, formPrefName);
     await store.put(keyHasPairing, hasPairing);
     await store.put(keyComputerName, safeName);
     await store.put(keyIsOnline, safeOnline);
+    await store.put(keyKeepAliveEnabled, keepAliveEnabled);
+    await store.put(keyNeedsRepairing, safeRepairing);
     const raw = await store.get(keyFormIds, '[]');
     await store.flush();
     const parsed: string[] = typeof raw === 'string' ? (JSON.parse(raw) as string[]) : [];

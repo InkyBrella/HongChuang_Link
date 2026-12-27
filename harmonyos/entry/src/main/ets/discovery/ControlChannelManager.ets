@@ -326,6 +326,16 @@ export class ControlChannelManager {
   private readonly onlineTransitionListeners: OnlineTransitionListener[] = [];
   private readonly offerChangedListeners: OfferChangedListener[] = [];
   private readonly preferencesListeners: PreferencesPushListener[] = [];
+
+  hasAnyOnline(): boolean {
+    let found = false;
+    this.online.forEach((isUp: boolean) => {
+      if (isUp) {
+        found = true;
+      }
+    });
+    return found;
+  }
   private reconnectTimer: number = -1;
   private backoffMs: number = minBackoffMs;
   private reconciling: boolean = false;
@@ -906,12 +916,16 @@ export class ControlChannelManager {
         this.resetRemoteControlState(deviceId);
       }
       if (this.context !== undefined) {
-        markPairedComputerNeedsRepairing(this.context, deviceId, true).catch(() => {
+        const ctx = this.context;
+        resetDeviceEventCursorOnly(ctx, deviceId).catch(() => {
         });
-        resetDeviceEventCursorOnly(this.context, deviceId).catch(() => {
+        markPairedComputerNeedsRepairing(ctx, deviceId, true).catch(() => {
+        }).finally(() => {
+          this.notifyRevoked(deviceId);
         });
+      } else {
+        this.notifyRevoked(deviceId);
       }
-      this.notifyRevoked(deviceId);
     } else if (frame.type === 'disconnect') {
       if (typeof frame.deviceId === 'string' && frame.deviceId.length > 0 && frame.deviceId !== deviceId) {
         return;
