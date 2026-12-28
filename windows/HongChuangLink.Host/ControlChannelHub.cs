@@ -23,6 +23,7 @@ public sealed class ControlChannelHub
     };
     private readonly ConcurrentDictionary<string, Session> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DeviceBatteryStatus> _batteryStatuses = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, bool> _remotePresence = new(StringComparer.Ordinal);
     private readonly RemoteInputRateLimiter _remoteInputLimiter = new();
     private IRemoteInputHandler? _remoteInputHandler;
 
@@ -31,10 +32,16 @@ public sealed class ControlChannelHub
     private readonly object _presenceGate = new();
 
     public event Action? StateChanged;
+    public event Action? RemotePresenceChanged;
 
     public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(3);
 
     public int Count => _sessions.Count;
+
+    /// <summary>
+    /// 当前是否至少有一台在线手机上报正处于前台操控界面。
+    /// </summary>
+    public bool HasActiveRemoteControlPresence => !_remotePresence.IsEmpty;
 
     /// <summary>
     /// 当前注入的远端输入执行器；默认 null 表示未启用且禁止任何远端输入注入。
@@ -66,6 +73,53 @@ public sealed class ControlChannelHub
     /// </summary>
     public void ClearRemoteInputDevice(string deviceId) =>
         _remoteInputLimiter.RemoveDevice(deviceId);
+
+    /// <summary>
+    /// 更新在线手机是否处于前台操控界面停留的状态；设备离线时忽略 active=true。
+    /// </summary>
+    public bool SetRemoteControlPresence(string? deviceId, bool active)
+    {
+        if (string.IsNullOrEmpty(deviceId))
+        {
+            return false;
+        }
+
+        var changed = false;
+        lock (_presenceGate)
+        {
+            if (active)
+            {
+                if (!_sessions.ContainsKey(deviceId))
+                {
+                    return false;
+                }
+
+                changed = _remotePresence.TryAdd(deviceId, true);
+            }
+            else
+            {
+                changed = _remotePresence.TryRemove(deviceId, out _);
+            }
+        }
+
+        if (changed)
+        {
+            NotifyRemotePresenceChanged();
+        }
+
+        return changed;
+    }
+
+    private void NotifyRemotePresenceChanged()
+    {
+        try
+        {
+            RemotePresenceChanged?.Invoke();
+        }
+        catch (Exception)
+        {
+        }
+    }
 
     /// <summary>
     /// 获取设备当前会话上报的内存态电量；离线或未上报时返回 null。
@@ -132,10 +186,12 @@ public sealed class ControlChannelHub
     {
         var session = new Session(socket, cancellationToken);
         Session? replaced;
+        var presenceCleared = false;
         lock (_presenceGate)
         {
             _sessions.TryRemove(deviceId, out replaced);
             _batteryStatuses.TryRemove(deviceId, out _);
+            presenceCleared = _remotePresence.TryRemove(deviceId, out _);
             _sessions[deviceId] = session;
             markOnline?.Invoke();
         }
@@ -146,6 +202,11 @@ public sealed class ControlChannelHub
             Volatile.Read(ref _remoteInputHandler)?.ReleaseHeldInputs();
             replaced.SignalClose();
             replaced.Dispose();
+        }
+
+        if (presenceCleared)
+        {
+            NotifyRemotePresenceChanged();
         }
 
         NotifyStateChanged();
@@ -161,6 +222,7 @@ public sealed class ControlChannelHub
     {
         Session? removed = null;
         var shouldReleaseHeldInputs = false;
+        var presenceCleared = false;
         lock (_presenceGate)
         {
             if (_sessions.TryGetValue(deviceId, out var session) && ReferenceEquals(session.Socket, socket) &&
@@ -173,6 +235,7 @@ public sealed class ControlChannelHub
             {
                 _remoteInputLimiter.RemoveDevice(deviceId);
                 _batteryStatuses.TryRemove(deviceId, out _);
+                presenceCleared = _remotePresence.TryRemove(deviceId, out _);
                 shouldReleaseHeldInputs = _sessions.IsEmpty;
                 markOffline?.Invoke();
             }
@@ -181,6 +244,11 @@ public sealed class ControlChannelHub
         if (shouldReleaseHeldInputs)
         {
             Volatile.Read(ref _remoteInputHandler)?.ReleaseHeldInputs();
+        }
+
+        if (presenceCleared)
+        {
+            NotifyRemotePresenceChanged();
         }
 
         if (removed is not null)
@@ -285,6 +353,10 @@ public sealed class ControlChannelHub
     {
         _remoteInputLimiter.RemoveDevice(deviceId);
         _batteryStatuses.TryRemove(deviceId, out _);
+        if (_remotePresence.TryRemove(deviceId, out _))
+        {
+            NotifyRemotePresenceChanged();
+        }
         if (!_sessions.TryGetValue(deviceId, out var session))
         {
             return;
@@ -349,6 +421,10 @@ public sealed class ControlChannelHub
     {
         _remoteInputLimiter.RemoveDevice(deviceId);
         _batteryStatuses.TryRemove(deviceId, out _);
+        if (_remotePresence.TryRemove(deviceId, out _))
+        {
+            NotifyRemotePresenceChanged();
+        }
         if (!_sessions.TryRemove(deviceId, out var session))
         {
             return false;

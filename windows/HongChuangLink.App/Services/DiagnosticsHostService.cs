@@ -28,6 +28,8 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Win32RemoteInputInjector _remoteInput = new();
+    private readonly RemoteControlIdleGuard _remoteIdleGuard =
+        new(RemoteInputProtocol.DefaultRemoteControlIdleTimeout);
     private ProbeIdentity? _identity;
     private WebApplication? _app;
     private ShareStore? _shareStore;
@@ -45,11 +47,17 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     public bool IsRunning => _app is not null;
     public bool IsRemoteInputEnabled => _remoteInput.IsEnabled;
+    public bool HasActiveRemoteControlPresence => _control?.HasActiveRemoteControlPresence == true;
+    public TimeSpan? RemoteControlAutoDisableRemaining => _remoteIdleGuard.GetRemaining();
     public event Action<bool>? RemoteInputEnabledChanged;
+    public event Action? RemoteControlPresenceChanged;
+    public event Action<string>? RemoteControlAutoDisabled;
 
     public DiagnosticsHostService()
     {
         _remoteInput.EnabledChanged += OnRemoteInputEnabledChanged;
+        _remoteIdleGuard.StateChanged += RaiseRemoteControlPresenceChanged;
+        _remoteIdleGuard.AutoDisableRequested += OnRemoteControlIdleTimeout;
     }
 
     public void SetRemoteInputEnabled(bool enabled) => _remoteInput.SetEnabled(enabled);
@@ -271,6 +279,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                     pairRequests = new PairRequestStore();
                     control = new ControlChannelHub();
                     control.SetRemoteInputHandler(_remoteInput);
+                    control.RemotePresenceChanged += OnRemoteControlPresenceChanged;
                     shareStore = new ShareStore();
                     eventStore = new EventLogStore();
                     // Keep messages beside the durable device table so the inbox survives restarts and can be
@@ -301,7 +310,7 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
                         boundAddress: address, allowActiveBroadcast: () => !IsPublicNetwork,
                         isPairedDevice: (instId, ip, name, platform) =>
                             deviceStore?.MatchesDiscoveredDevice(instId, ip, name, platform) ?? false);
-                    control.StateChanged += RaiseDevicesStateChanged;
+                    control.StateChanged += OnControlStateChanged;
                     deviceStore.StateChanged += RaiseDevicesStateChanged;
                     discovery.DiscoveredChanged += RaiseDevicesStateChanged;
                     pairRequests.WindowStateChanged += RaiseDevicesStateChanged;
@@ -1304,6 +1313,12 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
     private void OnRemoteInputEnabledChanged(bool enabled)
     {
+        if (enabled && DisableRemoteInputIfNoOnlinePhone())
+        {
+            return;
+        }
+
+        UpdateRemoteIdleGuard();
         var control = _control;
         if (control is not null)
         {
@@ -1317,6 +1332,71 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
         catch (Exception)
         {
             // UI 观察者异常不得影响远控授权开关状态同步。
+        }
+    }
+
+    private void OnControlStateChanged()
+    {
+        DisableRemoteInputIfNoOnlinePhone();
+        RaiseDevicesStateChanged();
+    }
+
+    private bool DisableRemoteInputIfNoOnlinePhone()
+    {
+        if (!_remoteInput.IsEnabled || (_control?.Count ?? 0) > 0)
+        {
+            return false;
+        }
+
+        _remoteInput.SetEnabled(false);
+        try
+        {
+            RemoteControlAutoDisabled?.Invoke("当前没有任何在线手机，已自动关闭无线遥控授权。");
+        }
+        catch (Exception)
+        {
+        }
+
+        return true;
+    }
+
+    private void OnRemoteControlPresenceChanged()
+    {
+        UpdateRemoteIdleGuard();
+        RaiseRemoteControlPresenceChanged();
+    }
+
+    private void UpdateRemoteIdleGuard()
+    {
+        _remoteIdleGuard.Update(_remoteInput.IsEnabled, _control?.HasActiveRemoteControlPresence == true);
+    }
+
+    private void RaiseRemoteControlPresenceChanged()
+    {
+        try
+        {
+            RemoteControlPresenceChanged?.Invoke();
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private void OnRemoteControlIdleTimeout()
+    {
+        if (!_remoteInput.IsEnabled || _control?.HasActiveRemoteControlPresence == true)
+        {
+            UpdateRemoteIdleGuard();
+            return;
+        }
+
+        _remoteInput.SetEnabled(false);
+        try
+        {
+            RemoteControlAutoDisabled?.Invoke("超过 3 分钟未检测到手机前台停留在操控界面。");
+        }
+        catch (Exception)
+        {
         }
     }
 
@@ -1399,11 +1479,13 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
 
         if (control is not null)
         {
+            control.RemotePresenceChanged -= OnRemoteControlPresenceChanged;
             control.SetRemoteInputHandler(null);
-            control.StateChanged -= RaiseDevicesStateChanged;
+            control.StateChanged -= OnControlStateChanged;
         }
 
         _remoteInput.EmergencyStop();
+        UpdateRemoteIdleGuard();
 
         if (deviceStore is not null)
         {
@@ -1468,6 +1550,9 @@ public sealed class DiagnosticsHostService : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _remoteInput.EnabledChanged -= OnRemoteInputEnabledChanged;
+        _remoteIdleGuard.StateChanged -= RaiseRemoteControlPresenceChanged;
+        _remoteIdleGuard.AutoDisableRequested -= OnRemoteControlIdleTimeout;
+        _remoteIdleGuard.Dispose();
         _remoteInput.EmergencyStop();
         await StopHostAsync();
         _gate.Dispose();

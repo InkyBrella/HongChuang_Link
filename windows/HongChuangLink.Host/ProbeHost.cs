@@ -1646,6 +1646,9 @@ public static class ProbeHost
 
                 context.Devices.MarkSeen(deviceId, null);
                 break;
+            case RemoteInputProtocol.MessageTypeRemoteControlPresence:
+                context.Control.SetRemoteControlPresence(deviceId, frame.Active == true);
+                break;
             case RemoteInputProtocol.MessageTypeRemoteInput:
                 await HandleRemoteInputAsync(context.Control, deviceId, payload, cancellationToken);
                 break;
@@ -2153,7 +2156,8 @@ public static class ProbeHost
     private sealed record AuthWsTicketBody(string? ClientNonce);
     private sealed record MediaThrottleBody(bool? Enabled, long? RateBytesPerSecond);
     private sealed record ControlFrame(string? Type, long Ts, string? DeviceName, string? ClientInstanceId,
-        long? T1, string? MessageId, long? Seq, JsonElement? BatteryPercent = null, JsonElement? IsCharging = null);
+        long? T1, string? MessageId, long? Seq, JsonElement? BatteryPercent = null, JsonElement? IsCharging = null,
+        bool? Active = null);
     private sealed record MessageCreateBody(string? RequestId, string? Kind, string? Title, string? Content,
         long? CreatedAtMs);
 

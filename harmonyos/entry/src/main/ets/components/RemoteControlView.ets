@@ -8,6 +8,7 @@ import { componentUtils } from '@kit.ArkUI';
 import { TargetComputerHeaderCard } from './TabsAndDetailViews';
 import { pillGlass } from './ImmersiveGlass';
 import { playHaptic } from '../services/HapticsService';
+import { isAbilityInBackground } from '../services/BackgroundTransferService';
 import {
   controlChannelManager,
   RemoteControlStateListener,
@@ -84,22 +85,28 @@ export struct RemoteControlView {
 
   aboutToAppear(): void {
     controlChannelManager().subscribeRemoteControlState(this.remoteStateListener);
+    controlChannelManager().notifyRemotePresenceForegroundChanged(!isAbilityInBackground());
+    controlChannelManager().setRemoteControlPagePresence(this.pairedDeviceId, true);
     this.refreshRemoteState();
   }
 
   aboutToDisappear(): void {
+    controlChannelManager().setRemoteControlPagePresence(this.pairedDeviceId, false);
     controlChannelManager().unsubscribeRemoteControlState(this.remoteStateListener);
     this.resetAllInputStates(true);
   }
 
   onPairedDeviceChanged(): void {
     this.resetAllInputStates(false);
+    controlChannelManager().setRemoteControlPagePresence(this.pairedDeviceId, true);
     this.refreshRemoteState();
   }
 
   onAvailabilityChanged(): void {
     if (!this.isTargetOnline) {
       this.resetAllInputStates(false);
+    } else {
+      controlChannelManager().setRemoteControlPagePresence(this.pairedDeviceId, true);
     }
   }
 

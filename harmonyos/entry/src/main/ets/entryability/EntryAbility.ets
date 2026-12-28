@@ -14,6 +14,7 @@ import {
   loadHapticsEnabled
 } from '../discovery/DeviceSettingsStore';
 import { setAbilityInBackground } from '../services/BackgroundTransferService';
+import { controlChannelManager } from '../discovery/ControlChannelManager';
 import { stopDiscoveryResponder, suspendControlForBackground } from '../services/DiscoveryUiBridge';
 import {
   captureIncomingShareWant,
@@ -63,12 +64,14 @@ export default class EntryAbility extends UIAbility {
   /** 回到前台：清除后台标记并通知分享桥接层恢复。 */
   onForeground(): void {
     setAbilityInBackground(false);
+    controlChannelManager().notifyRemotePresenceForegroundChanged(true);
     notifyAbilityForeground();
   }
 
-  /** 退到后台：标记后台状态、停止发现应答并挂起控制通道，与传输保活服务联动。 */
+  /** 退到后台：标记后台状态、上报离开操控前台、停止发现应答并挂起控制通道，与传输保活服务联动。 */
   onBackground(): void {
     setAbilityInBackground(true);
+    controlChannelManager().notifyRemotePresenceForegroundChanged(false);
     stopDiscoveryResponder();
     suspendControlForBackground();
   }

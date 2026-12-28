@@ -1082,6 +1082,7 @@ export function suspendControlForBackground(): void {
   awaitingOnlineForForegroundClipboard = false;
   dispatchClipboardPrompt({ visible: false, targetDeviceId: '', targetDeviceName: '', changeCount: 0 });
   dismissActionModalPrompt();
+  controlChannelManager().notifyRemotePresenceForegroundChanged(false);
   if (shouldKeepBackgroundReachable()) {
     return;
   }
@@ -1091,6 +1092,7 @@ export function suspendControlForBackground(): void {
 export async function resumeControlOnForeground(context: common.Context): Promise<void> {
   cachedAppContext = context;
   awaitingOnlineForForegroundClipboard = true;
+  controlChannelManager().notifyRemotePresenceForegroundChanged(true);
   loadAutoCopyForegroundText(context).catch(() => {
   });
   await loadBackgroundKeepAliveEnabled(context).catch(() => false);

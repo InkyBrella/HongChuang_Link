@@ -91,6 +91,9 @@ public static class RemoteInputProtocol
 {
     public const string MessageTypeRemoteInput = "remote_input";
     public const string MessageTypeRemoteControlState = "remote_control_state";
+    public const string MessageTypeRemoteControlPresence = "remote_control_presence";
+
+    public static readonly TimeSpan DefaultRemoteControlIdleTimeout = TimeSpan.FromMinutes(3);
 
     public const string ReasonEnabled = "enabled";
     public const string ReasonDisabled = "disabled";
@@ -640,6 +643,150 @@ public sealed class RemoteInputRateLimiter
                 queue.Enqueue(nowMs);
                 return true;
             }
+        }
+    }
+}
+
+/// <summary>
+/// 无线遥控无人操控自动关闭守卫（纯跨平台）：
+/// 当遥控已授权且没有任何在线手机在前台停留在操控界面时，倒计时到期后触发自动关闭。
+/// </summary>
+public sealed class RemoteControlIdleGuard : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly TimeSpan _idleTimeout;
+    private readonly Func<DateTimeOffset> _utcNow;
+    private Timer? _timer;
+    private DateTimeOffset? _deadlineUtc;
+    private bool _remoteEnabled;
+    private bool _hasActivePresence;
+    private bool _disposed;
+
+    public RemoteControlIdleGuard(TimeSpan idleTimeout, Func<DateTimeOffset>? utcNow = null)
+    {
+        _idleTimeout = idleTimeout > TimeSpan.Zero
+            ? idleTimeout
+            : RemoteInputProtocol.DefaultRemoteControlIdleTimeout;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
+    }
+
+    public event Action? AutoDisableRequested;
+    public event Action? StateChanged;
+
+    public DateTimeOffset? DeadlineUtc
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _deadlineUtc;
+            }
+        }
+    }
+
+    public TimeSpan? GetRemaining()
+    {
+        lock (_gate)
+        {
+            if (_deadlineUtc is not { } deadline)
+            {
+                return null;
+            }
+
+            var remaining = deadline - _utcNow();
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
+    }
+
+    public void Update(bool remoteEnabled, bool hasActivePresence)
+    {
+        var changed = false;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _remoteEnabled = remoteEnabled;
+            _hasActivePresence = hasActivePresence;
+
+            if (!remoteEnabled || hasActivePresence)
+            {
+                if (_deadlineUtc is not null || _timer is not null)
+                {
+                    _deadlineUtc = null;
+                    _timer?.Dispose();
+                    _timer = null;
+                    changed = true;
+                }
+            }
+            else if (_deadlineUtc is null)
+            {
+                _deadlineUtc = _utcNow() + _idleTimeout;
+                _timer?.Dispose();
+                _timer = new Timer(OnTimerElapsed, null, _idleTimeout, Timeout.InfiniteTimeSpan);
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            StateChanged?.Invoke();
+        }
+    }
+
+    private void OnTimerElapsed(object? _)
+    {
+        var shouldDisable = false;
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _timer?.Dispose();
+            _timer = null;
+            if (_remoteEnabled && !_hasActivePresence && _deadlineUtc is not null)
+            {
+                var remaining = _deadlineUtc.Value - _utcNow();
+                if (remaining > TimeSpan.FromMilliseconds(20))
+                {
+                    _timer = new Timer(OnTimerElapsed, null, remaining, Timeout.InfiniteTimeSpan);
+                    return;
+                }
+
+                _deadlineUtc = null;
+                _remoteEnabled = false;
+                shouldDisable = true;
+            }
+            else
+            {
+                _deadlineUtc = null;
+            }
+        }
+
+        if (shouldDisable)
+        {
+            StateChanged?.Invoke();
+            AutoDisableRequested?.Invoke();
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _deadlineUtc = null;
+            _timer?.Dispose();
+            _timer = null;
         }
     }
 }

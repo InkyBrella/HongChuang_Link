@@ -225,6 +225,11 @@ interface RemoteKeyOutboundFrame {
   action: string;
 }
 
+interface RemoteControlPresenceOutboundFrame {
+  type: string;
+  active: boolean;
+}
+
 type OnlineListener = (deviceId: string, online: boolean) => void;
 type RevokedListener = (deviceId: string) => void;
 
@@ -354,6 +359,9 @@ export class ControlChannelManager {
   private readonly inboundChainByDevice: Map<string, Promise<void>> = new Map<string, Promise<void>>();
   private readonly remoteControlStates: Map<string, RemoteControlStateSnapshot> =
     new Map<string, RemoteControlStateSnapshot>();
+  private remotePresenceDeviceId: string = '';
+  private remotePresencePageMounted: boolean = false;
+  private remotePresenceAppInForeground: boolean = true;
   private readonly remoteControlStateListeners: RemoteControlStateListener[] = [];
 
   private enqueueDeviceInboundWork(deviceId: string, work: () => Promise<void>): Promise<void> {
@@ -503,6 +511,50 @@ export class ControlChannelManager {
     }
     const frame: RemoteKeyOutboundFrame = { type: 'remote_input', kind: 'key', action: action };
     return this.sendRemoteFrame(connection, JSON.stringify(frame));
+  }
+
+  private sendRemotePresence(deviceId: string, active: boolean): boolean {
+    if (deviceId.length === 0) {
+      return false;
+    }
+    const connection = this.authenticatedConnection(deviceId);
+    if (connection === undefined) {
+      return false;
+    }
+    const frame: RemoteControlPresenceOutboundFrame = { type: 'remote_control_presence', active: active };
+    return this.sendRemoteFrame(connection, JSON.stringify(frame));
+  }
+
+  /** 报告当前手机端是否停留在无线触控与 PPT 遥控页面（仅前台停留时视为正在操控）。 */
+  setRemoteControlPagePresence(deviceId: string, mounted: boolean): void {
+    const previousId = this.remotePresenceDeviceId;
+    if (previousId.length > 0 && previousId !== deviceId && this.remotePresencePageMounted) {
+      this.sendRemotePresence(previousId, false);
+    }
+    if (mounted) {
+      this.remotePresencePageMounted = true;
+      this.remotePresenceDeviceId = deviceId;
+      if (deviceId.length > 0) {
+        this.sendRemotePresence(deviceId, this.remotePresenceAppInForeground);
+      }
+      return;
+    }
+    if (deviceId.length === 0 || deviceId === previousId) {
+      this.remotePresencePageMounted = false;
+      this.remotePresenceDeviceId = '';
+    }
+    this.sendRemotePresence(deviceId.length > 0 ? deviceId : previousId, false);
+  }
+
+  /** 联动前后台切换：退后台立即报送 inactive（保留页面挂载态以便回前台恢复 active）。 */
+  notifyRemotePresenceForegroundChanged(inForeground: boolean): void {
+    if (this.remotePresenceAppInForeground === inForeground) {
+      return;
+    }
+    this.remotePresenceAppInForeground = inForeground;
+    if (this.remotePresencePageMounted && this.remotePresenceDeviceId.length > 0) {
+      this.sendRemotePresence(this.remotePresenceDeviceId, inForeground);
+    }
   }
 
   onOnlineChanged(listener: OnlineListener): void {
@@ -831,6 +883,10 @@ export class ControlChannelManager {
       (activeConn.clockSamples.length < maxClockSamples || offsetShifted)) {
       // 样本未收敛或最佳偏移显著变化时才通知，避免后台无谓触发全局 UI 重绘
       this.notifyOnline(deviceId, true);
+      if (this.remotePresencePageMounted && this.remotePresenceDeviceId === deviceId &&
+        this.remotePresenceAppInForeground) {
+        this.sendRemotePresence(deviceId, true);
+      }
     }
   }
 
@@ -985,6 +1041,10 @@ export class ControlChannelManager {
         return;
       }
       this.notifyOnline(deviceId, true);
+      if (this.remotePresencePageMounted && this.remotePresenceDeviceId === deviceId &&
+        this.remotePresenceAppInForeground) {
+        this.sendRemotePresence(deviceId, true);
+      }
       if (activeConn.pingTimer < 0) {
         activeConn.pingTimer = setInterval(() => {
           this.sendPing(activeConn);

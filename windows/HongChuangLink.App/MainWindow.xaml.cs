@@ -80,6 +80,7 @@ public sealed partial class MainWindow : Window
     private int _cancelledUploadRemainingSeconds;
     private readonly DispatcherTimer _discoveryPruneTimer = new();
     private readonly DispatcherTimer _sasWindowTimer = new();
+    private readonly DispatcherTimer _remoteIdleCountdownTimer = new();
     private bool _sasWindowBusy;
     private bool _messagesRefreshQueued;
     private bool _messagesBusy;
@@ -104,6 +105,9 @@ public sealed partial class MainWindow : Window
 
         _sasWindowTimer.Interval = TimeSpan.FromSeconds(1);
         _sasWindowTimer.Tick += OnSasWindowTimerTick;
+
+        _remoteIdleCountdownTimer.Interval = TimeSpan.FromSeconds(1);
+        _remoteIdleCountdownTimer.Tick += (_, _) => RefreshRemoteControlUi();
 
         ReloadNetworkInterfaces();
 
@@ -172,6 +176,8 @@ public sealed partial class MainWindow : Window
         _diagnostics.FileUploadCancelled += OnFileUploadCancelled;
         _diagnostics.ReverseShareStateChanged += OnReverseShareStateChanged;
         _diagnostics.RemoteInputEnabledChanged += OnRemoteInputEnabledChanged;
+        _diagnostics.RemoteControlPresenceChanged += OnRemoteControlPresenceChanged;
+        _diagnostics.RemoteControlAutoDisabled += OnRemoteControlAutoDisabled;
         AttachScreenShareHandlers();
 
         DiscoveryControlBridge.TrySubscribeStateChanged(_diagnostics, OnDevicesStateChanged);
@@ -3695,6 +3701,31 @@ public sealed partial class MainWindow : Window
         });
     }
 
+    private void OnRemoteControlPresenceChanged()
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_isClosingCleanedUp)
+            {
+                RefreshRemoteControlUi();
+            }
+        });
+    }
+
+    private void OnRemoteControlAutoDisabled(string reason)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_isClosingCleanedUp)
+            {
+                return;
+            }
+
+            RefreshRemoteControlUi();
+            ShowConnectionNotice("已自动关闭", BrushOf(0xF5, 0x9E, 0x0B), "已自动关闭无线遥控授权", reason);
+        });
+    }
+
     private void RefreshRemoteControlUi()
     {
         var enabled = _diagnostics.IsRemoteInputEnabled;
@@ -3720,9 +3751,39 @@ public sealed partial class MainWindow : Window
         DevicesRemoteInputBadgeText.Foreground = enabled
             ? new SolidColorBrush(Colors.White)
             : PrimaryTextBrush();
-        DevicesRemoteInputStatusText.Text = enabled
-            ? "已授权：已配对手机可通过加密通道移动光标、PPT 翻页与调节媒体。使用完毕请点击「一键急停」或关闭开关。"
-            : "默认关闭。开启后，已配对手机可通过加密通道使用无线触控板、PPT 翻页与媒体键。";
+
+        if (!enabled)
+        {
+            _remoteIdleCountdownTimer.Stop();
+            RemoteControlBannerText.Text =
+                "远程控制已开启：已配对手机可控制鼠标光标、PPT 翻页与媒体键（遵循 Windows UIPI 安全边界）";
+            DevicesRemoteInputStatusText.Text =
+                "默认关闭。无在线手机时自动关闭；开启后离开操控页或退后台 3 分钟自动关闭。";
+            return;
+        }
+
+        var remaining = _diagnostics.RemoteControlAutoDisableRemaining;
+        if (remaining is { } left)
+        {
+            var totalSeconds = Math.Max(0, (int)Math.Ceiling(left.TotalSeconds));
+            var countdown = $"{totalSeconds / 60:00}:{totalSeconds % 60:00}";
+            RemoteControlBannerText.Text =
+                $"远程控制已开启：未检测到手机停留在操控界面，{countdown} 后自动关闭（遵循 Windows UIPI 安全边界）";
+            DevicesRemoteInputStatusText.Text =
+                $"已授权：当前未检测到手机在前台停留在操控界面，将在 {countdown} 后自动关闭。使用完毕请点击「一键急停」或关闭开关。";
+            if (!_remoteIdleCountdownTimer.IsEnabled)
+            {
+                _remoteIdleCountdownTimer.Start();
+            }
+        }
+        else
+        {
+            _remoteIdleCountdownTimer.Stop();
+            RemoteControlBannerText.Text =
+                "远程控制已开启：手机正在操控界面停留，可控制鼠标光标、PPT 翻页与媒体键（遵循 Windows UIPI 安全边界）";
+            DevicesRemoteInputStatusText.Text =
+                "已授权：检测到手机正在前台操控界面停留（离开操控页或切至后台 3 分钟后自动关闭）。";
+        }
     }
 
     private void OnRemoteInputToggled(object sender, RoutedEventArgs e)
@@ -3758,6 +3819,7 @@ public sealed partial class MainWindow : Window
         _cancelledUploadTimer.Stop();
         _discoveryPruneTimer.Stop();
         _sasWindowTimer.Stop();
+        _remoteIdleCountdownTimer.Stop();
         _diagnostics.InboundMessageReceived -= OnInboundMessageReceived;
         _diagnostics.MessagesStateChanged -= OnMessagesStateChanged;
         _diagnostics.FileUploadCompleted -= OnFileUploadCompleted;
@@ -3765,6 +3827,8 @@ public sealed partial class MainWindow : Window
         _diagnostics.FileUploadCancelled -= OnFileUploadCancelled;
         _diagnostics.ReverseShareStateChanged -= OnReverseShareStateChanged;
         _diagnostics.RemoteInputEnabledChanged -= OnRemoteInputEnabledChanged;
+        _diagnostics.RemoteControlPresenceChanged -= OnRemoteControlPresenceChanged;
+        _diagnostics.RemoteControlAutoDisabled -= OnRemoteControlAutoDisabled;
         DetachScreenShareHandlers();
         args.Handled = true;
         try
