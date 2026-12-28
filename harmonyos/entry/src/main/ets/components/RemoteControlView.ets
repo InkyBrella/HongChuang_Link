@@ -31,6 +31,7 @@ const tapMaxTravelSqVp = 36; // 6 vp 半径内视为静止轻点；超过即判�
 const tapMaxDurationMs = 380;
 const doubleTapGapMs = 250; // 第 1 下轻点抬起后，等待第 2 下落指触发双击或双击拖拽的时间窗
 const tapHoldDragActivateMs = 180; // 双击第 2 下按住超过 180ms（或移动 >= 4vp）即锁定左键进入拖拽
+const longPressRightClickMs = 500; // 单指静止长按 500ms 触发一次鼠标右键
 
 @Component
 export struct RemoteControlView {
@@ -55,6 +56,7 @@ export struct RemoteControlView {
   private flushTimer: number = -1;
   private singleTapTimer: number = -1;
   private padHoldDragTimer: number = -1;
+  private padLongPressTimer: number = -1;
   private lastRailY: number = 0;
   private railHapticAccum: number = 0;
   private pendingMoveDx: number = 0;
@@ -71,6 +73,7 @@ export struct RemoteControlView {
   private padTapCandidateValid: boolean = false;
   private padSecondTapPending: boolean = false;
   private padDragActive: boolean = false;
+  private padLongPressFired: boolean = false;
   private railScrolling: boolean = false;
   private lastScrollLockState: boolean = false;
   private remoteStateListener: RemoteControlStateListener = (snapshot: RemoteControlStateSnapshot) => {
@@ -222,6 +225,26 @@ export struct RemoteControlView {
     }
   }
 
+  private clearPadLongPressTimer(): void {
+    if (this.padLongPressTimer >= 0) {
+      clearTimeout(this.padLongPressTimer);
+      this.padLongPressTimer = -1;
+    }
+  }
+
+  private triggerPadLongPressRightClick(): void {
+    this.clearPadLongPressTimer();
+    if (!this.canControl() || this.padFingerId < 0 || this.padPanActive ||
+      this.padSecondTapPending || this.padDragActive || this.leftButtonPressed ||
+      !this.padTapCandidateValid) {
+      return;
+    }
+    this.padLongPressFired = true;
+    this.padTapCandidateValid = false;
+    playHaptic('pptStep');
+    controlChannelManager().sendRemoteClick(this.pairedDeviceId, 'right');
+  }
+
   private flushPendingSingleTapNow(): void {
     if (this.singleTapTimer < 0) {
       return;
@@ -283,18 +306,22 @@ export struct RemoteControlView {
 
   private settlePadFinger(emitTapClickIfEligible: boolean): void {
     this.clearPadHoldDragTimer();
+    this.clearPadLongPressTimer();
     const wasSecondTapPending: boolean = this.padSecondTapPending;
     const wasPadDragging: boolean = this.padDragActive;
+    const wasLongPressFired: boolean = this.padLongPressFired;
     const withinDuration: boolean = (Date.now() - this.padStartMs) <= tapMaxDurationMs;
     const canQuickTap: boolean = emitTapClickIfEligible &&
       this.padTapCandidateValid &&
       !this.padPanActive &&
       !this.leftButtonPressed &&
       !wasPadDragging &&
+      !wasLongPressFired &&
       withinDuration;
 
     this.padSecondTapPending = false;
     this.padDragActive = false;
+    this.padLongPressFired = false;
     this.padFingerId = -1;
     this.padPanActive = false;
     this.padTapCandidateValid = false;
@@ -323,6 +350,7 @@ export struct RemoteControlView {
   private resetAllInputStates(emitRemoteUp: boolean): void {
     this.clearSingleTapTimer();
     this.clearPadHoldDragTimer();
+    this.clearPadLongPressTimer();
     if (this.flushTimer >= 0) {
       clearTimeout(this.flushTimer);
       this.flushTimer = -1;
@@ -337,6 +365,7 @@ export struct RemoteControlView {
     this.leftBtnFingerId = -1;
     this.padDragActive = false;
     this.padSecondTapPending = false;
+    this.padLongPressFired = false;
     this.syncRemoteLeftHoldState(emitRemoteUp);
     this.padFingerId = -1;
     this.padPanActive = false;
@@ -508,6 +537,7 @@ export struct RemoteControlView {
         if (this.leftBtnFingerId < 0 && this.isPointInComponent(pt, 'remote-mouse-left')) {
           this.flushPendingSingleTapNow();
           this.clearPadHoldDragTimer();
+          this.clearPadLongPressTimer();
           this.padSecondTapPending = false;
           this.leftBtnFingerId = pt.id;
           this.padTapCandidateValid = false;
@@ -527,7 +557,9 @@ export struct RemoteControlView {
           this.padOriginY = pt.windowY;
           this.padStartMs = Date.now();
           this.padPanActive = false;
+          this.padLongPressFired = false;
           this.touchpadActive = true;
+          this.clearPadLongPressTimer();
           if (isSecondTapContinuation) {
             this.padSecondTapPending = true;
             this.padTapCandidateValid = true;
@@ -542,6 +574,15 @@ export struct RemoteControlView {
           } else {
             this.padSecondTapPending = false;
             this.padTapCandidateValid = !this.leftButtonPressed && !this.padDragActive;
+            if (this.padTapCandidateValid && this.canControl()) {
+              const capturedFingerId: number = pt.id;
+              this.padLongPressTimer = setTimeout(() => {
+                this.padLongPressTimer = -1;
+                if (this.padFingerId === capturedFingerId) {
+                  this.triggerPadLongPressRightClick();
+                }
+              }, longPressRightClickMs);
+            }
           }
         }
       }
@@ -562,11 +603,16 @@ export struct RemoteControlView {
       const totalDx: number = padPt.windowX - this.padOriginX;
       const totalDy: number = padPt.windowY - this.padOriginY;
       const totalDistSq: number = totalDx * totalDx + totalDy * totalDy;
+      if (this.padLongPressFired) {
+        return;
+      }
       if (totalDistSq > tapMaxTravelSqVp) {
         this.padTapCandidateValid = false;
+        this.clearPadLongPressTimer();
       }
       if (!this.padPanActive) {
         if (totalDistSq >= trackpadPanDistanceVp * trackpadPanDistanceVp) {
+          this.clearPadLongPressTimer();
           if (this.padSecondTapPending) {
             this.activatePadDragFromSecondTap();
           }
@@ -732,11 +778,11 @@ export struct RemoteControlView {
 
       Stack({ alignContent: Alignment.Center }) {
         Column({ space: 6 }) {
-          Text('单指滑动移动光标 · 轻点/双击左键')
+          Text('单指滑动移动光标 · 轻点左键 · 长按右键')
             .fontSize(13)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_secondary'))
-          Text('双击按住或长按「左键」拖动 · 两侧竖条翻页')
+          Text('双击左键 / 按住拖动 · 两侧竖条翻页')
             .fontSize(11)
             .fontColor($r('app.color.text_muted'))
         }
