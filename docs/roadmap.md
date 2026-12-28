@@ -108,6 +108,10 @@
   - 长时间后台运行是否会被系统因 `SYSTEM_CANCEL_NOT_USE_MULTI_DEVICE` 取消（若触发会经 `continuousTaskCancel` 自动停止应答器、回落挂起并更新 `2×2` 卡片状态）。
   - **15 分钟连续投屏**（M3 稳定性指标：切应用、旋转、锁屏、受保护界面、断网、系统停止与撤销）。
 - [x] **v0.2.0 切版准备与后续上架说明**：双端版本号已统一升至 `0.2.0`（`versionCode: 2000000`）；上架 AppGallery 前仍须替换 `com.example.hongchuanglink` 正式包名并完成电子版权证书、备案评估与正式 Release `.p12/.cer/.p7b` 签发。
+- [x] **遥控安全自动关闭与触控板长按右键（v0.2.0 后续迭代）**：
+  - 新增 `remote_control_presence` 在位状态帧与 `RemoteControlIdleGuard`（3 分钟无人操控守卫）：仅当手机在前台且停留在无线触控与 PPT 遥控页面时视为正在操控；离开操控页、退后台或断连立即开始 3 分钟倒计时（卡片与顶部警示条实时展示 `MM:SS`），回到前台操控页取消并重置，到期自动关闭授权并广播停用状态；无任何在线手机时立即自动关闭（含尝试开启时回落并提示原因）。
+  - 鸿蒙触控板新增单指静止长按 `500 ms` 触发鼠标右键（`pptStep` 短震确认，触发后屏蔽松手左键与抖动移光标，与滑动、按住左键及双击拖拽完全互斥）。
+  - 验证环境：**Windows 本机** `HongChuangLink.App` Release|x64 `-warnaserror` 构建 0 警告 0 错误，`HongChuangLink.Tests` **`107 / 107` 通过**（含 `RemoteControlIdleGuardTests` 5 项）；**鸿蒙构建** `hvigorw.bat assembleHap --no-daemon` 通过；**实体手机（`5KTUT25514009184`）+ Windows 桌面** 人工联调验收通过。
 
 
 ## M0 后端任务清单
